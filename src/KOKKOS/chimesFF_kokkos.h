@@ -169,6 +169,61 @@ class chimesFFKokkos : public chimesFF
   typename AT::t_kkfloat_3d d_chimes_4b_cutoff;    // [nquads][constit. pair][2] inner and outer cutoff for pair 1
   typename AT::t_kkfloat_3d_const_um c_chimes_4b_cutoff;
 
+  ////////////////////////
+  // Coefficient-tree ("grouped") representation of poly_3B / poly_4B
+  //
+  // The sparse flat polynomial loop re-multiplies the same Chebyshev factors for
+  // every coefficient sharing a leading power tuple.  Arranged as a tree over the
+  // leading npairs-1 powers, each shared subtree product is formed once: the leaf
+  // accumulates two sums and every level up multiplies by its own Chebyshev value
+  // and carries one more derivative accumulator (mirrors the CPU build_grouped /
+  // poly_XB_grouped in src/MANYBODY/chimesFF.cpp).
+  //
+  // Built on the host per cluster type_idx (packed atom-type index, the key
+  // compute_3B/4B already form), keeping the CPU cost model that accepts the tree
+  // only where it beats the flat loop.  Flattened into device Views as an explicit
+  // tree: each node stores its power and a [cbeg,cend) range of GLOBAL child
+  // indices in the next level's arrays, so the evaluator walks ranges with no
+  // per-tree base arithmetic.  d_g3_l0_beg/end(type_idx) give the root node range,
+  // or beg<0 to fall back to the flat poly_3B path.
+  ////////////////////////
+
+  // 3-body: two group levels (ij, ik) over a leaf (jk).
+  typename AT::t_int_1d d_g3_l0_beg, d_g3_l0_end;   // [ntypes3] root node range, or beg=-1
+  typename AT::t_int_1d_const_um c_g3_l0_beg, c_g3_l0_end;
+  typename AT::t_int_1d d_g3_l0_pow, d_g3_l0_cbeg, d_g3_l0_cend;  // [nl0_3] level-0 nodes
+  typename AT::t_int_1d_const_um c_g3_l0_pow, c_g3_l0_cbeg, c_g3_l0_cend;
+  typename AT::t_int_1d d_g3_l1_pow, d_g3_l1_cbeg, d_g3_l1_cend;  // [nl1_3] level-1 nodes
+  typename AT::t_int_1d_const_um c_g3_l1_pow, c_g3_l1_cbeg, c_g3_l1_cend;
+  typename AT::t_int_1d d_g3_leaf_pow;             // [nleaf_3] leaf power (jk)
+  typename AT::t_int_1d_const_um c_g3_leaf_pow;
+  typename AT::t_kkfloat_1d d_g3_leaf_c;           // [nleaf_3] leaf coefficient
+  typename AT::t_kkfloat_1d_const_um c_g3_leaf_c;
+
+  // 4-body: five group levels (ij, ik, il, jk, jl) over a leaf (kl), same
+  // explicit-tree layout as the 3-body case.  Indexed by the packed atom-type
+  // index type_idx (natmtyps^4).  d_g4_l0_beg(type_idx) < 0 -> flat poly_4B.
+  typename AT::t_int_1d d_g4_l0_beg, d_g4_l0_end;   // [ntypes4] root node range, or beg=-1
+  typename AT::t_int_1d_const_um c_g4_l0_beg, c_g4_l0_end;
+  typename AT::t_int_1d d_g4_l0_pow, d_g4_l0_cbeg, d_g4_l0_cend;  // level-0 nodes (ij)
+  typename AT::t_int_1d_const_um c_g4_l0_pow, c_g4_l0_cbeg, c_g4_l0_cend;
+  typename AT::t_int_1d d_g4_l1_pow, d_g4_l1_cbeg, d_g4_l1_cend;  // level-1 nodes (ik)
+  typename AT::t_int_1d_const_um c_g4_l1_pow, c_g4_l1_cbeg, c_g4_l1_cend;
+  typename AT::t_int_1d d_g4_l2_pow, d_g4_l2_cbeg, d_g4_l2_cend;  // level-2 nodes (il)
+  typename AT::t_int_1d_const_um c_g4_l2_pow, c_g4_l2_cbeg, c_g4_l2_cend;
+  typename AT::t_int_1d d_g4_l3_pow, d_g4_l3_cbeg, d_g4_l3_cend;  // level-3 nodes (jk)
+  typename AT::t_int_1d_const_um c_g4_l3_pow, c_g4_l3_cbeg, c_g4_l3_cend;
+  typename AT::t_int_1d d_g4_l4_pow, d_g4_l4_cbeg, d_g4_l4_cend;  // level-4 nodes (jl)
+  typename AT::t_int_1d_const_um c_g4_l4_pow, c_g4_l4_cbeg, c_g4_l4_cend;
+  typename AT::t_int_1d d_g4_leaf_pow;             // leaf power (kl)
+  typename AT::t_int_1d_const_um c_g4_leaf_pow;
+  typename AT::t_kkfloat_1d d_g4_leaf_c;           // leaf coefficient
+  typename AT::t_kkfloat_1d_const_um c_g4_leaf_c;
+
+ public:
+
+  void build_grouped_tables();
+
  private:
 
   // Tools for compute functions
@@ -185,6 +240,19 @@ class chimesFFKokkos : public chimesFF
   void poly_3B(KK_FLOAT &e, KK_FLOAT *f, int ncoeffs_3b, int tripidx, int idx,
                KK_FLOAT* Tn_ij, KK_FLOAT* Tn_ik, KK_FLOAT* Tn_jk,
                KK_FLOAT* Tnd_ij, KK_FLOAT* Tnd_ik, KK_FLOAT* Tnd_jk) const;
+
+  // Coefficient-tree evaluator; walks the flattened tree rooted at type_idx.
+  KOKKOS_INLINE_FUNCTION
+  void poly_3B_grouped(KK_FLOAT &e, KK_FLOAT *f, int type_idx,
+                       KK_FLOAT* Tn_ij, KK_FLOAT* Tn_ik, KK_FLOAT* Tn_jk,
+                       KK_FLOAT* Tnd_ij, KK_FLOAT* Tnd_ik, KK_FLOAT* Tnd_jk) const;
+
+  KOKKOS_INLINE_FUNCTION
+  void poly_4B_grouped(KK_FLOAT &e, KK_FLOAT *f, int type_idx,
+                       KK_FLOAT* Tn_ij, KK_FLOAT* Tn_ik, KK_FLOAT* Tn_il,
+                       KK_FLOAT* Tn_jk, KK_FLOAT* Tn_jl, KK_FLOAT* Tn_kl,
+                       KK_FLOAT* Tnd_ij, KK_FLOAT* Tnd_ik, KK_FLOAT* Tnd_il,
+                       KK_FLOAT* Tnd_jk, KK_FLOAT* Tnd_jl, KK_FLOAT* Tnd_kl) const;
 
   // Evaluates the 3-Body chebyshev polynomial in dense format
 
@@ -271,35 +339,63 @@ template<class DeviceType>
 KOKKOS_INLINE_FUNCTION
 void chimesFFKokkos<DeviceType>::get_fcut(const KK_FLOAT dx, const KK_FLOAT outer_cutoff, KK_FLOAT & fcut, KK_FLOAT & fcutderiv) const
 {
-  KK_FLOAT fcut0;
-  KK_FLOAT fcut0_deriv;
-
   if (fcut_type == fcutType::CUBIC) {
-    fcut0 = (1.0 - dx/outer_cutoff);
-    fcut = pow(fcut0,3.0);
-    fcutderiv = pow(fcut0,2.0);
+    const KK_FLOAT fcut0 = (1.0 - dx/outer_cutoff);
+    fcut = fcut0*fcut0*fcut0;               // was pow(fcut0,3.0)
+    fcutderiv = fcut0*fcut0;                // was pow(fcut0,2.0)
     fcutderiv *= -1.0 * 3.0 /outer_cutoff;
   } else if (fcut_type == fcutType::TERSOFF) {
 
-    KK_FLOAT THRESH = outer_cutoff-fcut_var*outer_cutoff;
+    // The modified-sine ramp is evaluated from a Taylor series of sin(pi*s)
+    // rather than a library sin()/cos() call: double-precision transcendentals
+    // are slow on the GPU, and this cutoff is on the 2-/3-/4-body hot path.
+    // See src/MANYBODY/chimesFF.cpp (chimes_fcut_batch) for the CPU original.
+    //
+    // pi is CHIMES_PI (pi truncated to 12 digits); the cutoff is defined in
+    // terms of it, so sin(x + CHIMES_PI) is not exactly -sin(x).  PI_PHASE folds
+    // that residual into the ramp midpoint so the series reproduces the original
+    // argument.  a[] are the coefficients of sin(pi*s) = s*sum_k a[k]*s^(2k),
+    // b[k] = (2k+1)*a[k] are those of its s-derivative pi*cos(pi*s).
 
-    if (dx < THRESH)        // Case 1: Our pair distance is less than the fcut kick-in distance
-    {
+    constexpr KK_FLOAT PI_PHASE = 6.587282140275116e-14;
+    constexpr KK_FLOAT a[10] = {
+      3.14159265359000006157e+00, -5.16771278005099077291e+00,
+      2.55016403987818485177e+00, -5.99264529321068328827e-01,
+      8.21458866111769159257e-02, -7.37043094571968905593e-03,
+      4.66302805768011756956e-04, -2.19153534478518640662e-05,
+      7.95205400148441492740e-07, -2.29484289972985861299e-08};
+    constexpr KK_FLOAT b[10] = {
+      3.14159265359000006157e+00, -1.55031383401529723187e+01,
+      1.27508201993909242589e+01, -4.19485170524747807974e+00,
+      7.39312979500592271087e-01, -8.10747404029165813499e-02,
+      6.06193647498415311148e-03, -3.28730301717777937277e-04,
+      1.35184918025235052707e-05, -4.36020150948673113306e-07};
+
+    const KK_FLOAT THRESH = outer_cutoff - fcut_var*outer_cutoff;
+
+    if (dx < THRESH) {         // Case 1: distance is less than the fcut kick-in distance
       fcut = 1.0;
       fcutderiv = 0.0;
-    }
-    else if (dx > outer_cutoff)        // Case 2: Our pair distance is greater than the cutoff
-    {
+    } else if (dx > outer_cutoff) {    // Case 2: distance is greater than the cutoff
       fcut = 0.0;
       fcutderiv = 0.0;
-    }
-    else                // Case 3: We'll use our modified sin function
-    {
-      fcut0 = (dx-THRESH) / (outer_cutoff-THRESH) * pi + pi/2.0;
-      fcut0_deriv = pi / (outer_cutoff - THRESH);
+    } else {                   // Case 3: modified sine ramp, evaluated as a series
+      const KK_FLOAT fcut_span = outer_cutoff - THRESH;
+      const KK_FLOAT fcut_dscale = 1.0 / fcut_span;
+      const KK_FLOAT fcut_mid = 0.5*(THRESH + outer_cutoff) - PI_PHASE*fcut_span;
 
-      fcut = 0.5 + 0.5 * sin(fcut0);
-      fcutderiv  = 0.5 * cos(fcut0) * fcut0_deriv;
+      const KK_FLOAT s = (dx - fcut_mid) * fcut_dscale;
+      const KK_FLOAT y = s*s;
+
+      KK_FLOAT p = a[9];
+      KK_FLOAT q = b[9];
+      for (int k = 8; k >= 0; k--) {
+        p = p*y + a[k];
+        q = q*y + b[k];
+      }
+
+      fcut = 0.5 - 0.5 * (p * s);             // 0.5 + 0.5*sin(fcut0), fcut0 = pi*s + pi/2
+      fcutderiv = -0.5 * q * fcut_dscale;     // 0.5*cos(fcut0)*d(fcut0)/ddx
     }
   }
 }

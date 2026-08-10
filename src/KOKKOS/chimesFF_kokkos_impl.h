@@ -403,6 +403,250 @@ void chimesFFKokkos<DeviceType>::read_parameters(string paramfile)
   c_atom_int_quad_map = d_atom_int_quad_map;
 }
 
+/* ----------------------------------------------------------------------
+   Build the coefficient-tree ("grouped") representation of poly_3B on the host
+   and flatten it into device Views.  Mirrors build_grouped +
+   build_interaction_tables (3-body part) in src/MANYBODY/chimesFF.cpp, but keyed
+   by the packed atom-type index type_idx that compute_3B already forms, and
+   emitted as explicit parent->child global-index ranges.  Must run after the
+   base read_parameters and build_pair_int_trip_map (the maps it reads).
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+void chimesFFKokkos<DeviceType>::build_grouped_tables()
+{
+  const int n = natmtyps;
+
+  // Setting CHIMES_NO_TREE forces the flat poly_3B/4B paths (for A/B comparison
+  // and per-atom force validation): every type_idx keeps l0_beg = -1.
+  const bool disable_tree = (getenv("CHIMES_NO_TREE") != nullptr);
+
+  // Cost model constants, matching the CPU build_grouped.
+  const double NODE_COST = 6.0;
+
+  // Mirror helpers.  Guarantee at least length 1 so empty arrays still allocate
+  // a valid device pointer (compute reads l0_beg unconditionally).
+  auto copy_int = [&](typename AT::t_int_1d &d, typename AT::t_int_1d_const_um &c,
+                      const std::vector<int> &h, const char *name) {
+    const int len = std::max((int) h.size(), 1);
+    LAMMPS_NS::MemKK::realloc_kokkos(d, name, len);
+    auto hv = Kokkos::create_mirror_view(d);
+    for (int m = 0; m < (int) h.size(); m++) hv[m] = h[m];
+    Kokkos::deep_copy(d, hv);
+    c = d;
+  };
+  auto copy_flt = [&](typename AT::t_kkfloat_1d &d, typename AT::t_kkfloat_1d_const_um &c,
+                      const std::vector<double> &h, const char *name) {
+    const int len = std::max((int) h.size(), 1);
+    LAMMPS_NS::MemKK::realloc_kokkos(d, name, len);
+    auto hv = Kokkos::create_mirror_view(d);
+    for (int m = 0; m < (int) h.size(); m++) hv[m] = h[m];
+    Kokkos::deep_copy(d, hv);
+    c = d;
+  };
+
+  // Build one cluster type's tree over the leading npairs-1 powers and append it
+  // to the per-level flattened arrays; returns false (leaving beg=-1) if the tree
+  // is rejected by the cost model.  h_pow[d]/h_cbeg[d]/h_cend[d] hold level-d
+  // nodes; h_leaf_pow/h_leaf_c hold the leaves.  flatpow[c*npairs+p] is the power
+  // of runtime pair-slot p for sorted-input coefficient c; params[c] its value.
+  auto build_one = [&](int npairs, int ncoeffs, const std::vector<int> &flatpow_in,
+                       const std::vector<double> &params,
+                       std::vector<int> *h_pow, std::vector<int> *h_cbeg,
+                       std::vector<int> *h_cend, std::vector<int> &h_leaf_pow,
+                       std::vector<double> &h_leaf_c, int &out_beg, int &out_end) -> void {
+    const int nlevels = npairs - 1;
+
+    // Sort coefficients lexicographically by power tuple so every subtree is a
+    // contiguous run.
+    std::vector<int> order(ncoeffs);
+    for (int c = 0; c < ncoeffs; c++) order[c] = c;
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+      for (int p = 0; p < npairs; p++) {
+        const int pa = flatpow_in[(size_t) a * npairs + p];
+        const int pb = flatpow_in[(size_t) b * npairs + p];
+        if (pa != pb) return pa < pb;
+      }
+      return false;
+    });
+
+    // Leaves (last pair index), in sorted order.
+    std::vector<int> leaf_pow(ncoeffs);
+    std::vector<double> leaf_c(ncoeffs);
+    for (int c = 0; c < ncoeffs; c++) {
+      leaf_pow[c] = flatpow_in[(size_t) order[c] * npairs + nlevels];
+      leaf_c[c] = params[order[c]];
+    }
+
+    // Split the sorted range level by level.  level_start[d] is the CSR from
+    // level d to level d+1 (or to leaves for d == nlevels-1).
+    std::vector<std::vector<int>> level_pow(nlevels), level_start(nlevels);
+    std::vector<std::pair<int,int>> ranges(1, std::make_pair(0, ncoeffs));
+
+    for (int d = 0; d < nlevels; d++) {
+      std::vector<std::pair<int,int>> child;
+      for (size_t r = 0; r < ranges.size(); r++) {
+        int c = ranges[r].first;
+        while (c < ranges[r].second) {
+          const int v = flatpow_in[(size_t) order[c] * npairs + d];
+          int c2 = c;
+          while ((c2 < ranges[r].second) &&
+                 (flatpow_in[(size_t) order[c2] * npairs + d] == v)) c2++;
+          level_pow[d].push_back(v);
+          child.push_back(std::make_pair(c, c2));
+          c = c2;
+        }
+      }
+      if (d > 0) {
+        level_start[d - 1].assign(ranges.size() + 1, 0);
+        size_t node = 0, done = 0;
+        for (size_t r = 0; r < ranges.size(); r++) {
+          while ((node < child.size()) && (child[node].first < ranges[r].second)) {
+            node++; done++;
+          }
+          level_start[d - 1][r + 1] = done;
+        }
+      }
+      ranges.swap(child);
+    }
+
+    // Deepest level's children are the leaf coefficients themselves.
+    level_start[nlevels - 1].assign(ranges.size() + 1, 0);
+    for (size_t r = 0; r < ranges.size(); r++)
+      level_start[nlevels - 1][r] = ranges[r].first;
+    level_start[nlevels - 1][ranges.size()] = ncoeffs;
+
+    // Cost model: keep the tree only when it clearly beats the flat loop.
+    const double flat_cost = (double) ncoeffs * (npairs * npairs + 3);
+    double grouped_cost = 4.0 * ncoeffs;
+    for (int d = nlevels - 1; d >= 0; d--) {
+      const double nacc = nlevels - d + 1;
+      grouped_cost += (double) level_pow[d].size() * (2.0 * nacc + NODE_COST);
+    }
+    if (disable_tree) return;                        // forced flat path
+    if (grouped_cost * 1.25 > flat_cost) return;     // leave flat, beg stays -1
+
+    // Emit deepest-first so each level points at absolute child ranges: leaves
+    // first, then level nlevels-1 ... level 0.
+    std::vector<int> base(nlevels);
+    const int leaf_base = (int) h_leaf_pow.size();
+    for (int c = 0; c < ncoeffs; c++) {
+      h_leaf_pow.push_back(leaf_pow[c]);
+      h_leaf_c.push_back(leaf_c[c]);
+    }
+    for (int d = nlevels - 1; d >= 0; d--) {
+      const int child_base = (d == nlevels - 1) ? leaf_base : base[d + 1];
+      base[d] = (int) h_pow[d].size();
+      const int nd = (int) level_pow[d].size();
+      for (int r = 0; r < nd; r++) {
+        h_pow[d].push_back(level_pow[d][r]);
+        h_cbeg[d].push_back(child_base + level_start[d][r]);
+        h_cend[d].push_back(child_base + level_start[d][r + 1]);
+      }
+    }
+    out_beg = base[0];
+    out_end = base[0] + (int) level_pow[0].size();
+  };
+
+  // ---- 3-body: two group levels (ij, ik) over a leaf (jk) ----
+  {
+    const int npairs = 3;
+    const int ntypes3 = n * n * n;
+    std::vector<int> h_l0_beg(ntypes3, -1), h_l0_end(ntypes3, 0);
+    std::vector<int> h_pow[2], h_cbeg[2], h_cend[2];
+    std::vector<int> h_leaf_pow;
+    std::vector<double> h_leaf_c;
+
+    if (poly_orders[1] > 0) {
+      for (int i = 0; i < n; i++)
+        for (int j = 0; j < n; j++)
+          for (int k = 0; k < n; k++) {
+            const int type_idx = (i * n + j) * n + k;
+            const int tripidx = atom_int_trip_map[type_idx];
+            if (tripidx < 0) continue;
+            const int ncoeffs = ncoeffs_3b[tripidx];
+            if (ncoeffs <= 0) continue;
+
+            const std::vector<int> &map = pair_int_trip_map[type_idx];
+            std::vector<int> flatpow((size_t) ncoeffs * npairs);
+            std::vector<double> params(ncoeffs);
+            for (int c = 0; c < ncoeffs; c++) {
+              for (int p = 0; p < npairs; p++)
+                flatpow[(size_t) c * npairs + p] = chimes_3b_powers[tripidx][c][map[p]];
+              params[c] = chimes_3b_params[tripidx][c];
+            }
+            build_one(npairs, ncoeffs, flatpow, params, h_pow, h_cbeg, h_cend,
+                      h_leaf_pow, h_leaf_c, h_l0_beg[type_idx], h_l0_end[type_idx]);
+          }
+    }
+
+    copy_int(d_g3_l0_beg, c_g3_l0_beg, h_l0_beg, "chimes:g3_l0_beg");
+    copy_int(d_g3_l0_end, c_g3_l0_end, h_l0_end, "chimes:g3_l0_end");
+    copy_int(d_g3_l0_pow, c_g3_l0_pow, h_pow[0], "chimes:g3_l0_pow");
+    copy_int(d_g3_l0_cbeg, c_g3_l0_cbeg, h_cbeg[0], "chimes:g3_l0_cbeg");
+    copy_int(d_g3_l0_cend, c_g3_l0_cend, h_cend[0], "chimes:g3_l0_cend");
+    copy_int(d_g3_l1_pow, c_g3_l1_pow, h_pow[1], "chimes:g3_l1_pow");
+    copy_int(d_g3_l1_cbeg, c_g3_l1_cbeg, h_cbeg[1], "chimes:g3_l1_cbeg");
+    copy_int(d_g3_l1_cend, c_g3_l1_cend, h_cend[1], "chimes:g3_l1_cend");
+    copy_int(d_g3_leaf_pow, c_g3_leaf_pow, h_leaf_pow, "chimes:g3_leaf_pow");
+    copy_flt(d_g3_leaf_c, c_g3_leaf_c, h_leaf_c, "chimes:g3_leaf_c");
+  }
+
+  // ---- 4-body: five group levels (ij, ik, il, jk, jl) over a leaf (kl) ----
+  {
+    const int npairs = 6;
+    const int ntypes4 = n * n * n * n;
+    std::vector<int> h_l0_beg(ntypes4, -1), h_l0_end(ntypes4, 0);
+    std::vector<int> h_pow[5], h_cbeg[5], h_cend[5];
+    std::vector<int> h_leaf_pow;
+    std::vector<double> h_leaf_c;
+
+    if (poly_orders[2] > 0) {
+      for (int i = 0; i < n; i++)
+        for (int j = 0; j < n; j++)
+          for (int k = 0; k < n; k++)
+            for (int l = 0; l < n; l++) {
+              const int type_idx = ((i * n + j) * n + k) * n + l;
+              const int quadidx = atom_int_quad_map[type_idx];
+              if (quadidx < 0) continue;
+              const int ncoeffs = ncoeffs_4b[quadidx];
+              if (ncoeffs <= 0) continue;
+
+              const std::vector<int> &map = pair_int_quad_map[type_idx];
+              std::vector<int> flatpow((size_t) ncoeffs * npairs);
+              std::vector<double> params(ncoeffs);
+              for (int c = 0; c < ncoeffs; c++) {
+                for (int p = 0; p < npairs; p++)
+                  flatpow[(size_t) c * npairs + p] = chimes_4b_powers[quadidx][c][map[p]];
+                params[c] = chimes_4b_params[quadidx][c];
+              }
+              build_one(npairs, ncoeffs, flatpow, params, h_pow, h_cbeg, h_cend,
+                        h_leaf_pow, h_leaf_c, h_l0_beg[type_idx], h_l0_end[type_idx]);
+            }
+    }
+
+    copy_int(d_g4_l0_beg, c_g4_l0_beg, h_l0_beg, "chimes:g4_l0_beg");
+    copy_int(d_g4_l0_end, c_g4_l0_end, h_l0_end, "chimes:g4_l0_end");
+    copy_int(d_g4_l0_pow, c_g4_l0_pow, h_pow[0], "chimes:g4_l0_pow");
+    copy_int(d_g4_l0_cbeg, c_g4_l0_cbeg, h_cbeg[0], "chimes:g4_l0_cbeg");
+    copy_int(d_g4_l0_cend, c_g4_l0_cend, h_cend[0], "chimes:g4_l0_cend");
+    copy_int(d_g4_l1_pow, c_g4_l1_pow, h_pow[1], "chimes:g4_l1_pow");
+    copy_int(d_g4_l1_cbeg, c_g4_l1_cbeg, h_cbeg[1], "chimes:g4_l1_cbeg");
+    copy_int(d_g4_l1_cend, c_g4_l1_cend, h_cend[1], "chimes:g4_l1_cend");
+    copy_int(d_g4_l2_pow, c_g4_l2_pow, h_pow[2], "chimes:g4_l2_pow");
+    copy_int(d_g4_l2_cbeg, c_g4_l2_cbeg, h_cbeg[2], "chimes:g4_l2_cbeg");
+    copy_int(d_g4_l2_cend, c_g4_l2_cend, h_cend[2], "chimes:g4_l2_cend");
+    copy_int(d_g4_l3_pow, c_g4_l3_pow, h_pow[3], "chimes:g4_l3_pow");
+    copy_int(d_g4_l3_cbeg, c_g4_l3_cbeg, h_cbeg[3], "chimes:g4_l3_cbeg");
+    copy_int(d_g4_l3_cend, c_g4_l3_cend, h_cend[3], "chimes:g4_l3_cend");
+    copy_int(d_g4_l4_pow, c_g4_l4_pow, h_pow[4], "chimes:g4_l4_pow");
+    copy_int(d_g4_l4_cbeg, c_g4_l4_cbeg, h_cbeg[4], "chimes:g4_l4_cbeg");
+    copy_int(d_g4_l4_cend, c_g4_l4_cend, h_cend[4], "chimes:g4_l4_cend");
+    copy_int(d_g4_leaf_pow, c_g4_leaf_pow, h_leaf_pow, "chimes:g4_leaf_pow");
+    copy_flt(d_g4_leaf_c, c_g4_leaf_c, h_leaf_c, "chimes:g4_leaf_c");
+  }
+}
+
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
@@ -540,7 +784,9 @@ void chimesFFKokkos<DeviceType>::compute_2B(const KK_FLOAT dx, const KK_FLOAT* d
 
   const int pair_idx = c_atom_int_pair_map(typ_idxs[0]*natmtyps + typ_idxs[1]);
 
-  //if (dx >= c_chimes_2b_cutoff(pair_idx,1)) return;
+  // The 2-body list is a skin-padded superset (rebuilt only at reneighbor), so
+  // apply the exact cutoff here.
+  if (dx >= c_chimes_2b_cutoff(pair_idx,1)) return;
 
   set_cheby_polys(Tn, Tnd, dx, c_morse_var[pair_idx], c_chimes_2b_cutoff(pair_idx,0), c_chimes_2b_cutoff(pair_idx,1), d_poly_orders[0]);
 
@@ -677,23 +923,23 @@ void chimesFFKokkos<DeviceType>::compute_3B(const KK_FLOAT* dx, const KK_FLOAT* 
   // Check whether cutoffs are within allowed ranges
   //auto c_mapped_pair_idx = c_pair_int_trip_map[type_idx];
 
+  // The many-body list is a skin-padded superset (rebuilt only at reneighbor),
+  // so apply the exact cutoffs here.  Any pair beyond its cutoff makes the whole
+  // triplet contribute nothing.
   const KK_FLOAT cutoff_00 = c_chimes_3b_cutoff(tripidx,c_pair_int_trip_map(type_idx,0),0);
   const KK_FLOAT cutoff_0 = c_chimes_3b_cutoff(tripidx,c_pair_int_trip_map(type_idx,0),1);
 
-  //if (dx[0] >= cutoff_0) // ij
-  //  return;
+  if (dx[0] >= cutoff_0) return; // ij
 
   const KK_FLOAT cutoff_01 = c_chimes_3b_cutoff(tripidx,c_pair_int_trip_map(type_idx,1),0);
   const KK_FLOAT cutoff_1 = c_chimes_3b_cutoff(tripidx,c_pair_int_trip_map(type_idx,1),1);
 
-  //if (dx[1] >= cutoff_1) // ik
-  //  return;
+  if (dx[1] >= cutoff_1) return; // ik
 
   const KK_FLOAT cutoff_02 = c_chimes_3b_cutoff(tripidx,c_pair_int_trip_map(type_idx,2),0);
   const KK_FLOAT cutoff_2 = c_chimes_3b_cutoff(tripidx,c_pair_int_trip_map(type_idx,2),1);
 
-  //if (dx[2] >= cutoff_2) // jk
-  //  return;
+  if (dx[2] >= cutoff_2) return; // jk
 
  const int pair_type_1 = c_atom_int_pair_map(typ_idxs[0]*natmtyps + typ_idxs[1]);
  const int pair_type_2 = c_atom_int_pair_map(typ_idxs[0]*natmtyps + typ_idxs[2]);
@@ -727,7 +973,11 @@ void chimesFFKokkos<DeviceType>::compute_3B(const KK_FLOAT* dx, const KK_FLOAT* 
 
   // Start the force/stress/energy calculation
 
-  if (!dense_coeffs) {
+  if (c_g3_l0_beg(type_idx) >= 0) {
+    // Coefficient tree accepted for this type by the host cost model.
+    poly_3B_grouped(poly, dpoly_dx, type_idx,
+                    Tn_ij, Tn_ik, Tn_jk, Tnd_ij, Tnd_ik, Tnd_jk);
+  } else if (!dense_coeffs) {
     poly_3B(poly, dpoly_dx, c_ncoeffs_3b[tripidx], tripidx, type_idx,
             Tn_ij, Tn_ik, Tn_jk, Tnd_ij, Tnd_ik, Tnd_jk);
   } else {
@@ -936,41 +1186,37 @@ void chimesFFKokkos<DeviceType>::compute_4B(const KK_FLOAT* dx, const KK_FLOAT* 
 */
   // These speed up fcut calculations by a LOT
 
+  // The many-body list is a skin-padded superset (rebuilt only at reneighbor),
+  // so apply the exact cutoffs here.
   const KK_FLOAT cutoff_00 = c_chimes_4b_cutoff(quadidx,c_pair_int_quad_map(idx,0),0);
   const KK_FLOAT cutoff_0 = c_chimes_4b_cutoff(quadidx,c_pair_int_quad_map(idx,0),1);
 
-  //if (dx[0] >= cutoff_0) // ij
-  //  return;
+  if (dx[0] >= cutoff_0) return; // ij
 
   const KK_FLOAT cutoff_01 = c_chimes_4b_cutoff(quadidx,c_pair_int_quad_map(idx,1),0);
   const KK_FLOAT cutoff_1 = c_chimes_4b_cutoff(quadidx,c_pair_int_quad_map(idx,1),1);
 
-  //if (dx[1] >= cutoff_1) // ik
-  //  return;
+  if (dx[1] >= cutoff_1) return; // ik
 
   const KK_FLOAT cutoff_02 = c_chimes_4b_cutoff(quadidx,c_pair_int_quad_map(idx,2),0);
   const KK_FLOAT cutoff_2 = c_chimes_4b_cutoff(quadidx,c_pair_int_quad_map(idx,2),1);
 
-  //if (dx[2] >= cutoff_2) // il
-  //  return;
+  if (dx[2] >= cutoff_2) return; // il
 
   const KK_FLOAT cutoff_03 = c_chimes_4b_cutoff(quadidx,c_pair_int_quad_map(idx,3),0);
   const KK_FLOAT cutoff_3 = c_chimes_4b_cutoff(quadidx,c_pair_int_quad_map(idx,3),1);
 
-  //if (dx[3] >= cutoff_3) // jk
-  //  return;
+  if (dx[3] >= cutoff_3) return; // jk
 
   const KK_FLOAT cutoff_04 = c_chimes_4b_cutoff(quadidx,c_pair_int_quad_map(idx,4),0);
   const KK_FLOAT cutoff_4 = c_chimes_4b_cutoff(quadidx,c_pair_int_quad_map(idx,4),1);
 
-  //if (dx[4] >= cutoff_4) // jl
-  //  return;
+  if (dx[4] >= cutoff_4) return; // jl
 
   const KK_FLOAT cutoff_05 = c_chimes_4b_cutoff(quadidx,c_pair_int_quad_map(idx,5),0);
   const KK_FLOAT cutoff_5 = c_chimes_4b_cutoff(quadidx,c_pair_int_quad_map(idx,5),1);
 
-  //if (dx[5] >= cutoff_5) // kl
-  //  return;
+  if (dx[5] >= cutoff_5) return; // kl
 
   // At this point, all distances are within allowed ranges. We can now proceed to the force/stress/energy calculation
 
@@ -1031,7 +1277,13 @@ void chimesFFKokkos<DeviceType>::compute_4B(const KK_FLOAT* dx, const KK_FLOAT* 
 
   KK_FLOAT poly, dpoly_dx[npairs];
 
-  //if (!dense_coeffs) {
+  // NOTE: the 4-body coefficient tree (poly_4B_grouped, built in
+  // build_grouped_tables) was measured to be a net slowdown on TATB and is left
+  // disabled: with a low 4-body polynomial order the per-coefficient count is
+  // small, so the flat unrolled loop below beats the tree's node bookkeeping and
+  // its extra live accumulators (which lower this register-heavy kernel's
+  // occupancy further).  The tree path is kept for models with higher 4-body
+  // orders; enable by testing c_g4_l0_beg(idx) >= 0 here.
   if (1) {
     poly_4B(poly, dpoly_dx, c_ncoeffs_4b[quadidx], quadidx, idx,
             Tn_ij, Tn_ik, Tn_il, Tn_jk, Tn_jl, Tn_kl, Tnd_ij, Tnd_ik,
@@ -1389,6 +1641,176 @@ void chimesFFKokkos<DeviceType>::poly_3B(KK_FLOAT &e, KK_FLOAT *f, int ncoeffs_3
     f[1] += coeff * Tnd_ik[powers[1]] * Tn_ij[powers[0]] * Tn_jk[powers[2]];
     f[2] += coeff * Tnd_jk[powers[2]] * Tn_ij[powers[0]] * Tn_ik[powers[1]];
   }
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+KOKKOS_INLINE_FUNCTION
+void chimesFFKokkos<DeviceType>::poly_3B_grouped(KK_FLOAT &e, KK_FLOAT *f, int type_idx,
+                                                 KK_FLOAT* Tn_ij, KK_FLOAT* Tn_ik, KK_FLOAT* Tn_jk,
+                                                 KK_FLOAT* Tnd_ij, KK_FLOAT* Tnd_ik, KK_FLOAT* Tnd_jk) const
+// Same sum as poly_3B, evaluated over the coefficient tree.  Coefficients that
+// share p_ij and p_ik share the products of those two Chebyshev factors, so the
+// leaf costs two multiply-adds instead of the twelve multiplies the flat loop
+// needed.  The summation order changes, so this is not bit-for-bit poly_3B.
+// Caller must have checked c_g3_l0_beg(type_idx) >= 0.
+{
+  KK_FLOAT E = 0.0, F0 = 0.0, F1 = 0.0, F2 = 0.0;
+
+  const int a0 = c_g3_l0_beg(type_idx);
+  const int a1 = c_g3_l0_end(type_idx);
+
+  for (int a = a0; a < a1; a++) {
+    const int p0 = c_g3_l0_pow(a);
+    const KK_FLOAT t0 = Tn_ij[p0];
+    const KK_FLOAT d0 = Tnd_ij[p0];
+
+    KK_FLOAT A = 0.0, A1 = 0.0, A2 = 0.0;
+
+    const int b0 = c_g3_l0_cbeg(a);
+    const int b1 = c_g3_l0_cend(a);
+
+    for (int b = b0; b < b1; b++) {
+      const int p1 = c_g3_l1_pow(b);
+      const KK_FLOAT t1 = Tn_ik[p1];
+      const KK_FLOAT d1 = Tnd_ik[p1];
+
+      KK_FLOAT S = 0.0, S2 = 0.0;
+
+      const int c0 = c_g3_l1_cbeg(b);
+      const int c1 = c_g3_l1_cend(b);
+
+      for (int c = c0; c < c1; c++) {
+        const KK_FLOAT coeff = c_g3_leaf_c(c);
+        const int p2 = c_g3_leaf_pow(c);
+
+        S  += coeff * Tn_jk[p2];
+        S2 += coeff * Tnd_jk[p2];
+      }
+
+      A  += t1 * S;
+      A1 += d1 * S;
+      A2 += t1 * S2;
+    }
+
+    E  += t0 * A;
+    F0 += d0 * A;
+    F1 += t0 * A1;
+    F2 += t0 * A2;
+  }
+
+  e = E;
+  f[0] = F0;
+  f[1] = F1;
+  f[2] = F2;
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+KOKKOS_INLINE_FUNCTION
+void chimesFFKokkos<DeviceType>::poly_4B_grouped(KK_FLOAT &e, KK_FLOAT *f, int type_idx,
+                                                 KK_FLOAT* Tn_ij, KK_FLOAT* Tn_ik, KK_FLOAT* Tn_il,
+                                                 KK_FLOAT* Tn_jk, KK_FLOAT* Tn_jl, KK_FLOAT* Tn_kl,
+                                                 KK_FLOAT* Tnd_ij, KK_FLOAT* Tnd_ik, KK_FLOAT* Tnd_il,
+                                                 KK_FLOAT* Tnd_jk, KK_FLOAT* Tnd_jl, KK_FLOAT* Tnd_kl) const
+// Same sum as poly_4B, over the coefficient tree: five group levels
+// (ij, ik, il, jk, jl) over a leaf (kl).  Each level multiplies the accumulators
+// coming from below by its own Chebyshev value and adds one more for its own
+// derivative.  Summation order changes, so this is not bit-for-bit poly_4B.
+// Caller must have checked c_g4_l0_beg(type_idx) >= 0.
+{
+  KK_FLOAT E = 0.0, F0 = 0.0, F1 = 0.0, F2 = 0.0, F3 = 0.0, F4 = 0.0, F5 = 0.0;
+
+  const int a0 = c_g4_l0_beg(type_idx);
+  const int a1 = c_g4_l0_end(type_idx);
+
+  for (int a = a0; a < a1; a++) {
+    const int p0 = c_g4_l0_pow(a);
+    const KK_FLOAT t0 = Tn_ij[p0];
+    const KK_FLOAT d0 = Tnd_ij[p0];
+
+    KK_FLOAT D = 0.0, D1 = 0.0, D2 = 0.0, D3 = 0.0, D4 = 0.0, D5 = 0.0;
+
+    for (int b = c_g4_l0_cbeg(a); b < c_g4_l0_cend(a); b++) {
+      const int p1 = c_g4_l1_pow(b);
+      const KK_FLOAT t1 = Tn_ik[p1];
+      const KK_FLOAT d1 = Tnd_ik[p1];
+
+      KK_FLOAT C = 0.0, C2 = 0.0, C3 = 0.0, C4 = 0.0, C5 = 0.0;
+
+      for (int c = c_g4_l1_cbeg(b); c < c_g4_l1_cend(b); c++) {
+        const int p2 = c_g4_l2_pow(c);
+        const KK_FLOAT t2 = Tn_il[p2];
+        const KK_FLOAT d2 = Tnd_il[p2];
+
+        KK_FLOAT B = 0.0, B3 = 0.0, B4 = 0.0, B5 = 0.0;
+
+        for (int m = c_g4_l2_cbeg(c); m < c_g4_l2_cend(c); m++) {
+          const int p3 = c_g4_l3_pow(m);
+          const KK_FLOAT t3 = Tn_jk[p3];
+          const KK_FLOAT d3 = Tnd_jk[p3];
+
+          KK_FLOAT A = 0.0, A4 = 0.0, A5 = 0.0;
+
+          for (int nn = c_g4_l3_cbeg(m); nn < c_g4_l3_cend(m); nn++) {
+            const int p4 = c_g4_l4_pow(nn);
+            const KK_FLOAT t4 = Tn_jl[p4];
+            const KK_FLOAT d4 = Tnd_jl[p4];
+
+            KK_FLOAT S = 0.0, S5 = 0.0;
+
+            for (int q = c_g4_l4_cbeg(nn); q < c_g4_l4_cend(nn); q++) {
+              const KK_FLOAT coeff = c_g4_leaf_c(q);
+              const int p5 = c_g4_leaf_pow(q);
+
+              S  += coeff * Tn_kl[p5];
+              S5 += coeff * Tnd_kl[p5];
+            }
+
+            A  += t4 * S;
+            A4 += d4 * S;
+            A5 += t4 * S5;
+          }
+
+          B  += t3 * A;
+          B3 += d3 * A;
+          B4 += t3 * A4;
+          B5 += t3 * A5;
+        }
+
+        C  += t2 * B;
+        C2 += d2 * B;
+        C3 += t2 * B3;
+        C4 += t2 * B4;
+        C5 += t2 * B5;
+      }
+
+      D  += t1 * C;
+      D1 += d1 * C;
+      D2 += t1 * C2;
+      D3 += t1 * C3;
+      D4 += t1 * C4;
+      D5 += t1 * C5;
+    }
+
+    E  += t0 * D;
+    F0 += d0 * D;
+    F1 += t0 * D1;
+    F2 += t0 * D2;
+    F3 += t0 * D3;
+    F4 += t0 * D4;
+    F5 += t0 * D5;
+  }
+
+  e = E;
+  f[0] = F0;
+  f[1] = F1;
+  f[2] = F2;
+  f[3] = F3;
+  f[4] = F4;
+  f[5] = F5;
 }
 
 /* ---------------------------------------------------------------------- */

@@ -159,6 +159,11 @@ void PairCHIMESKokkos<DeviceType>::coeff(int narg, char **arg)
     h_chimes_type[i] = chimes_type[i];
 
   Kokkos::deep_copy(d_chimes_type,h_chimes_type);
+
+  // Build the coefficient-tree ("grouped") tables now that read_parameters and
+  // build_pair_int_trip_map/quad_map (called via PairCHIMES::coeff above) have
+  // populated the maps the tree is keyed on.
+  chimes_calculatorKK.build_grouped_tables();
 }
 
 /* ---------------------------------------------------------------------- */
@@ -195,6 +200,21 @@ void PairCHIMESKokkos<DeviceType>::build_mb_neighlists()
 
   if (maxcut_4b > maxcut_3b)
     error->all(FLERR,"KOKKOS ChIMES assumes 3-body cutoffs >= 4-body cutoffs");
+
+  // The many-body (2/3/4-mer) lists are rebuilt from the LAMMPS half list on
+  // every step, using the exact cutoffs, so no skin padding is needed here.
+  //
+  // (An earlier design rebuilt these lists only at reneighbor (neighbor->ago==0)
+  // and padded the build cutoffs by the neighbor skin so they stayed valid
+  // between rebuilds.  On TATB that was a net slowdown: the 4-body cutoff is
+  // small relative to the skin, so padding inflated the 4-mer list ~3x and the
+  // extra per-step compute over that larger candidate set cost far more than the
+  // saved neighbor-list builds.  Rebuilding tight lists every step is cheaper on
+  // the GPU, where the build kernels are fast and well-occupied.)
+
+  mb_skin = 0.0;
+  maxcut_3b_padded = maxcut_3b + mb_skin;
+  maxcut_4b_padded = maxcut_4b + mb_skin;
 
   // List gets built based on atoms owned by calling proc
 
@@ -298,7 +318,7 @@ void PairCHIMESKokkos<DeviceType>::neigh_2B_item(const int& ii, int &offset, con
 
     const int pair_idx = chimes_calculatorKK.c_atom_int_pair_map(typ_idxs[0]*natmtyps + typ_idxs[1]);
 
-    if (dist_ij >= chimes_calculatorKK.c_chimes_2b_cutoff(pair_idx,1)) continue;
+    if (dist_ij >= chimes_calculatorKK.c_chimes_2b_cutoff(pair_idx,1) + mb_skin) continue;
 
     if (final) {
       if (offset < max_2mers) {
@@ -320,8 +340,13 @@ void PairCHIMESKokkos<DeviceType>::neigh_3B_item(const int& ii, int &offset, con
   const int i = d_neighborlist_2mers(ii,0);
   const int j = d_neighborlist_2mers(ii,1);
 
+  // Padded cutoffs: the list is rebuilt only at reneighbor, so include every
+  // candidate that could enter a true cutoff before the next rebuild.  The
+  // compute kernel re-applies the exact cutoffs.
+  const KK_FLOAT skin = mb_skin;
+
   const KK_FLOAT dist_ij = get_dist(i,j);
-  if (dist_ij >= maxcut_3b) return;
+  if (dist_ij >= maxcut_3b_padded) return;
 
   const tagint itag = tag[i];
   const tagint jtag = tag[j];
@@ -351,13 +376,13 @@ void PairCHIMESKokkos<DeviceType>::neigh_3B_item(const int& ii, int &offset, con
 
     const KK_FLOAT dist_ik = get_dist(i,k);
 
-    if (dist_ik >= maxcut_3b) continue;
+    if (dist_ik >= maxcut_3b_padded) continue;
 
     // Check jk distance
 
     const KK_FLOAT dist_jk = get_dist(j,k);
 
-    if ((dist_ij < maxcut_3b) && (dist_ik < maxcut_3b) && (dist_jk < maxcut_3b))
+    if ((dist_ij < maxcut_3b_padded) && (dist_ik < maxcut_3b_padded) && (dist_jk < maxcut_3b_padded))
     {
       typ_idxs[2] = d_chimes_type[type[k]-1];
 
@@ -367,19 +392,19 @@ void PairCHIMESKokkos<DeviceType>::neigh_3B_item(const int& ii, int &offset, con
       if (tripidx < 0) // Skipping an excluded interaction
         continue;
 
-      // Check whether cutoffs are within allowed ranges
+      // Check whether cutoffs are within allowed ranges (padded by skin)
       //auto d_mapped_pair_idx = d_pair_int_trip_map[type_idx];
 
       const KK_FLOAT cutoff_0 = d_chimes_3b_cutoff(tripidx,d_pair_int_trip_map(type_idx,0),1);
-      if (dist_ij >= cutoff_0) // ij
+      if (dist_ij >= cutoff_0 + skin) // ij
         continue;
 
       const KK_FLOAT cutoff_1 = d_chimes_3b_cutoff(tripidx,d_pair_int_trip_map(type_idx,1),1);
-      if (dist_ik >= cutoff_1) // ik
+      if (dist_ik >= cutoff_1 + skin) // ik
         continue;
 
       const KK_FLOAT cutoff_2 = d_chimes_3b_cutoff(tripidx,d_pair_int_trip_map(type_idx,2),1);
-      if (dist_jk >= cutoff_2) // jk
+      if (dist_jk >= cutoff_2 + skin) // jk
         continue;
 
       // If we're here and valid_3mer == true, then add the triplet to the chimes neigh list
@@ -408,11 +433,14 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESComputeNeigh4Body, c
   const int j = d_neighborlist_3mers(ii,1);
   const int k = d_neighborlist_3mers(ii,2);
 
+  // Padded cutoffs: list rebuilt only at reneighbor; compute re-applies exact cutoffs.
+  const KK_FLOAT skin = mb_skin;
+
   const KK_FLOAT dist_ij = get_dist(i,j);
   const KK_FLOAT dist_ik = get_dist(i,k);
   const KK_FLOAT dist_jk = get_dist(j,k);
 
-  if ((dist_ij >= maxcut_4b) || (dist_ik >= maxcut_4b) || (dist_jk >= maxcut_4b))
+  if ((dist_ij >= maxcut_4b_padded) || (dist_ik >= maxcut_4b_padded) || (dist_jk >= maxcut_4b_padded))
     return;
 
   const tagint itag = tag[i];
@@ -447,17 +475,17 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESComputeNeigh4Body, c
     // Check il distance
 
     const KK_FLOAT dist_il = get_dist(i,l);
-    if (dist_il >= maxcut_4b) continue;
+    if (dist_il >= maxcut_4b_padded) continue;
 
     // Check jl distance
 
     const KK_FLOAT dist_jl = get_dist(j,l);
-    if (dist_jl >= maxcut_4b) continue;
+    if (dist_jl >= maxcut_4b_padded) continue;
 
     // Check kl distance
 
     const KK_FLOAT dist_kl = get_dist(k,l);
-    if (dist_kl >= maxcut_4b) continue;
+    if (dist_kl >= maxcut_4b_padded) continue;
 
     typ_idxs[3] = d_chimes_type[type[l]-1];
 
@@ -469,22 +497,22 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESComputeNeigh4Body, c
     if (quadidx < 0) continue; // Skipping an excluded interaction
 
     const KK_FLOAT cutoff_0 = d_chimes_4b_cutoff(quadidx,d_pair_int_quad_map(idx,0),1);
-    if (dist_ij >= cutoff_0) continue; // ij
+    if (dist_ij >= cutoff_0 + skin) continue; // ij
 
     const KK_FLOAT cutoff_1 = d_chimes_4b_cutoff(quadidx,d_pair_int_quad_map(idx,1),1);
-    if (dist_ik >= cutoff_1) continue; // ik
+    if (dist_ik >= cutoff_1 + skin) continue; // ik
 
     const KK_FLOAT cutoff_2 = d_chimes_4b_cutoff(quadidx,d_pair_int_quad_map(idx,2),1);
-    if (dist_il >= cutoff_2) continue; // il
+    if (dist_il >= cutoff_2 + skin) continue; // il
 
     const KK_FLOAT cutoff_3 = d_chimes_4b_cutoff(quadidx,d_pair_int_quad_map(idx,3),1);
-    if (dist_jk >= cutoff_3) continue; // jk
+    if (dist_jk >= cutoff_3 + skin) continue; // jk
 
     const KK_FLOAT cutoff_4 = d_chimes_4b_cutoff(quadidx,d_pair_int_quad_map(idx,4),1);
-    if (dist_jl >= cutoff_4) continue; // jl
+    if (dist_jl >= cutoff_4 + skin) continue; // jl
 
     const KK_FLOAT cutoff_5 = d_chimes_4b_cutoff(quadidx,d_pair_int_quad_map(idx,5),1);
-    if (dist_kl >= cutoff_5) continue; // kl
+    if (dist_kl >= cutoff_5 + skin) continue; // kl
 
     // If we're here and valid_4mer == true, then add the quadruplet to the chimes neigh list
 
@@ -638,10 +666,10 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
       }
     } else {
       if (neighflag == HALF) {
-        typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute3Body<HALF,0> > policy_3body(0,size_3mers);
+        typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute3Body<HALF,0>,Kokkos::LaunchBounds<128,6> > policy_3body(0,size_3mers);
         Kokkos::parallel_for("Compute3Body", policy_3body, *this);
       } else if (neighflag == HALFTHREAD) {
-        typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute3Body<HALFTHREAD,0> > policy_3body(0,size_3mers);
+        typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute3Body<HALFTHREAD,0>,Kokkos::LaunchBounds<128,6> > policy_3body(0,size_3mers);
         Kokkos::parallel_for("Compute3Body", policy_3body, *this);
       }
     }
