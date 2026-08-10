@@ -111,6 +111,9 @@ class PairCHIMESKokkos : public PairCHIMES
   KOKKOS_INLINE_FUNCTION
   KK_FLOAT get_dist(int i, int j) const;
 
+  KOKKOS_INLINE_FUNCTION
+  KK_FLOAT get_distsq(int i, int j) const;
+
  private:
   int neighflag;
   int inum, maxneigh, chunk_size, chunk_offset;
@@ -118,6 +121,7 @@ class PairCHIMESKokkos : public PairCHIMES
   int size_2mers, size_3mers, size_4mers;
 
   KK_FLOAT maxcut_3b_padded, maxcut_4b_padded, mb_skin;
+  KK_FLOAT maxcut_2b_padded_sq, maxcut_3b_padded_sq, maxcut_4b_padded_sq;
 
   int eflag, vflag;
 
