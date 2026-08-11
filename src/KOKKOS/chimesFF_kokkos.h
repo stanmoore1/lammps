@@ -446,15 +446,21 @@ void chimesFFKokkos<DeviceType>::set_cheby_polys(KK_FLOAT* Tn, KK_FLOAT* Tnd, KK
   // Sets the value of the Chebyshev polynomials (Tn) and their derivatives (Tnd).  Tnd is the derivative
   // with respect to the interatomic distance, not the transformed distance (x).
 
-  // Do the Morse transformation
+  // Do the Morse transformation.  morse and x_diff are per-call constants, so
+  // reciprocate once and multiply: GPU double-precision division is many times
+  // the cost of a multiply, and this runs 3x per 3-body / 6x per 4-body cluster.
 
-  const KK_FLOAT x_min = exp(-1*inner_cutoff/morse);
-  const KK_FLOAT x_max = exp(-1*outer_cutoff/morse);
+  const KK_FLOAT inv_morse = 1.0 / morse;
+
+  const KK_FLOAT x_min = exp(-inner_cutoff * inv_morse);
+  const KK_FLOAT x_max = exp(-outer_cutoff * inv_morse);
 
   const KK_FLOAT x_avg   = 0.5 * (x_max + x_min);
   KK_FLOAT x_diff  = 0.5 * (x_max - x_min);
 
   x_diff *= -1.0; // Special for Morse style
+
+  const KK_FLOAT inv_x_diff = 1.0 / x_diff;
 
   bool out_of_range;
   const KK_FLOAT dx_orig = dx;
@@ -468,9 +474,9 @@ void chimesFFKokkos<DeviceType>::set_cheby_polys(KK_FLOAT* Tn, KK_FLOAT* Tnd, KK
   } else
     out_of_range = false;
 
-  const KK_FLOAT exprlen = exp(-1*dx/morse);
-  const  KK_FLOAT x = (exprlen - x_avg)/x_diff;
-  const KK_FLOAT dx_dr = (-exprlen/morse)/x_diff;
+  const KK_FLOAT exprlen = exp(-dx * inv_morse);
+  const  KK_FLOAT x = (exprlen - x_avg) * inv_x_diff;
+  const KK_FLOAT dx_dr = (-exprlen * inv_morse) * inv_x_diff;
 
   if (!out_of_range) {
 
