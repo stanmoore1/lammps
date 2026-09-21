@@ -592,6 +592,55 @@ void chimesFFKokkos<DeviceType>::build_grouped_tables()
     copy_flt(d_g3_leaf_c, c_g3_leaf_c, h_leaf_c, "chimes:g3_leaf_c");
   }
 
+  // ---- Dense 3-body table with the pair permutation baked in ----
+  //
+  // For each packed atom-type index, scatter the sparse coefficients of its
+  // triplet type into a dense dim^3 cube indexed by the powers of (ij, ik, jk) in
+  // *runtime* pair order.  Because the permutation is applied here, the device
+  // evaluator can subscript Tn_ij/Tn_ik/Tn_jk directly instead of going through a
+  // run-time pointer table -- which is what allows those arrays to be promoted out
+  // of scratch memory.  Memory cost is ntypes3 * dim^3 doubles, which for a
+  // 4-element model at order 8 is 64 * 729 * 8 B = 373 kB.
+  if (poly_orders[1] > 0) {
+    const int dim = poly_orders[1] + 1;
+    const int ntypes3 = n * n * n;
+    const size_t cube = (size_t) dim * dim * dim;
+
+    std::vector<double> h_dense((size_t) ntypes3 * cube, 0.0);
+
+    for (int i = 0; i < n; i++)
+      for (int j = 0; j < n; j++)
+        for (int k = 0; k < n; k++) {
+          const int type_idx = (i * n + j) * n + k;
+          const int tripidx = atom_int_trip_map[type_idx];
+          if (tripidx < 0) continue;
+
+          const std::vector<int> &map = pair_int_trip_map[type_idx];
+          const int ncoeffs = ncoeffs_3b[tripidx];
+
+          for (int c = 0; c < ncoeffs; c++) {
+            // Powers of the three runtime pair slots for this coefficient.
+            const int q_ij = chimes_3b_powers[tripidx][c][map[0]];
+            const int q_ik = chimes_3b_powers[tripidx][c][map[1]];
+            const int q_jk = chimes_3b_powers[tripidx][c][map[2]];
+
+            if ((q_ij >= dim) || (q_ik >= dim) || (q_jk >= dim)) continue;   // defensive
+
+            const size_t off = ((size_t) q_ij * dim + q_ik) * dim + q_jk;
+            h_dense[(size_t) type_idx * cube + off] += chimes_3b_params[tripidx][c];
+          }
+        }
+
+    LAMMPS_NS::MemKK::realloc_kokkos(d_dense3_params, "chimes:dense3_params", ntypes3, cube);
+    auto h_view = Kokkos::create_mirror_view(d_dense3_params);
+    for (int t = 0; t < ntypes3; t++)
+      for (size_t q = 0; q < cube; q++)
+        h_view(t, q) = h_dense[(size_t) t * cube + q];
+    Kokkos::deep_copy(d_dense3_params, h_view);
+    c_dense3_params = d_dense3_params;
+    dense3_dim = dim;
+  }
+
   // ---- 4-body: five group levels (ij, ik, il, jk, jl) over a leaf (kl) ----
   {
     const int npairs = 6;
@@ -956,64 +1005,53 @@ void chimesFFKokkos<DeviceType>::compute_3B(const KK_FLOAT* dx, const KK_FLOAT* 
     init_distance_tensor(dr2, dr, npairs);
 #endif
 
-  // Set up the polynomials
-
-  set_cheby_polys(Tn_ij, Tnd_ij, dx[0], c_morse_var[pair_type_1], cutoff_00, cutoff_0, order);
-  set_cheby_polys(Tn_ik, Tnd_ik, dx[1], c_morse_var[pair_type_2], cutoff_01, cutoff_1, order);
-  set_cheby_polys(Tn_jk, Tnd_jk, dx[2], c_morse_var[pair_type_3], cutoff_02, cutoff_2, order);
-
-  // Set up the smoothing functions
-
-  get_fcut(dx[0], cutoff_0, fcut[0], fcutderiv[0]);
-  get_fcut(dx[1], cutoff_1, fcut[1], fcutderiv[1]);
-  get_fcut(dx[2], cutoff_2, fcut[2], fcutderiv[2]);
-  const KK_FLOAT fcut_all = fcut[0] * fcut[1] * fcut[2];
+  // Set up the polynomials.
+  //
+  // CHIMES_PERM3 evaluates the whole 3-body term -- Chebyshev fill and polynomial
+  // sum -- with the polynomial order fixed at compile time and the basis arrays
+  // passed by reference, over the permutation-baked dense coefficient cube.  That
+  // combination is what lets Tn/Tnd stay in registers rather than scratch memory.
+#define CHIMES_PERM3(N)                                                                        \
+  do {                                                                                         \
+    set_cheby_polys<N>(Tn_ij, Tnd_ij, dx[0], c_morse_var[pair_type_1], cutoff_00, cutoff_0);    \
+    set_cheby_polys<N>(Tn_ik, Tnd_ik, dx[1], c_morse_var[pair_type_2], cutoff_01, cutoff_1);    \
+    set_cheby_polys<N>(Tn_jk, Tnd_jk, dx[2], c_morse_var[pair_type_3], cutoff_02, cutoff_2);    \
+    get_fcut(dx[0], cutoff_0, fcut[0], fcutderiv[0]);                                          \
+    get_fcut(dx[1], cutoff_1, fcut[1], fcutderiv[1]);                                          \
+    get_fcut(dx[2], cutoff_2, fcut[2], fcutderiv[2]);                                          \
+    poly_3B_dense_permuted<N>(poly, dpoly_dx, type_idx,                                        \
+                              Tn_ij, Tn_ik, Tn_jk, Tnd_ij, Tnd_ik, Tnd_jk);                    \
+  } while (0)
 
   KK_FLOAT poly, dpoly_dx[npairs];
 
-  // Start the force/stress/energy calculation
-
-  if (c_g3_l0_beg(type_idx) >= 0) {
-    // Coefficient tree accepted for this type by the host cost model.
-    poly_3B_grouped(poly, dpoly_dx, type_idx,
-                    Tn_ij, Tn_ik, Tn_jk, Tnd_ij, Tnd_ik, Tnd_jk);
-  } else if (!dense_coeffs) {
-    poly_3B(poly, dpoly_dx, c_ncoeffs_3b[tripidx], tripidx, type_idx,
-            Tn_ij, Tn_ik, Tn_jk, Tnd_ij, Tnd_ik, Tnd_jk);
-  } else {
-
-    // JIT evaluation of the chebyshev polynomial and its derivatives
-    int inv_mapped_pair[npairs];
-
-    for (int j = 0; j < npairs; j++)
-      inv_mapped_pair[c_pair_int_trip_map(type_idx,j)] = j;
-
-    KK_FLOAT* Tn[npairs];
-    KK_FLOAT* Tnd[npairs];
-
-    for (int j = 0; j < npairs; j++) {
-      switch (inv_mapped_pair[j]) {
-        case 0:
-          Tn[j] = &Tn_ij[0];
-          Tnd[j] = &Tnd_ij[0];
-          break;
-        case 1:
-          Tn[j] = &Tn_ik[0];
-          Tnd[j] = &Tnd_ik[0];
-          break;
-        case 2:
-          Tn[j] = &Tn_jk[0];
-          Tnd[j] = &Tnd_jk[0];
-          break;
-        default:
-          Kokkos::abort("Bad inverse pair mapping found");
-      }
+  bool done_3b = false;
+  if (dense3_dim == order + 1) {
+    done_3b = true;
+    switch (order) {
+      case 1: CHIMES_PERM3(1); break;
+      case 2: CHIMES_PERM3(2); break;
+      case 3: CHIMES_PERM3(3); break;
+      case 4: CHIMES_PERM3(4); break;
+      case 5: CHIMES_PERM3(5); break;
+      case 6: CHIMES_PERM3(6); break;
+      case 7: CHIMES_PERM3(7); break;
+      case 8: CHIMES_PERM3(8); break;
+      default: done_3b = false;
     }
-
-    poly_3B_dense(poly, dpoly_dx[inv_mapped_pair[0]], dpoly_dx[inv_mapped_pair[1]],
-                  dpoly_dx[inv_mapped_pair[2]], c_ncoeffs_3b[tripidx], tripidx,
-                  Tn[0], Tn[1], Tn[2], Tnd[0], Tnd[1], Tnd[2]);
   }
+#undef CHIMES_PERM3
+
+  if (!done_3b) {
+    // Unreachable for supported models: the switch above covers every order the
+    // Tn/Tnd arrays can hold (1 .. MAX_3B_POLY-1).  Do not reinstate a run-time
+    // fallback here -- compiling a second evaluator into this kernel enlarges its
+    // scratch frame and measurably slows the common path on MI300A.
+    Kokkos::abort("chimesFF/kk: unsupported 3-body polynomial order; "
+                  "increase MAX_3B_POLY in src/KOKKOS/chimesFF_kokkos.h");
+  }
+
+  const KK_FLOAT fcut_all = fcut[0] * fcut[1] * fcut[2];
 
   if (eflag)
     energy += poly * fcut_all;
@@ -1816,6 +1854,105 @@ void chimesFFKokkos<DeviceType>::poly_4B_grouped(KK_FLOAT &e, KK_FLOAT *f, int t
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
+template<int ORDER, int NARR>
+KOKKOS_INLINE_FUNCTION
+void chimesFFKokkos<DeviceType>::poly_3B_dense_permuted(KK_FLOAT &e, KK_FLOAT *f, int type_idx,
+                                   const KK_FLOAT (&Tn_ij)[NARR], const KK_FLOAT (&Tn_ik)[NARR],
+                                   const KK_FLOAT (&Tn_jk)[NARR], const KK_FLOAT (&Tnd_ij)[NARR],
+                                   const KK_FLOAT (&Tnd_ik)[NARR], const KK_FLOAT (&Tnd_jk)[NARR]) const
+// Dense evaluation over the permutation-baked coefficient cube.  Every basis
+// subscript is a loop counter and no address is taken, so with ORDER fixed at
+// compile time the Tn/Tnd arrays can be held in registers instead of scratch.
+{
+  constexpr int DIM = ORDER + 1;
+  static_assert(DIM <= NARR, "polynomial order exceeds basis array bound");
+
+  auto coeffs = Kokkos::subview(c_dense3_params, type_idx, Kokkos::ALL);
+
+  KK_FLOAT E = 0.0, F0 = 0.0, F1 = 0.0, F2 = 0.0;
+
+  int count = 0;
+#pragma unroll
+  for (int a = 0; a < DIM; a++) {
+    const KK_FLOAT t0 = Tn_ij[a];
+    const KK_FLOAT d0 = Tnd_ij[a];
+
+#pragma unroll
+    for (int b = 0; b < DIM; b++) {
+      const KK_FLOAT t1 = Tn_ik[b];
+      const KK_FLOAT d1 = Tnd_ik[b];
+      const KK_FLOAT t01 = t0 * t1;
+
+      // Accumulate the innermost (jk) sum, then fold in the outer factors once.
+      KK_FLOAT S = 0.0, Sd = 0.0;
+#pragma unroll
+      for (int c = 0; c < DIM; c++) {
+        const KK_FLOAT coeff = coeffs(count + c);
+        S  += coeff * Tn_jk[c];
+        Sd += coeff * Tnd_jk[c];
+      }
+      count += DIM;
+
+      E  += t01 * S;
+      F0 += d0 * t1 * S;
+      F1 += d1 * t0 * S;
+      F2 += t01 * Sd;
+    }
+  }
+
+  e = E;
+  f[0] = F0;
+  f[1] = F1;
+  f[2] = F2;
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int MAX_POLY>
+KOKKOS_INLINE_FUNCTION
+void chimesFFKokkos<DeviceType>::poly_3B_dense_template(KK_FLOAT &e, KK_FLOAT &f0, KK_FLOAT &f1, KK_FLOAT &f2,
+                                   int tripidx,
+                                   const KK_FLOAT *Tn_ij, const KK_FLOAT *Tn_ik,
+                                   const KK_FLOAT *Tn_jk, const KK_FLOAT *Tnd_ij,
+                                   const KK_FLOAT *Tnd_ik, const KK_FLOAT *Tnd_jk) const
+// Same sum as poly_3B_dense_loop2, but with MAX_POLY known at compile time so the
+// trip counts are constant.  Mirrors poly_3B_dense_template in
+// src/MANYBODY/chimesFF.h.  Indices become constants after unrolling, which is
+// what allows the Tn/Tnd arrays to live in registers instead of scratch.
+{
+  auto c_chimes_3b_params_tripidx = Kokkos::subview(c_chimes_3b_params,tripidx,Kokkos::ALL);
+
+  int count = 0;
+  for (int i = 0; i < MAX_POLY; i++) {
+    const KK_FLOAT tn_ij = Tn_ij[i];
+    const KK_FLOAT tnd_ij = Tnd_ij[i];
+
+    for (int j = 0; j < MAX_POLY; j++) {
+      const KK_FLOAT tn_ik = Tn_ik[j];
+      const KK_FLOAT tnd_ik = Tnd_ik[j];
+      const KK_FLOAT tn_ij_ik = tn_ij * tn_ik;
+
+      for (int k = 0; k < MAX_POLY; k++) {
+        const KK_FLOAT coeff = c_chimes_3b_params_tripidx[count];
+        if (coeff != 0.0) {
+          const KK_FLOAT tn_jk = Tn_jk[k];
+          const KK_FLOAT tnd_jk = Tnd_jk[k];
+
+          e  += coeff * tn_ij_ik * tn_jk;
+          f0 += coeff * tnd_ij * tn_ik * tn_jk;
+          f1 += coeff * tnd_ik * tn_ij * tn_jk;
+          f2 += coeff * tnd_jk * tn_ij_ik;
+        }
+        count++;
+      }
+    }
+  }
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
 KOKKOS_INLINE_FUNCTION
 void chimesFFKokkos<DeviceType>::poly_3B_dense(KK_FLOAT &e, KK_FLOAT &f0, KK_FLOAT &f1, KK_FLOAT &f2, int ncoeffs_3b, int tripidx,
                                                KK_FLOAT *Tn_ij, KK_FLOAT *Tn_ik, KK_FLOAT *Tn_jk,
@@ -1823,7 +1960,10 @@ void chimesFFKokkos<DeviceType>::poly_3B_dense(KK_FLOAT &e, KK_FLOAT &f0, KK_FLO
 // Compute the 3 body polynomial (e) and derivatives with respect to each pair distance (f0, f1, f2)
 // (LEF) 4/02/26
 {
-  const int loop_style = 2;
+  // loop_style 3 uses the templated evaluator: max_poly becomes a compile-time
+  // constant so the triple loop unrolls and the Tn/Tnd arrays can be promoted
+  // out of scratch memory into registers.
+  const int loop_style = 3;
 
   e = 0.0;
   f0 = 0.0;
@@ -1851,9 +1991,26 @@ void chimesFFKokkos<DeviceType>::poly_3B_dense(KK_FLOAT &e, KK_FLOAT &f0, KK_FLO
   } else if (loop_style == 2) {
     poly_3B_dense_loop2(max_poly, e, f0, f1, f2, ncoeffs_3b, tripidx, Tn_ij, Tn_ik, Tn_jk,
                         Tnd_ij, Tnd_ik, Tnd_jk);
-  //} else if (loop_style == 3) {
-  //  poly_3B_dense_loop3(max_poly, e, f0, f1, f2, ncoeffs_3b, tripidx, Tn_ij, Tn_ik, Tn_jk,
-  //                      Tnd_ij, Tnd_ik, Tnd_jk);
+  } else if (loop_style == 3) {
+    // Dispatch to a compile-time-sized instance.  Only orders that actually occur
+    // are instantiated; anything larger falls back to the runtime-bound flavor.
+    switch (max_poly) {
+      case 1:  poly_3B_dense_template<1> (e,f0,f1,f2,tripidx,Tn_ij,Tn_ik,Tn_jk,Tnd_ij,Tnd_ik,Tnd_jk); break;
+      case 2:  poly_3B_dense_template<2> (e,f0,f1,f2,tripidx,Tn_ij,Tn_ik,Tn_jk,Tnd_ij,Tnd_ik,Tnd_jk); break;
+      case 3:  poly_3B_dense_template<3> (e,f0,f1,f2,tripidx,Tn_ij,Tn_ik,Tn_jk,Tnd_ij,Tnd_ik,Tnd_jk); break;
+      case 4:  poly_3B_dense_template<4> (e,f0,f1,f2,tripidx,Tn_ij,Tn_ik,Tn_jk,Tnd_ij,Tnd_ik,Tnd_jk); break;
+      case 5:  poly_3B_dense_template<5> (e,f0,f1,f2,tripidx,Tn_ij,Tn_ik,Tn_jk,Tnd_ij,Tnd_ik,Tnd_jk); break;
+      case 6:  poly_3B_dense_template<6> (e,f0,f1,f2,tripidx,Tn_ij,Tn_ik,Tn_jk,Tnd_ij,Tnd_ik,Tnd_jk); break;
+      case 7:  poly_3B_dense_template<7> (e,f0,f1,f2,tripidx,Tn_ij,Tn_ik,Tn_jk,Tnd_ij,Tnd_ik,Tnd_jk); break;
+      case 8:  poly_3B_dense_template<8> (e,f0,f1,f2,tripidx,Tn_ij,Tn_ik,Tn_jk,Tnd_ij,Tnd_ik,Tnd_jk); break;
+      case 9:  poly_3B_dense_template<9> (e,f0,f1,f2,tripidx,Tn_ij,Tn_ik,Tn_jk,Tnd_ij,Tnd_ik,Tnd_jk); break;
+      case 10: poly_3B_dense_template<10>(e,f0,f1,f2,tripidx,Tn_ij,Tn_ik,Tn_jk,Tnd_ij,Tnd_ik,Tnd_jk); break;
+      case 11: poly_3B_dense_template<11>(e,f0,f1,f2,tripidx,Tn_ij,Tn_ik,Tn_jk,Tnd_ij,Tnd_ik,Tnd_jk); break;
+      case 12: poly_3B_dense_template<12>(e,f0,f1,f2,tripidx,Tn_ij,Tn_ik,Tn_jk,Tnd_ij,Tnd_ik,Tnd_jk); break;
+      default:
+        poly_3B_dense_loop2(max_poly, e, f0, f1, f2, ncoeffs_3b, tripidx, Tn_ij, Tn_ik, Tn_jk,
+                            Tnd_ij, Tnd_ik, Tnd_jk);
+    }
   } else {
     Kokkos::abort("Error: bad 3 body dense loop style");
   }

@@ -689,11 +689,23 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
         Kokkos::parallel_reduce("Compute3Body", policy_3body, *this, ev_tmp);
       }
     } else {
+      // The 3-body kernel needs different launch bounds per backend.  On CUDA
+      // (H100) capping the block size raises occupancy and wins; on HIP (MI300A,
+      // gfx942) the same cap makes the compiler spill the Chebyshev arrays to
+      // scratch memory, so ask for one workgroup per CU instead and let it keep
+      // more registers.  Measured on the TATB benchmark for both.
+#if defined(KOKKOS_ENABLE_HIP)
+      using Chimes3BodyBounds = Kokkos::LaunchBounds<512,1>;
+#elif defined(KOKKOS_ENABLE_CUDA)
+      using Chimes3BodyBounds = Kokkos::LaunchBounds<128,6>;
+#else
+      using Chimes3BodyBounds = Kokkos::LaunchBounds<>;
+#endif
       if (neighflag == HALF) {
-        typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute3Body<HALF,0>,Kokkos::LaunchBounds<128,6> > policy_3body(0,size_3mers);
+        typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute3Body<HALF,0>,Chimes3BodyBounds> policy_3body(0,size_3mers);
         Kokkos::parallel_for("Compute3Body", policy_3body, *this);
       } else if (neighflag == HALFTHREAD) {
-        typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute3Body<HALFTHREAD,0>,Kokkos::LaunchBounds<128,6> > policy_3body(0,size_3mers);
+        typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute3Body<HALFTHREAD,0>,Chimes3BodyBounds> policy_3body(0,size_3mers);
         Kokkos::parallel_for("Compute3Body", policy_3body, *this);
       }
     }

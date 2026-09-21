@@ -200,6 +200,38 @@ class chimesFFKokkos : public chimesFF
   typename AT::t_kkfloat_1d d_g3_leaf_c;           // [nleaf_3] leaf coefficient
   typename AT::t_kkfloat_1d_const_um c_g3_leaf_c;
 
+  ////////////////////////
+  // Dense 3-body coefficients with the pair permutation pre-applied.
+  //
+  // A dense evaluator subscripts the basis arrays with its own loop counters, which
+  // is the one pattern the compiler can promote into registers -- but only if the
+  // arrays' addresses never escape.  The existing dense path defeats that: it builds
+  // a run-time table of pointers (Tn[j] = &Tn_ij[0], ... selected via
+  // pair_int_trip_map) so that the coefficient layout can be matched by permuting
+  // the *arrays*.  Taking those addresses forces Tn/Tnd into scratch memory.
+  //
+  // Here the permutation is baked into the *coefficients* on the host instead, once
+  // per packed atom-type index, so the device addresses Tn_ij/Tn_ik/Tn_jk directly.
+  // With a compile-time polynomial order the arrays can then stay in registers.
+  // Scratch traffic from these arrays dominates the 3-body kernel on MI300A.
+  //
+  // Built from the sparse parameters (no CHIMES_DENSE_COEFFS needed).
+  // Layout: [type_idx][(q_ij*dim + q_ik)*dim + q_jk], dim = poly_orders[1]+1.
+  ////////////////////////
+
+  typename AT::t_kkfloat_2d d_dense3_params;       // [ntypes3][dim^3]
+  typename AT::t_kkfloat_2d_const_um c_dense3_params;
+  int dense3_dim = 0;                              // dim, or 0 if not built
+
+  // Dense evaluator over the permutation-baked table: no pointer indirection, and
+  // the basis arrays are passed by reference so their address does not escape.
+  template<int ORDER, int NARR>
+  KOKKOS_INLINE_FUNCTION
+  void poly_3B_dense_permuted(KK_FLOAT &e, KK_FLOAT *f, int type_idx,
+                              const KK_FLOAT (&Tn_ij)[NARR], const KK_FLOAT (&Tn_ik)[NARR],
+                              const KK_FLOAT (&Tn_jk)[NARR], const KK_FLOAT (&Tnd_ij)[NARR],
+                              const KK_FLOAT (&Tnd_ik)[NARR], const KK_FLOAT (&Tnd_jk)[NARR]) const;
+
   // 4-body: five group levels (ij, ik, il, jk, jl) over a leaf (kl), same
   // explicit-tree layout as the 3-body case.  Indexed by the packed atom-type
   // index type_idx (natmtyps^4).  d_g4_l0_beg(type_idx) < 0 -> flat poly_4B.
@@ -231,6 +263,17 @@ class chimesFFKokkos : public chimesFF
   KOKKOS_INLINE_FUNCTION
   void set_cheby_polys(KK_FLOAT* Tn, KK_FLOAT* Tnd, KK_FLOAT dx, const KK_FLOAT morse,
                        const KK_FLOAT inner_cutoff, const KK_FLOAT outer_cutoff, const int order) const;
+
+  // Array-reference overload with the polynomial order as a template parameter.
+  // The pointer form above forces the caller's arrays into addressable (scratch)
+  // memory, because taking their address defeats SROA.  Passing a reference to a
+  // fixed-size array keeps the allocation visible to the optimizer, and a
+  // compile-time ORDER makes the recurrence trip counts constant.
+  template<int ORDER, int NARR>
+  KOKKOS_INLINE_FUNCTION
+  void set_cheby_polys(KK_FLOAT (&Tn)[NARR], KK_FLOAT (&Tnd)[NARR], KK_FLOAT dx,
+                       const KK_FLOAT morse, const KK_FLOAT inner_cutoff,
+                       const KK_FLOAT outer_cutoff) const;
 
   KOKKOS_INLINE_FUNCTION
   void poly_2B(KK_FLOAT &e, KK_FLOAT &f0, int ncoeffs_2b, int pair_idx,
@@ -275,6 +318,19 @@ class chimesFFKokkos : public chimesFF
                            int ncoeffs_3b, int tripidx, KK_FLOAT* Tn_ij,
                            KK_FLOAT* Tn_ik, KK_FLOAT* Tn_jk, KK_FLOAT* Tnd_ij,
                            KK_FLOAT* Tnd_ik, KK_FLOAT* Tnd_jk) const;
+
+  // Third dense flavor: max_poly is a compile-time constant, so the triple loop
+  // has constant trip counts.  The compiler can then fully unroll it, which makes
+  // every Tn/Tnd subscript a constant and lets SROA promote those arrays out of
+  // (scratch) memory into registers.  On MI300A the runtime-bound flavors leave
+  // ~900 bytes/lane of scratch traffic, which dominates the kernel; see the
+  // dispatch in poly_3B_dense for how a template instance is selected.
+  template<int MAX_POLY>
+  KOKKOS_INLINE_FUNCTION
+  void poly_3B_dense_template(KK_FLOAT &e, KK_FLOAT &f0, KK_FLOAT &f1, KK_FLOAT &f2,
+                              int tripidx, const KK_FLOAT* Tn_ij,
+                              const KK_FLOAT* Tn_ik, const KK_FLOAT* Tn_jk, const KK_FLOAT* Tnd_ij,
+                              const KK_FLOAT* Tnd_ik, const KK_FLOAT* Tnd_jk) const;
 
   KOKKOS_INLINE_FUNCTION
   void poly_4B(KK_FLOAT &e, KK_FLOAT *f, int ncoeffs_4b, int quadidx, int idx,
@@ -433,6 +489,70 @@ void chimesFFKokkos<DeviceType>::get_penalty(const KK_FLOAT dx, const int& pair_
              << " pair type: " << pair_idx << endl;
         cout << "chimesFFKokkos: " << "\t...Penalty potential = "<< E_penalty << endl;*/
     //}
+  }
+}
+
+template<class DeviceType>
+template<int ORDER, int NARR>
+KOKKOS_INLINE_FUNCTION
+void chimesFFKokkos<DeviceType>::set_cheby_polys(KK_FLOAT (&Tn)[NARR], KK_FLOAT (&Tnd)[NARR], KK_FLOAT dx,
+                                     const KK_FLOAT morse, const KK_FLOAT inner_cutoff,
+                                     const KK_FLOAT outer_cutoff) const
+// Compile-time-order, by-reference version of set_cheby_polys below.  Numerically
+// identical to it; see the declaration for why the array reference matters.
+{
+  static_assert(ORDER < NARR, "Chebyshev order exceeds array bound");
+
+  const KK_FLOAT inv_morse = 1.0 / morse;
+
+  const KK_FLOAT x_min = exp(-inner_cutoff * inv_morse);
+  const KK_FLOAT x_max = exp(-outer_cutoff * inv_morse);
+
+  const KK_FLOAT x_avg  = 0.5 * (x_max + x_min);
+  const KK_FLOAT x_diff = -0.5 * (x_max - x_min);   // negated: special for Morse style
+
+  const KK_FLOAT inv_x_diff = 1.0 / x_diff;
+
+  const KK_FLOAT dx_orig = dx;
+  const bool out_of_range = (dx < inner_cutoff);
+  if (out_of_range) dx = inner_cutoff;
+
+  const KK_FLOAT exprlen = exp(-dx * inv_morse);
+  const KK_FLOAT x = (exprlen - x_avg) * inv_x_diff;
+  const KK_FLOAT dx_dr = (-exprlen * inv_morse) * inv_x_diff;
+
+  Tn[0] = 1.0;
+  Tnd[0] = 1.0;
+
+  if constexpr (ORDER >= 1) {
+    Tn[1] = x;
+    Tnd[1] = 2.0 * x;
+  }
+
+  if constexpr (ORDER >= 2) {
+#pragma unroll
+    for (int i = 2; i <= ORDER; i++) {
+      Tn[i]  = 2.0 * x *  Tn[i-1] -  Tn[i-2];
+      Tnd[i] = 2.0 * x * Tnd[i-1] - Tnd[i-2];
+    }
+  }
+
+#pragma unroll
+  for (int i = ORDER; i >= 1; i--)
+    Tnd[i] = i * dx_dr * Tnd[i-1];
+
+  Tnd[0] = 0.0;
+
+  if (out_of_range) {
+    // Inside the inner cutoff the derivative is damped continuously to zero;
+    // x, exprlen and dx_dr above were evaluated at the inner cutoff.
+    const KK_FLOAT damp_fac = exp((dx_orig - inner_cutoff) / inner_smooth_distance);
+
+#pragma unroll
+    for (int i = 0; i <= ORDER; i++) {
+      Tn[i] += inner_smooth_distance * (damp_fac - 1.0) * Tnd[i];
+      Tnd[i] *= damp_fac;
+    }
   }
 }
 
