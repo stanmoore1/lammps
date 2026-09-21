@@ -971,7 +971,7 @@ void chimesFFKokkos<DeviceType>::compute_2B(const KK_FLOAT dx, const KK_FLOAT* d
 // Overload for calls from LAMMPS
 
 template<class DeviceType>
-KOKKOS_INLINE_FUNCTION
+KOKKOS_FORCEINLINE_FUNCTION
 void chimesFFKokkos<DeviceType>::compute_3B(const KK_FLOAT* dx, const KK_FLOAT* dr, const int* typ_idxs, KK_FLOAT* force, KK_FLOAT* stress, KK_FLOAT & energy) const
 {
   KK_FLOAT dummy_force_scalar[3];
@@ -981,7 +981,7 @@ void chimesFFKokkos<DeviceType>::compute_3B(const KK_FLOAT* dx, const KK_FLOAT* 
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
-KOKKOS_INLINE_FUNCTION
+KOKKOS_FORCEINLINE_FUNCTION
 void chimesFFKokkos<DeviceType>::compute_3B(const KK_FLOAT* dx, const KK_FLOAT* dr, const int* typ_idxs, KK_FLOAT* force, KK_FLOAT* stress, KK_FLOAT & energy, KK_FLOAT* force_scalar) const
 {
   // Compute 3b (input: 3 atoms or distances, corresponding types... outputs (updates) force, acceleration, energy, stress
@@ -1213,7 +1213,7 @@ void chimesFFKokkos<DeviceType>::compute_3B(const KK_FLOAT* dx, const KK_FLOAT* 
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
-KOKKOS_INLINE_FUNCTION
+KOKKOS_FORCEINLINE_FUNCTION
 void chimesFFKokkos<DeviceType>::compute_4B(const KK_FLOAT* dx, const KK_FLOAT* dr, const int* typ_idxs, KK_FLOAT* force, KK_FLOAT* stress, KK_FLOAT & energy) const
 {
   KK_FLOAT dummy_force_scalar[6];
@@ -1223,7 +1223,7 @@ void chimesFFKokkos<DeviceType>::compute_4B(const KK_FLOAT* dx, const KK_FLOAT* 
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
-KOKKOS_INLINE_FUNCTION
+KOKKOS_FORCEINLINE_FUNCTION
 void chimesFFKokkos<DeviceType>::compute_4B(const KK_FLOAT* dx, const KK_FLOAT* dr, const int* typ_idxs, KK_FLOAT* force, KK_FLOAT* stress, KK_FLOAT & energy, KK_FLOAT* force_scalar) const
 {
   // Compute 3b (input: 3 atoms or distances, corresponding types... outputs (updates) force, acceleration, energy, stress
@@ -1372,13 +1372,10 @@ void chimesFFKokkos<DeviceType>::compute_4B(const KK_FLOAT* dx, const KK_FLOAT* 
 
   KK_FLOAT poly, dpoly_dx[npairs];
 
-  // NOTE: the 4-body coefficient tree (poly_4B_grouped, built in
-  // build_grouped_tables) was measured to be a net slowdown on TATB and is left
-  // disabled: with a low 4-body polynomial order the per-coefficient count is
-  // small, so the flat unrolled loop below beats the tree's node bookkeeping and
-  // its extra live accumulators (which lower this register-heavy kernel's
-  // occupancy further).  The tree path is kept for models with higher 4-body
-  // orders; enable by testing c_g4_l0_beg(idx) >= 0 here.
+  // The 4-body coefficient tree (poly_4B_grouped, built in build_grouped_tables)
+  // is also available but measured slower than both paths below on TATB: with a
+  // low 4-body order there are few coefficients per type, so the tree's node
+  // bookkeeping and its six live accumulators cost more than they save.
   if (perm4_built) {
     // Permutation-baked sparse table: the six powers of each coefficient are
     // already in runtime pair order, so no per-coefficient gather is needed.

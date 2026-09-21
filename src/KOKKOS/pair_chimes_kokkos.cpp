@@ -767,11 +767,18 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
         Kokkos::parallel_reduce("Compute4Body",policy_4body, *this, ev_tmp);
       }
     } else {
+      // See the 3-body dispatch: the HIP compiler needs to be told it may use
+      // more registers per thread, or it spills the Chebyshev arrays to scratch.
+#if defined(KOKKOS_ENABLE_HIP)
+      using Chimes4BodyBounds = Kokkos::LaunchBounds<256,1>;
+#else
+      using Chimes4BodyBounds = Kokkos::LaunchBounds<>;
+#endif
       if (neighflag == HALF) {
-        typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute4Body<HALF,0> > policy_4body(0,size_4mers);
+        typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute4Body<HALF,0>,Chimes4BodyBounds> policy_4body(0,size_4mers);
         Kokkos::parallel_for("Compute4Body", policy_4body, *this);
       } else if (neighflag == HALFTHREAD) {
-        typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute4Body<HALFTHREAD,0> > policy_4body(0,size_4mers);
+        typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute4Body<HALFTHREAD,0>,Chimes4BodyBounds> policy_4body(0,size_4mers);
         Kokkos::parallel_for("Compute4Body", policy_4body, *this);
       }
     }
