@@ -602,7 +602,23 @@ void chimesFFKokkos<DeviceType>::build_grouped_tables()
   // of scratch memory.  Memory cost is ntypes3 * dim^3 doubles, which for a
   // 4-element model at order 8 is 64 * 729 * 8 B = 373 kB.
   if (poly_orders[1] > 0) {
-    const int dim = poly_orders[1] + 1;
+    // ChIMES numbers the Chebyshev powers of an order-N expansion 0 .. N-1, so the
+    // cube only needs to span the largest power that actually appears.  Scan for it
+    // rather than assuming poly_orders[1]+1: for the published TATB model that is
+    // 8 instead of 9, which cuts the evaluator's fully unrolled triple loop from
+    // 729 to 512 iterations (-30%) and the table from 373 kB to 262 kB.
+    int maxpow = 0;
+    for (int t = 0; t < (int) chimes_3b_powers.size(); t++)
+      for (int c = 0; c < (int) chimes_3b_powers[t].size(); c++)
+        for (int p = 0; p < (int) chimes_3b_powers[t][c].size(); p++)
+          if (chimes_3b_powers[t][c][p] > maxpow) maxpow = chimes_3b_powers[t][c][p];
+
+    // Clamp to [2, poly_orders[1]+1]: the templated evaluator is instantiated for
+    // widths 2..MAX_3B_POLY, and a degenerate model with only a constant term must
+    // still land on a supported instantiation.
+    int dim = maxpow + 1;
+    if (dim > poly_orders[1] + 1) dim = poly_orders[1] + 1;
+    if (dim < 2) dim = 2;
     const int ntypes3 = n * n * n;
     const size_t cube = (size_t) dim * dim * dim;
 
@@ -1082,10 +1098,14 @@ void chimesFFKokkos<DeviceType>::compute_3B(const KK_FLOAT* dx, const KK_FLOAT* 
 
   KK_FLOAT poly, dpoly_dx[npairs];
 
+  // The dense cube spans dense3_dim powers per pair (see build_grouped_tables: the
+  // largest power actually present, which is normally poly_orders[1] rather than
+  // poly_orders[1]+1).  Instantiate the evaluator for that width, not the nominal
+  // order, so the unrolled loop does not run over a plane of structural zeros.
   bool done_3b = false;
-  if (dense3_dim == order + 1) {
+  if ((dense3_dim >= 1) && (dense3_dim <= order + 1)) {
     done_3b = true;
-    switch (order) {
+    switch (dense3_dim - 1) {
       case 1: CHIMES_PERM3(1); break;
       case 2: CHIMES_PERM3(2); break;
       case 3: CHIMES_PERM3(3); break;
