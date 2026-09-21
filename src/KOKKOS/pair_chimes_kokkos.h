@@ -75,6 +75,10 @@ class PairCHIMESKokkos : public PairCHIMES
 
   KOKKOS_INLINE_FUNCTION
   void operator() (TagPairCHIMESComputeNeigh4Body,const int& ii) const;
+
+  // Compacts the flagged 3-mers into d_neighborlist_3mers_4b.
+  KOKKOS_INLINE_FUNCTION
+  void compact_3B_4b_item(const int& ii, int& offset, const bool& final) const;
   //void neigh_4B_item(const int& ii, int& offset, const bool& final) const;
 
   template<int NEIGHFLAG>
@@ -119,6 +123,7 @@ class PairCHIMESKokkos : public PairCHIMES
   int inum, maxneigh, chunk_size, chunk_offset;
   int host_flag, max_2mers, max_3mers, max_4mers;
   int size_2mers, size_3mers, size_4mers;
+  int size_3mers_4b;          // 3-mers that are also within the 4-body cutoffs
 
   KK_FLOAT maxcut_3b_padded, maxcut_4b_padded, mb_skin;
   KK_FLOAT maxcut_2b_padded_sq, maxcut_3b_padded_sq, maxcut_4b_padded_sq;
@@ -148,9 +153,18 @@ class PairCHIMESKokkos : public PairCHIMES
 
   typename AT::t_int_1d_2 d_neighborlist_2mers;
   typename AT::t_int_1d_3 d_neighborlist_3mers;
+
+  // Subset of d_neighborlist_3mers whose three pair distances are all inside the
+  // 4-body cutoff.  The 4-body cutoff is smaller than the 3-body one, so most
+  // 3-mers cannot seed a 4-mer; selecting them while building the 3-mer list
+  // (where those distances are already in hand) saves launching a thread per
+  // 3-mer in ComputeNeigh4Body only to reject it.
+  typename AT::t_int_1d_3 d_neighborlist_3mers_4b;
+  typename AT::t_int_1d d_3mer_is_4b;   // [max_3mers] 1 if the 3-mer can seed a 4-mer
   typename AT::t_int_1d_4 d_neighborlist_4mers;
 
   typename AT::t_int_scalar d_size_4mers;
+  typename AT::t_int_scalar d_size_3mers_4b;
 
   chimesFFKokkos<DeviceType> chimes_calculatorKK; // chimesFF instance
 
@@ -208,6 +222,20 @@ struct PairCHIMESComputeNeigh3BodyFunctor  {
   KOKKOS_INLINE_FUNCTION
   void operator()(const int &ii, int &offset, const bool &final) const {
     c.neigh_3B_item(ii,offset,final);
+  }
+};
+
+template <class DeviceType>
+struct PairCHIMESCompact3B4bFunctor  {
+  typedef DeviceType device_type;
+  typedef ArrayTypes<DeviceType> AT;
+  typedef int value_type;
+  PairCHIMESKokkos<DeviceType> c;
+  PairCHIMESCompact3B4bFunctor(PairCHIMESKokkos<DeviceType>* c_ptr):c(*c_ptr) {};
+
+  KOKKOS_INLINE_FUNCTION
+  void operator()(const int &ii, int &offset, const bool &final) const {
+    c.compact_3B_4b_item(ii,offset,final);
   }
 };
 

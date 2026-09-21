@@ -72,6 +72,7 @@ PairCHIMESKokkos<DeviceType>::PairCHIMESKokkos(LAMMPS *lmp) : PairCHIMES(lmp)
   chimes_calculator = (chimesFF*) (&chimes_calculatorKK);
 
   d_size_4mers = typename AT::t_int_scalar("pair:size_4mers");
+  d_size_3mers_4b = typename AT::t_int_scalar("pair:size_3mers_4b");
 
   max_2mers = 1;
   max_3mers = 1;
@@ -270,6 +271,10 @@ void PairCHIMESKokkos<DeviceType>::build_mb_neighlists()
     while (resize) {
       resize = 0;
 
+      // The same pass flags which 3-mers can seed a 4-mer (compacted below).
+      if (d_3mer_is_4b.extent(0) < (size_t) max_3mers)
+        LAMMPS_NS::MemKK::realloc_kokkos(d_3mer_is_4b,"chimes:3mer_is_4b",max_3mers);
+
       PairCHIMESComputeNeigh3BodyFunctor<DeviceType> neigh_3B_functor(this);
       Kokkos::parallel_scan("ComputeNeigh3Body", size_2mers, neigh_3B_functor, size_3mers);
 
@@ -278,6 +283,15 @@ void PairCHIMESKokkos<DeviceType>::build_mb_neighlists()
         max_3mers = MAX(max_3mers+MAX(1,max_3mers*0.1),size_3mers);
         LAMMPS_NS::MemKK::realloc_kokkos(d_neighborlist_3mers,"chimes:neighborlist_3mers",max_3mers);
       }
+    }
+
+    // Compact the flagged 3-mers into the 4-body candidate list.
+    if (chimes_calculatorKK.poly_orders[2] > 0) {
+      if (d_neighborlist_3mers_4b.extent(0) < (size_t) max_3mers)
+        LAMMPS_NS::MemKK::realloc_kokkos(d_neighborlist_3mers_4b,"chimes:neighborlist_3mers_4b",max_3mers);
+
+      PairCHIMESCompact3B4bFunctor<DeviceType> compact_functor(this);
+      Kokkos::parallel_scan("Compact3B4b", size_3mers, compact_functor, size_3mers_4b);
     }
   }
 
@@ -290,7 +304,7 @@ void PairCHIMESKokkos<DeviceType>::build_mb_neighlists()
 
       Kokkos::deep_copy(d_size_4mers,0.0);
 
-      typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESComputeNeigh4Body> policy_neigh(0,size_3mers);
+      typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESComputeNeigh4Body> policy_neigh(0,size_3mers_4b);
       Kokkos::parallel_for("ComputeNeigh4Body",policy_neigh,*this);
       //PairCHIMESComputeNeigh4BodyFunctor<DeviceType> neigh_4B_functor(this);
       //Kokkos::parallel_scan("ComputeNeigh4Body", size_3mers, neigh_4B_functor), size_4mers;
@@ -439,6 +453,17 @@ void PairCHIMESKokkos<DeviceType>::neigh_3B_item(const int& ii, int &offset, con
           d_neighborlist_3mers(offset,1) = j;
           d_neighborlist_3mers(offset,2) = k;
         }
+
+        // Flag whether this triplet can seed a 4-mer, i.e. whether all three of
+        // its distances are inside the (padded) 4-body cutoff.  The distances are
+        // already in hand here; a separate pass compacts the flagged triplets so
+        // that ComputeNeigh4Body runs over that shorter list.  The flag is written
+        // rather than the entry appended because an atomic counter inside this
+        // multi-pass scan costs far more than it saves.
+        if (offset < max_3mers)
+          d_3mer_is_4b(offset) = ((distsq_ij < maxcut_4b_padded_sq) &&
+                                  (distsq_ik < maxcut_4b_padded_sq) &&
+                                  (distsq_jk < maxcut_4b_padded_sq)) ? 1 : 0;
       }
 
       offset++;
@@ -450,12 +475,33 @@ void PairCHIMESKokkos<DeviceType>::neigh_3B_item(const int& ii, int &offset, con
 
 template<class DeviceType>
 KOKKOS_INLINE_FUNCTION
+void PairCHIMESKokkos<DeviceType>::compact_3B_4b_item(const int& ii, int &offset, const bool &final) const
+// Stream-compact the 3-mers flagged by neigh_3B_item as able to seed a 4-mer.
+{
+  if (d_3mer_is_4b(ii)) {
+    if (final && (offset < max_3mers)) {
+      d_neighborlist_3mers_4b(offset,0) = d_neighborlist_3mers(ii,0);
+      d_neighborlist_3mers_4b(offset,1) = d_neighborlist_3mers(ii,1);
+      d_neighborlist_3mers_4b(offset,2) = d_neighborlist_3mers(ii,2);
+    }
+    offset++;
+  }
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+KOKKOS_INLINE_FUNCTION
 void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESComputeNeigh4Body, const int& ii) const
 //void PairCHIMESKokkos<DeviceType>::neigh_4B_item(const int& ii, int &offset, const bool &final) const
 {
-  const int i = d_neighborlist_3mers(ii,0);
-  const int j = d_neighborlist_3mers(ii,1);
-  const int k = d_neighborlist_3mers(ii,2);
+  // Iterate the 4-body candidate sub-list: these triplets already passed the
+  // maxcut_4b test when the 3-mer list was built, so there is nothing to reject
+  // here and their three distances are recomputed only because the per-type
+  // cutoff tests below need them.
+  const int i = d_neighborlist_3mers_4b(ii,0);
+  const int j = d_neighborlist_3mers_4b(ii,1);
+  const int k = d_neighborlist_3mers_4b(ii,2);
 
   // Work in squared distance (compute re-applies exact cutoffs; no sqrt here).
   const KK_FLOAT skin = mb_skin;
@@ -463,9 +509,6 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESComputeNeigh4Body, c
   const KK_FLOAT distsq_ij = get_distsq(i,j);
   const KK_FLOAT distsq_ik = get_distsq(i,k);
   const KK_FLOAT distsq_jk = get_distsq(j,k);
-
-  if ((distsq_ij >= maxcut_4b_padded_sq) || (distsq_ik >= maxcut_4b_padded_sq) || (distsq_jk >= maxcut_4b_padded_sq))
-    return;
 
   const tagint itag = tag[i];
   const tagint jtag = tag[j];
