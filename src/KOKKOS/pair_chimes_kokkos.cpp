@@ -794,7 +794,7 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
       // scratch memory, so ask for one workgroup per CU instead and let it keep
       // more registers.  Measured on the TATB benchmark for both.
 #if defined(KOKKOS_ENABLE_HIP)
-      using Chimes3BodyBounds = Kokkos::LaunchBounds<512,1>;
+      using Chimes3BodyBounds = Kokkos::LaunchBounds<256,2>;
 #elif defined(KOKKOS_ENABLE_CUDA)
       using Chimes3BodyBounds = Kokkos::LaunchBounds<128,6>;
 #else
@@ -826,7 +826,7 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
       // See the 3-body dispatch: the HIP compiler needs to be told it may use
       // more registers per thread, or it spills the Chebyshev arrays to scratch.
 #if defined(KOKKOS_ENABLE_HIP)
-      using Chimes4BodyBounds = Kokkos::LaunchBounds<256,1>;
+      using Chimes4BodyBounds = Kokkos::LaunchBounds<128,2>;
 #else
       using Chimes4BodyBounds = Kokkos::LaunchBounds<>;
 #endif
