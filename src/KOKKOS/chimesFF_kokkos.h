@@ -232,6 +232,39 @@ class chimesFFKokkos : public chimesFF
                               const KK_FLOAT (&Tn_jk)[NARR], const KK_FLOAT (&Tnd_ij)[NARR],
                               const KK_FLOAT (&Tnd_ik)[NARR], const KK_FLOAT (&Tnd_jk)[NARR]) const;
 
+  ////////////////////////
+  // Sparse 4-body coefficients with the pair permutation pre-applied.
+  //
+  // The 4-body term gets the same treatment as the 3-body one above, but stays
+  // sparse: a dense cube would be dim^6 = 4096 entries per type against at most
+  // 156 non-zero coefficients for a typical model, a 26x increase in the inner
+  // loop, so density is not the part worth copying.  What is worth copying is
+  // removing the indirection: poly_4B reads a power as
+  // chimes_4b_powers(coeff, pair_int_quad_map(type_idx, p)) -- a 2D lookup through
+  // a run-time permuted index, gathered into a local powers[6] array -- for each
+  // of the six pairs of every coefficient.
+  //
+  // Here the permutation is applied on the host, so the device walks one
+  // contiguous run per type with the six powers already in runtime pair order.
+  // Layout: d_perm4_pow(slot, p) and d_perm4_c(slot), with the coefficients of
+  // type_idx occupying [d_perm4_beg(type_idx), d_perm4_end(type_idx)).
+  ////////////////////////
+
+  typename AT::t_int_1d d_perm4_beg, d_perm4_end;  // [ntypes4] run of this type, beg<0 if none
+  typename AT::t_int_1d_const_um c_perm4_beg, c_perm4_end;
+  typename AT::t_int_2d d_perm4_pow;               // [nslots][6] powers in runtime pair order
+  typename AT::t_int_2d_const_um c_perm4_pow;
+  typename AT::t_kkfloat_1d d_perm4_c;             // [nslots] coefficient
+  typename AT::t_kkfloat_1d_const_um c_perm4_c;
+  bool perm4_built = false;
+
+  KOKKOS_INLINE_FUNCTION
+  void poly_4B_permuted(KK_FLOAT &e, KK_FLOAT *f, int type_idx,
+                        const KK_FLOAT* Tn_ij, const KK_FLOAT* Tn_ik, const KK_FLOAT* Tn_il,
+                        const KK_FLOAT* Tn_jk, const KK_FLOAT* Tn_jl, const KK_FLOAT* Tn_kl,
+                        const KK_FLOAT* Tnd_ij, const KK_FLOAT* Tnd_ik, const KK_FLOAT* Tnd_il,
+                        const KK_FLOAT* Tnd_jk, const KK_FLOAT* Tnd_jl, const KK_FLOAT* Tnd_kl) const;
+
   // 4-body: five group levels (ij, ik, il, jk, jl) over a leaf (kl), same
   // explicit-tree layout as the 3-body case.  Indexed by the packed atom-type
   // index type_idx (natmtyps^4).  d_g4_l0_beg(type_idx) < 0 -> flat poly_4B.

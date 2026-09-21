@@ -641,6 +641,63 @@ void chimesFFKokkos<DeviceType>::build_grouped_tables()
     dense3_dim = dim;
   }
 
+  // ---- Sparse 4-body coefficients with the pair permutation baked in ----
+  //
+  // One contiguous run per packed atom-type index, holding that type's non-zero
+  // coefficients with the six powers already reordered into runtime pair order.
+  // This removes the per-coefficient 2D power lookup through pair_int_quad_map
+  // that poly_4B performs (see the declaration for why this stays sparse rather
+  // than becoming a dense cube like the 3-body table).
+  if (poly_orders[2] > 0) {
+    const int ntypes4 = n * n * n * n;
+
+    std::vector<int> h_beg(ntypes4, -1), h_end(ntypes4, 0);
+    std::vector<int> h_pow;      // flattened [slot*6 + p]
+    std::vector<double> h_c;
+
+    for (int i = 0; i < n; i++)
+      for (int j = 0; j < n; j++)
+        for (int k = 0; k < n; k++)
+          for (int l = 0; l < n; l++) {
+            const int type_idx = ((i * n + j) * n + k) * n + l;
+            const int quadidx = atom_int_quad_map[type_idx];
+            if (quadidx < 0) continue;
+
+            const std::vector<int> &map = pair_int_quad_map[type_idx];
+            const int ncoeffs = ncoeffs_4b[quadidx];
+
+            const int beg = (int) h_c.size();
+
+            for (int c = 0; c < ncoeffs; c++) {
+              const double coeff = chimes_4b_params[quadidx][c];
+              if (coeff == 0.0) continue;         // keep only the non-zeros
+
+              for (int p = 0; p < 6; p++)
+                h_pow.push_back(chimes_4b_powers[quadidx][c][map[p]]);
+              h_c.push_back(coeff);
+            }
+
+            h_beg[type_idx] = beg;
+            h_end[type_idx] = (int) h_c.size();
+          }
+
+    const int nslots = std::max((int) h_c.size(), 1);
+
+    copy_int(d_perm4_beg, c_perm4_beg, h_beg, "chimes:perm4_beg");
+    copy_int(d_perm4_end, c_perm4_end, h_end, "chimes:perm4_end");
+
+    LAMMPS_NS::MemKK::realloc_kokkos(d_perm4_pow, "chimes:perm4_pow", nslots, 6);
+    auto h_pv = Kokkos::create_mirror_view(d_perm4_pow);
+    for (int t = 0; t < (int) h_c.size(); t++)
+      for (int p = 0; p < 6; p++) h_pv(t, p) = h_pow[(size_t) t * 6 + p];
+    Kokkos::deep_copy(d_perm4_pow, h_pv);
+    c_perm4_pow = d_perm4_pow;
+
+    copy_flt(d_perm4_c, c_perm4_c, h_c, "chimes:perm4_c");
+
+    perm4_built = true;
+  }
+
   // ---- 4-body: five group levels (ij, ik, il, jk, jl) over a leaf (kl) ----
   {
     const int npairs = 6;
@@ -1322,55 +1379,19 @@ void chimesFFKokkos<DeviceType>::compute_4B(const KK_FLOAT* dx, const KK_FLOAT* 
   // its extra live accumulators (which lower this register-heavy kernel's
   // occupancy further).  The tree path is kept for models with higher 4-body
   // orders; enable by testing c_g4_l0_beg(idx) >= 0 here.
-  if (1) {
+  if (perm4_built) {
+    // Permutation-baked sparse table: the six powers of each coefficient are
+    // already in runtime pair order, so no per-coefficient gather is needed.
+    poly_4B_permuted(poly, dpoly_dx, idx,
+                     Tn_ij, Tn_ik, Tn_il, Tn_jk, Tn_jl, Tn_kl,
+                     Tnd_ij, Tnd_ik, Tnd_il, Tnd_jk, Tnd_jl, Tnd_kl);
+  } else {
+    // Original evaluator, kept as the fallback for when the permuted table is
+    // unavailable.  It gathers each coefficient's powers through
+    // pair_int_quad_map, which is the cost the table above removes.
     poly_4B(poly, dpoly_dx, c_ncoeffs_4b[quadidx], quadidx, idx,
             Tn_ij, Tn_ik, Tn_il, Tn_jk, Tn_jl, Tn_kl, Tnd_ij, Tnd_ik,
             Tnd_il, Tnd_jk, Tnd_jl, Tnd_kl);
-  } else {
-    // Dense evaluation of the chebyshev polynomial and its derivatives
-    int inv_mapped_pair[npairs];
-
-    for (int j = 0; j < npairs; j++) { inv_mapped_pair[c_pair_int_quad_map(idx,j)] = j; }
-
-    KK_FLOAT* Tn[npairs];
-    KK_FLOAT* Tnd[npairs];
-
-    for (int j = 0; j < npairs; j++) {
-      switch (inv_mapped_pair[j]) {
-        case 0:
-          Tn[j] = &Tn_ij[0];
-          Tnd[j] = &Tnd_ij[0];
-          break;
-        case 1:
-          Tn[j] = &Tn_ik[0];
-          Tnd[j] = &Tnd_ik[0];
-          break;
-        case 2:
-          Tn[j] = &Tn_il[0];
-          Tnd[j] = &Tnd_il[0];
-          break;
-        case 3:
-          Tn[j] = &Tn_jk[0];
-          Tnd[j] = &Tnd_jk[0];
-          break;
-        case 4:
-          Tn[j] = &Tn_jl[0];
-          Tnd[j] = &Tnd_jl[0];
-          break;
-        case 5:
-          Tn[j] = &Tn_kl[0];
-          Tnd[j] = &Tnd_kl[0];
-          break;
-        default:
-          Kokkos::abort("Bad inverse pair mapping found");
-      }
-    }
-
-    poly_4B_dense(poly, dpoly_dx[inv_mapped_pair[0]], dpoly_dx[inv_mapped_pair[1]],
-                  dpoly_dx[inv_mapped_pair[2]], dpoly_dx[inv_mapped_pair[3]],
-                  dpoly_dx[inv_mapped_pair[4]], dpoly_dx[inv_mapped_pair[5]], d_ncoeffs_4b[quadidx],
-                  quadidx, Tn[0], Tn[1], Tn[2], Tn[3], Tn[4], Tn[5],
-                  Tnd[0], Tnd[1], Tnd[2], Tnd[3], Tnd[4], Tnd[5]);
   }
 
   if (eflag)
@@ -2089,6 +2110,62 @@ void chimesFFKokkos<DeviceType>::poly_3B_dense_loop2(int max_poly, KK_FLOAT &e, 
       }
     }
   }
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+KOKKOS_INLINE_FUNCTION
+void chimesFFKokkos<DeviceType>::poly_4B_permuted(KK_FLOAT &e, KK_FLOAT *f, int type_idx,
+                          const KK_FLOAT* Tn_ij, const KK_FLOAT* Tn_ik, const KK_FLOAT* Tn_il,
+                          const KK_FLOAT* Tn_jk, const KK_FLOAT* Tn_jl, const KK_FLOAT* Tn_kl,
+                          const KK_FLOAT* Tnd_ij, const KK_FLOAT* Tnd_ik, const KK_FLOAT* Tnd_il,
+                          const KK_FLOAT* Tnd_jk, const KK_FLOAT* Tnd_jl, const KK_FLOAT* Tnd_kl) const
+// Same sum as poly_4B, but over the permutation-baked sparse table: the six powers
+// of each coefficient are already in runtime pair order, so this reads them
+// directly instead of gathering them through pair_int_quad_map into a local array.
+// Caller must have checked c_perm4_beg(type_idx) >= 0.
+{
+  KK_FLOAT E = 0.0, F0 = 0.0, F1 = 0.0, F2 = 0.0, F3 = 0.0, F4 = 0.0, F5 = 0.0;
+
+  const int c0 = c_perm4_beg(type_idx);
+  const int c1 = c_perm4_end(type_idx);
+
+  for (int c = c0; c < c1; c++) {
+    const KK_FLOAT coeff = c_perm4_c(c);
+
+    const KK_FLOAT t0 = Tn_ij[c_perm4_pow(c,0)];
+    const KK_FLOAT t1 = Tn_ik[c_perm4_pow(c,1)];
+    const KK_FLOAT t2 = Tn_il[c_perm4_pow(c,2)];
+    const KK_FLOAT t3 = Tn_jk[c_perm4_pow(c,3)];
+    const KK_FLOAT t4 = Tn_jl[c_perm4_pow(c,4)];
+    const KK_FLOAT t5 = Tn_kl[c_perm4_pow(c,5)];
+
+    const KK_FLOAT d0 = Tnd_ij[c_perm4_pow(c,0)];
+    const KK_FLOAT d1 = Tnd_ik[c_perm4_pow(c,1)];
+    const KK_FLOAT d2 = Tnd_il[c_perm4_pow(c,2)];
+    const KK_FLOAT d3 = Tnd_jk[c_perm4_pow(c,3)];
+    const KK_FLOAT d4 = Tnd_jl[c_perm4_pow(c,4)];
+    const KK_FLOAT d5 = Tnd_kl[c_perm4_pow(c,5)];
+
+    // Share the partial products between the energy and the six derivatives.
+    const KK_FLOAT t012 = t0 * t1 * t2;
+    const KK_FLOAT t34 = t3 * t4;
+    const KK_FLOAT t345 = t34 * t5;
+    const KK_FLOAT ct345 = coeff * t345;
+
+    E  += t012 * ct345;
+    F0 += d0 * t1 * t2 * ct345;
+    F1 += d1 * t0 * t2 * ct345;
+    F2 += d2 * t0 * t1 * ct345;
+    F3 += coeff * t012 * d3 * t4 * t5;
+    F4 += coeff * t012 * t3 * d4 * t5;
+    F5 += coeff * t012 * t34 * d5;
+  }
+
+  e = E;
+  f[0] = F0; f[1] = F1; f[2] = F2;
+  f[3] = F3; f[4] = F4; f[5] = F5;
 }
 
 /* ---------------------------------------------------------------------- */
