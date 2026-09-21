@@ -997,7 +997,7 @@ void chimesFFKokkos<DeviceType>::compute_3B(const KK_FLOAT* dx, const KK_FLOAT* 
 
   // At this point, all distances are within allowed ranges. We can now proceed to the force/stress/energy calculation
 
-#ifdef USE_DISTANCE_TENSOR
+#if USE_DISTANCE_TENSOR
   // Tensor product of displacement vectors
 
   KK_FLOAT dr2[CHDIM*CHDIM*npairs*npairs];
@@ -1076,7 +1076,7 @@ void chimesFFKokkos<DeviceType>::compute_3B(const KK_FLOAT* dx, const KK_FLOAT* 
 
   // dr2_3B looks like a function call, but the optimizer should remove it entirely
   if (vflag) {
-#ifdef USE_DISTANCE_TENSOR
+#if USE_DISTANCE_TENSOR
     // New stress code
 
     stress[0] -= fscalar_0 * dr2_3B(dr2,0,0,0,0); // xx tensor component
@@ -1107,7 +1107,7 @@ void chimesFFKokkos<DeviceType>::compute_3B(const KK_FLOAT* dx, const KK_FLOAT* 
   force[2*CHDIM+2] -= fscalar_1 * dr[CHDIM+2];
 
   if (vflag) {
-#ifdef USE_DISTANCE_TENSOR
+#if USE_DISTANCE_TENSOR
     stress[0] -= fscalar_1 * dr2_3B(dr2,1,0,1,0); // xx tensor component
     stress[1] -= fscalar_1 * dr2_3B(dr2,1,0,1,1); // xy tensor component
     stress[2] -= fscalar_1 * dr2_3B(dr2,1,0,1,2); // xz tensor component
@@ -1135,7 +1135,7 @@ void chimesFFKokkos<DeviceType>::compute_3B(const KK_FLOAT* dx, const KK_FLOAT* 
   force[2*CHDIM+2] -= fscalar_2 * dr[2*CHDIM+2];
 
   if (vflag) {
-#ifdef USE_DISTANCE_TENSOR
+#if USE_DISTANCE_TENSOR
     stress[0] -= fscalar_2 * dr2_3B(dr2,2,0,2,0); // xx tensor component
     stress[1] -= fscalar_2 * dr2_3B(dr2,2,0,2,1); // xy tensor component
     stress[2] -= fscalar_2 * dr2_3B(dr2,2,0,2,2); // xz tensor component
@@ -1275,7 +1275,7 @@ void chimesFFKokkos<DeviceType>::compute_4B(const KK_FLOAT* dx, const KK_FLOAT* 
   set_cheby_polys(Tn_jl, Tnd_jl, dx[4], c_morse_var[pair_type_5], cutoff_04, cutoff_4, order);
   set_cheby_polys(Tn_kl, Tnd_kl, dx[5], c_morse_var[pair_type_6], cutoff_05, cutoff_5, order);
 
-#ifdef USE_DISTANCE_TENSOR
+#if USE_DISTANCE_TENSOR
   // Tensor product of displacement vectors
 
   KK_FLOAT dr2[CHDIM*CHDIM*npairs*npairs];
@@ -1397,7 +1397,7 @@ void chimesFFKokkos<DeviceType>::compute_4B(const KK_FLOAT* dx, const KK_FLOAT* 
   force[CHDIM+2] -= fscalar_0 * dr[2];
 
   if (vflag) {
-#ifdef USE_DISTANCE_TENSOR
+#if USE_DISTANCE_TENSOR
     stress[0] -= fscalar_0 * dr2_4B(dr2,0,0,0,0); // xx tensor component
     stress[1] -= fscalar_0 * dr2_4B(dr2,0,0,0,1); // xy tensor component
     stress[2] -= fscalar_0 * dr2_4B(dr2,0,0,0,2); // xz tensor component
@@ -1424,7 +1424,7 @@ void chimesFFKokkos<DeviceType>::compute_4B(const KK_FLOAT* dx, const KK_FLOAT* 
   force[2*CHDIM+2] -= fscalar_1 * dr[CHDIM+2];
 
   if (vflag) {
-#ifdef USE_DISTANCE_TENSOR
+#if USE_DISTANCE_TENSOR
     stress[0] -= fscalar_1 * dr2_4B(dr2,1,0,1,0); // xx tensor component
     stress[1] -= fscalar_1 * dr2_4B(dr2,1,0,1,1); // xy tensor component
     stress[2] -= fscalar_1 * dr2_4B(dr2,1,0,1,2); // xz tensor component
@@ -1451,7 +1451,7 @@ void chimesFFKokkos<DeviceType>::compute_4B(const KK_FLOAT* dx, const KK_FLOAT* 
   force[3*CHDIM+2] -= fscalar_2 * dr[2*CHDIM+2];
 
   if (vflag) {
-#ifdef USE_DISTANCE_TENSOR
+#if USE_DISTANCE_TENSOR
     stress[0] -= fscalar_2 * dr2_4B(dr2,2,0,2,0); // xx tensor component
     stress[1] -= fscalar_2 * dr2_4B(dr2,2,0,2,1); // xy tensor component
     stress[2] -= fscalar_2 * dr2_4B(dr2,2,0,2,2); // xz tensor component
@@ -1479,7 +1479,7 @@ void chimesFFKokkos<DeviceType>::compute_4B(const KK_FLOAT* dx, const KK_FLOAT* 
   force[2*CHDIM+2] -= fscalar_3 * dr[3*CHDIM+2];
 
   if (vflag) {
-#ifdef USE_DISTANCE_TENSOR
+#if USE_DISTANCE_TENSOR
     stress[0] -= fscalar_3 * dr2_4B(dr2,3,0,3,0); // xx tensor component
     stress[1] -= fscalar_3 * dr2_4B(dr2,3,0,3,1); // xy tensor component
     stress[2] -= fscalar_3 * dr2_4B(dr2,3,0,3,2); // xz tensor component
@@ -1507,7 +1507,7 @@ void chimesFFKokkos<DeviceType>::compute_4B(const KK_FLOAT* dx, const KK_FLOAT* 
   force[3*CHDIM+2] -= fscalar_4 * dr[4*CHDIM+2];
 
   if (vflag) {
-#ifdef USE_DISTANCE_TENSOR
+#if USE_DISTANCE_TENSOR
     stress[0] -= fscalar_4 * dr2_4B(dr2,4,0,4,0); // xx tensor component
     stress[1] -= fscalar_4 * dr2_4B(dr2,4,0,4,1); // xy tensor component
     stress[2] -= fscalar_4 * dr2_4B(dr2,4,0,4,2); // xz tensor component
@@ -1533,7 +1533,7 @@ void chimesFFKokkos<DeviceType>::compute_4B(const KK_FLOAT* dx, const KK_FLOAT* 
   force[3*CHDIM+2] -= fscalar_5 * dr[5*CHDIM+2];
 
   if (vflag) {
-#ifdef USE_DISTANCE_TENSOR
+#if USE_DISTANCE_TENSOR
     stress[0] -= fscalar_5 * dr2_4B(dr2,5,0,5,0); // xx tensor component
     stress[1] -= fscalar_5 * dr2_4B(dr2,5,0,5,1); // xy tensor component
     stress[2] -= fscalar_5 * dr2_4B(dr2,5,0,5,2); // xz tensor component
