@@ -520,7 +520,6 @@ void PairCHIMESKokkos<DeviceType>::flush_3mers(const int i, const int j,
 template<class DeviceType>
 KOKKOS_INLINE_FUNCTION
 void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESComputeNeigh4Body, const int& ii) const
-//void PairCHIMESKokkos<DeviceType>::neigh_4B_item(const int& ii, int &offset, const bool &final) const
 {
   // Iterate the 4-body candidate sub-list: these triplets already passed the
   // maxcut_4b test when the 3-mer list was built, so there is nothing to reject
@@ -780,11 +779,16 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   if (chimes_calculatorKK.poly_orders[1] > 0)
   {
     if (evflag) {
+#if defined(KOKKOS_ENABLE_HIP)
+      using Chimes3BodyEVBounds = Kokkos::LaunchBounds<256,2>;
+#else
+      using Chimes3BodyEVBounds = Kokkos::LaunchBounds<>;
+#endif
       if (neighflag == HALF) {
-        typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute3Body<HALF,1> > policy_3body(0,size_3mers);
+        typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute3Body<HALF,1>,Chimes3BodyEVBounds> policy_3body(0,size_3mers);
         Kokkos::parallel_reduce("Compute3Body", policy_3body, *this, ev_tmp);
       } else if (neighflag == HALFTHREAD) {
-        typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute3Body<HALFTHREAD,1> > policy_3body(0,size_3mers);
+        typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute3Body<HALFTHREAD,1>,Chimes3BodyEVBounds> policy_3body(0,size_3mers);
         Kokkos::parallel_reduce("Compute3Body", policy_3body, *this, ev_tmp);
       }
     } else {
@@ -815,11 +819,16 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   if (chimes_calculatorKK.poly_orders[2] > 0)
   {
     if (evflag) {
+#if defined(KOKKOS_ENABLE_HIP)
+      using Chimes4BodyEVBounds = Kokkos::LaunchBounds<128,2>;
+#else
+      using Chimes4BodyEVBounds = Kokkos::LaunchBounds<>;
+#endif
       if (neighflag == HALF) {
-        typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute4Body<HALF,1> > policy_4body(0,size_4mers);
+        typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute4Body<HALF,1>,Chimes4BodyEVBounds> policy_4body(0,size_4mers);
         Kokkos::parallel_reduce("Compute4Body", policy_4body, *this, ev_tmp);
       } else if (neighflag == HALFTHREAD) {
-        typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute4Body<HALFTHREAD,1> > policy_4body(0,size_4mers);
+        typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute4Body<HALFTHREAD,1>,Chimes4BodyEVBounds> policy_4body(0,size_4mers);
         Kokkos::parallel_reduce("Compute4Body",policy_4body, *this, ev_tmp);
       }
     } else {
