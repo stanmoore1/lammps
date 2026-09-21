@@ -306,8 +306,6 @@ void PairCHIMESKokkos<DeviceType>::build_mb_neighlists()
 
       typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESComputeNeigh4Body> policy_neigh(0,size_3mers_4b);
       Kokkos::parallel_for("ComputeNeigh4Body",policy_neigh,*this);
-      //PairCHIMESComputeNeigh4BodyFunctor<DeviceType> neigh_4B_functor(this);
-      //Kokkos::parallel_scan("ComputeNeigh4Body", size_3mers, neigh_4B_functor), size_4mers;
 
       auto h_size_4mers = Kokkos::create_mirror_view_and_copy(LMPHostType(),d_size_4mers);
 
@@ -528,6 +526,13 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESComputeNeigh4Body, c
 
   const int lnum = d_numneigh[i];
 
+  // Accepted fourth atoms are buffered so that a run of them can be appended
+  // with a single atomic reservation.  32 was the flat part of a 4/8/16/32/48/64
+  // sweep on MI300A (4.39 / 4.11 / 4.09 / 4.02 / 4.00 / 4.03 s).
+  constexpr int BUF = 32;
+  int lbuf[BUF];
+  int nbuf = 0;
+
   for (int ll = 0; ll < lnum; ll++)
   {
     int l = d_neighbors(i,ll);
@@ -581,20 +586,42 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESComputeNeigh4Body, c
     const KK_FLOAT cutoff_5 = d_chimes_4b_cutoff(quadidx,d_pair_int_quad_map(idx,5),1) + skin;
     if (distsq_kl >= cutoff_5*cutoff_5) continue; // kl
 
-    // If we're here and valid_4mer == true, then add the quadruplet to the chimes neigh list
+    // If we're here and valid_4mer == true, then add the quadruplet to the chimes neigh list.
+    // Rather than one atomic per 4-mer on a single counter (which was 10 M
+    // serialized updates per step and scattered the output), buffer the accepted
+    // fourth atoms and reserve a contiguous run of slots with one atomic per
+    // BUF of them.  The 4-mers of one 3-mer then land next to each other, which
+    // the 4-body compute kernel reads far more coherently.
+    lbuf[nbuf++] = l;
 
-    const int offset = Kokkos::atomic_fetch_add(&d_size_4mers(),1);
+    if (nbuf == BUF) {
+      const int base = Kokkos::atomic_fetch_add(&d_size_4mers(),BUF);
+      for (int b = 0; b < BUF; b++) {
+        const int offset = base + b;
+        if (offset < max_4mers) {
+          d_neighborlist_4mers(offset,0) = i;
+          d_neighborlist_4mers(offset,1) = j;
+          d_neighborlist_4mers(offset,2) = k;
+          d_neighborlist_4mers(offset,3) = lbuf[b];
+        }
+      }
+      nbuf = 0;
+    }
+  }
 
-    //if (final) {
+  // flush the partial run
+
+  if (nbuf > 0) {
+    const int base = Kokkos::atomic_fetch_add(&d_size_4mers(),nbuf);
+    for (int b = 0; b < nbuf; b++) {
+      const int offset = base + b;
       if (offset < max_4mers) {
         d_neighborlist_4mers(offset,0) = i;
         d_neighborlist_4mers(offset,1) = j;
         d_neighborlist_4mers(offset,2) = k;
-        d_neighborlist_4mers(offset,3) = l;
+        d_neighborlist_4mers(offset,3) = lbuf[b];
       }
-    //}
-
-    //offset++;
+    }
   }
 }
 
