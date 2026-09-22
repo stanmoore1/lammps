@@ -1021,12 +1021,12 @@ void chimesFFKokkos<DeviceType>::compute_3B(const KK_FLOAT* dx, const KK_FLOAT* 
   constexpr int natoms = 3;                   // Number of atoms in an interaction set
   constexpr int npairs = natoms*(natoms-1)/2; // Number of pairs in an interaction set
 
-  KK_FLOAT Tn_ij[MAX_3B_POLY];
+  // The ij axis has no array: poly_3B_dense_streamed regenerates it from its
+  // Chebyshev recurrence, which is what takes this kernel's scratch frame below
+  // the all-arrays version's.
   KK_FLOAT Tn_ik[MAX_3B_POLY];
-  KK_FLOAT Tn_jk[MAX_3B_POLY];
-
-  KK_FLOAT Tnd_ij[MAX_3B_POLY];
   KK_FLOAT Tnd_ik[MAX_3B_POLY];
+  KK_FLOAT Tn_jk[MAX_3B_POLY];
   KK_FLOAT Tnd_jk[MAX_3B_POLY];
 
   // Avoid allocating vector quantities.  Heap memory allocation is slow on the GPU.
@@ -1081,19 +1081,21 @@ void chimesFFKokkos<DeviceType>::compute_3B(const KK_FLOAT* dx, const KK_FLOAT* 
   // Set up the polynomials.
   //
   // CHIMES_PERM3 evaluates the whole 3-body term -- Chebyshev fill and polynomial
-  // sum -- with the polynomial order fixed at compile time and the basis arrays
-  // passed by reference, over the permutation-baked dense coefficient cube.  That
-  // combination is what lets Tn/Tnd stay in registers rather than scratch memory.
+  // sum -- with the polynomial order fixed at compile time, over the
+  // permutation-baked dense coefficient cube.  The outermost (ij) axis is streamed
+  // from its recurrence inside the evaluator rather than stored, which trades a
+  // little arithmetic for a smaller scratch frame on gfx942.
 #define CHIMES_PERM3(N)                                                                        \
   do {                                                                                         \
-    set_cheby_polys<N>(Tn_ij, Tnd_ij, dx[0], c_morse_var[pair_type_1], cutoff_00, cutoff_0);    \
-    set_cheby_polys<N>(Tn_ik, Tnd_ik, dx[1], c_morse_var[pair_type_2], cutoff_01, cutoff_1);    \
-    set_cheby_polys<N>(Tn_jk, Tnd_jk, dx[2], c_morse_var[pair_type_3], cutoff_02, cutoff_2);    \
+    const ChebyAxis ax_ij =                                                                    \
+      init_cheby_axis(dx[0], c_morse_var[pair_type_1], cutoff_00, cutoff_0);                   \
+    set_cheby_polys<N>(Tn_ik, Tnd_ik, dx[1], c_morse_var[pair_type_2], cutoff_01, cutoff_1);   \
+    set_cheby_polys<N>(Tn_jk, Tnd_jk, dx[2], c_morse_var[pair_type_3], cutoff_02, cutoff_2);   \
     get_fcut(dx[0], cutoff_0, fcut[0], fcutderiv[0]);                                          \
     get_fcut(dx[1], cutoff_1, fcut[1], fcutderiv[1]);                                          \
     get_fcut(dx[2], cutoff_2, fcut[2], fcutderiv[2]);                                          \
-    poly_3B_dense_permuted<N>(poly, dpoly_dx, type_idx,                                        \
-                              Tn_ij, Tn_ik, Tn_jk, Tnd_ij, Tnd_ik, Tnd_jk);                    \
+    poly_3B_dense_streamed<N>(poly, dpoly_dx, type_idx,                                        \
+                              ax_ij, Tn_ik, Tnd_ik, Tn_jk, Tnd_jk);                            \
   } while (0)
 
   KK_FLOAT poly, dpoly_dx[npairs];
@@ -1901,6 +1903,11 @@ void chimesFFKokkos<DeviceType>::poly_3B_dense_permuted(KK_FLOAT &e, KK_FLOAT *f
 // Dense evaluation over the permutation-baked coefficient cube.  Every basis
 // subscript is a loop counter and no address is taken, so with ORDER fixed at
 // compile time the Tn/Tnd arrays can be held in registers instead of scratch.
+//
+// Superseded on HIP by poly_3B_dense_streamed, which streams the ij axis instead
+// of storing it.  Kept as the all-arrays reference: it is an uninstantiated
+// template here, so it costs no device code, and the streaming trade (arithmetic
+// for registers) has only been shown to pay off on gfx942.
 {
   constexpr int DIM = ORDER + 1;
   static_assert(DIM <= NARR, "polynomial order exceeds basis array bound");
@@ -1919,6 +1926,65 @@ void chimesFFKokkos<DeviceType>::poly_3B_dense_permuted(KK_FLOAT &e, KK_FLOAT *f
     for (int b = 0; b < DIM; b++) {
       const KK_FLOAT t1 = Tn_ik[b];
       const KK_FLOAT d1 = Tnd_ik[b];
+      const KK_FLOAT t01 = t0 * t1;
+
+      // Accumulate the innermost (jk) sum, then fold in the outer factors once.
+      KK_FLOAT S = 0.0, Sd = 0.0;
+#pragma unroll
+      for (int c = 0; c < DIM; c++) {
+        const KK_FLOAT coeff = coeffs(count + c);
+        S  += coeff * Tn_jk[c];
+        Sd += coeff * Tnd_jk[c];
+      }
+      count += DIM;
+
+      E  += t01 * S;
+      F0 += d0 * t1 * S;
+      F1 += d1 * t0 * S;
+      F2 += t01 * Sd;
+    }
+  }
+
+  e = E;
+  f[0] = F0;
+  f[1] = F1;
+  f[2] = F2;
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int ORDER, int NARR>
+KOKKOS_INLINE_FUNCTION
+void chimesFFKokkos<DeviceType>::poly_3B_dense_streamed(KK_FLOAT &e, KK_FLOAT *f, int type_idx,
+                                   const ChebyAxis &ax_ij,
+                                   const KK_FLOAT (&Tn_ik)[NARR], const KK_FLOAT (&Tnd_ik)[NARR],
+                                   const KK_FLOAT (&Tn_jk)[NARR],
+                                   const KK_FLOAT (&Tnd_jk)[NARR]) const
+// Streams only the outermost pair axis (ij) from its Chebyshev recurrence; the ik
+// and jk axes stay materialised.  Streaming ik as well was measured as neutral,
+// because its recurrence has to restart once per outer iteration.
+{
+  constexpr int DIM = ORDER + 1;
+  static_assert(DIM <= NARR, "polynomial order exceeds basis array bound");
+
+  auto coeffs = Kokkos::subview(c_dense3_params, type_idx, Kokkos::ALL);
+
+  KK_FLOAT E = 0.0, F0 = 0.0, F1 = 0.0, F2 = 0.0;
+
+  ChebyState st_ij;
+  int count = 0;
+
+#pragma unroll 1
+  for (int a = 0; a < DIM; a++) {
+    KK_FLOAT t0, d0;
+    cheby_axis_step(ax_ij, a, st_ij, t0, d0);
+
+#pragma unroll
+    for (int b = 0; b < DIM; b++) {
+      const KK_FLOAT t1 = Tn_ik[b];
+      const KK_FLOAT d1 = Tnd_ik[b];
+
       const KK_FLOAT t01 = t0 * t1;
 
       // Accumulate the innermost (jk) sum, then fold in the outer factors once.
