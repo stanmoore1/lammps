@@ -1021,9 +1021,13 @@ void chimesFFKokkos<DeviceType>::compute_3B(const KK_FLOAT* dx, const KK_FLOAT* 
   constexpr int natoms = 3;                   // Number of atoms in an interaction set
   constexpr int npairs = natoms*(natoms-1)/2; // Number of pairs in an interaction set
 
-  // The ij axis has no array: poly_3B_dense_streamed regenerates it from its
-  // Chebyshev recurrence, which is what takes this kernel's scratch frame below
-  // the all-arrays version's.
+  // The ij axis is only materialized on backends that do not stream it: when
+  // use_streamed_3B is true, poly_3B_dense_streamed regenerates it from its
+  // Chebyshev recurrence, which is what takes the HIP scratch frame below the
+  // all-arrays version's.  Declaring it unconditionally is harmless -- the
+  // streamed branch never writes it, so the compiler drops it.
+  KK_FLOAT Tn_ij[MAX_3B_POLY];
+  KK_FLOAT Tnd_ij[MAX_3B_POLY];
   KK_FLOAT Tn_ik[MAX_3B_POLY];
   KK_FLOAT Tnd_ik[MAX_3B_POLY];
   KK_FLOAT Tn_jk[MAX_3B_POLY];
@@ -1082,20 +1086,37 @@ void chimesFFKokkos<DeviceType>::compute_3B(const KK_FLOAT* dx, const KK_FLOAT* 
   //
   // CHIMES_PERM3 evaluates the whole 3-body term -- Chebyshev fill and polynomial
   // sum -- with the polynomial order fixed at compile time, over the
-  // permutation-baked dense coefficient cube.  The outermost (ij) axis is streamed
-  // from its recurrence inside the evaluator rather than stored, which trades a
-  // little arithmetic for a smaller scratch frame on gfx942.
+  // permutation-baked dense coefficient cube.
+  //
+  // Two evaluators, selected at compile time by use_streamed_3B (see the header):
+  // on HIP the outermost (ij) axis is streamed from its recurrence rather than
+  // stored, trading arithmetic for a smaller scratch frame on gfx942; on CUDA all
+  // six arrays stay materialized, which is slightly faster there because they fit
+  // without spilling.  Both give bitwise-identical results.  The unused branch is
+  // discarded by `if constexpr`, so only one evaluator is compiled into the kernel
+  // -- which matters: a second evaluator in this kernel enlarges its scratch frame.
 #define CHIMES_PERM3(N)                                                                        \
   do {                                                                                         \
-    const ChebyAxis ax_ij =                                                                    \
-      init_cheby_axis(dx[0], c_morse_var[pair_type_1], cutoff_00, cutoff_0);                   \
-    set_cheby_polys<N>(Tn_ik, Tnd_ik, dx[1], c_morse_var[pair_type_2], cutoff_01, cutoff_1);   \
-    set_cheby_polys<N>(Tn_jk, Tnd_jk, dx[2], c_morse_var[pair_type_3], cutoff_02, cutoff_2);   \
-    get_fcut(dx[0], cutoff_0, fcut[0], fcutderiv[0]);                                          \
-    get_fcut(dx[1], cutoff_1, fcut[1], fcutderiv[1]);                                          \
-    get_fcut(dx[2], cutoff_2, fcut[2], fcutderiv[2]);                                          \
-    poly_3B_dense_streamed<N>(poly, dpoly_dx, type_idx,                                        \
-                              ax_ij, Tn_ik, Tnd_ik, Tn_jk, Tnd_jk);                            \
+    if constexpr (use_streamed_3B) {                                                            \
+      const ChebyAxis ax_ij =                                                                  \
+        init_cheby_axis(dx[0], c_morse_var[pair_type_1], cutoff_00, cutoff_0);                 \
+      set_cheby_polys<N>(Tn_ik, Tnd_ik, dx[1], c_morse_var[pair_type_2], cutoff_01, cutoff_1); \
+      set_cheby_polys<N>(Tn_jk, Tnd_jk, dx[2], c_morse_var[pair_type_3], cutoff_02, cutoff_2); \
+      get_fcut(dx[0], cutoff_0, fcut[0], fcutderiv[0]);                                        \
+      get_fcut(dx[1], cutoff_1, fcut[1], fcutderiv[1]);                                        \
+      get_fcut(dx[2], cutoff_2, fcut[2], fcutderiv[2]);                                        \
+      poly_3B_dense_streamed<N>(poly, dpoly_dx, type_idx,                                      \
+                                ax_ij, Tn_ik, Tnd_ik, Tn_jk, Tnd_jk);                          \
+    } else {                                                                                   \
+      set_cheby_polys<N>(Tn_ij, Tnd_ij, dx[0], c_morse_var[pair_type_1], cutoff_00, cutoff_0); \
+      set_cheby_polys<N>(Tn_ik, Tnd_ik, dx[1], c_morse_var[pair_type_2], cutoff_01, cutoff_1); \
+      set_cheby_polys<N>(Tn_jk, Tnd_jk, dx[2], c_morse_var[pair_type_3], cutoff_02, cutoff_2); \
+      get_fcut(dx[0], cutoff_0, fcut[0], fcutderiv[0]);                                        \
+      get_fcut(dx[1], cutoff_1, fcut[1], fcutderiv[1]);                                        \
+      get_fcut(dx[2], cutoff_2, fcut[2], fcutderiv[2]);                                        \
+      poly_3B_dense_permuted<N>(poly, dpoly_dx, type_idx,                                      \
+                                Tn_ij, Tn_ik, Tn_jk, Tnd_ij, Tnd_ik, Tnd_jk);                  \
+    }                                                                                          \
   } while (0)
 
   KK_FLOAT poly, dpoly_dx[npairs];
@@ -1904,10 +1925,10 @@ void chimesFFKokkos<DeviceType>::poly_3B_dense_permuted(KK_FLOAT &e, KK_FLOAT *f
 // subscript is a loop counter and no address is taken, so with ORDER fixed at
 // compile time the Tn/Tnd arrays can be held in registers instead of scratch.
 //
-// Superseded on HIP by poly_3B_dense_streamed, which streams the ij axis instead
-// of storing it.  Kept as the all-arrays reference: it is an uninstantiated
-// template here, so it costs no device code, and the streaming trade (arithmetic
-// for registers) has only been shown to pay off on gfx942.
+// This is the CUDA path (use_streamed_3B == false): on H100 all six arrays fit
+// without spilling, so it beats the streamed variant slightly.  On HIP the kernel
+// is register-bound and poly_3B_dense_streamed wins instead.  The two produce
+// bitwise-identical results.
 {
   constexpr int DIM = ORDER + 1;
   static_assert(DIM <= NARR, "polynomial order exceeds basis array bound");

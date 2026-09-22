@@ -275,6 +275,9 @@ class chimesFFKokkos : public chimesFF
   // to restart once per outer iteration, and with the outer loops rolled to keep
   // the recurrence rolling the result was neutral (3.04-3.07 s).  Leaving the two
   // inner axes stored is the measured optimum.
+  //
+  // Whether streaming pays at all is a property of the backend, not of the model:
+  // see use_streamed_3B below.
   template<int ORDER, int NARR>
   KOKKOS_INLINE_FUNCTION
   void poly_3B_dense_streamed(KK_FLOAT &e, KK_FLOAT *f, int type_idx,
@@ -282,6 +285,29 @@ class chimesFFKokkos : public chimesFF
                               const KK_FLOAT (&Tn_ik)[NARR], const KK_FLOAT (&Tnd_ik)[NARR],
                               const KK_FLOAT (&Tn_jk)[NARR],
                               const KK_FLOAT (&Tnd_jk)[NARR]) const;
+
+  // Pick the 3-body dense evaluator per backend: stream the ij axis from its
+  // recurrence, or keep all six basis arrays materialized.  Streaming trades
+  // arithmetic for live registers, so it only wins where the kernel is register-
+  // bound *and* recomputation is cheap relative to the spill it avoids.
+  //
+  // Measured on the TATB benchmark (24,576 atoms), interleaved A/B rebuilds:
+  //   MI300A / gfx942 (HIP): streamed 2.991 s vs stored 3.018 s -- streaming WINS
+  //                          (scratch 560 -> 512 B/lane, AGPRs 94 -> 84).
+  //   H100 / sm_90 (CUDA):   stored 2.310 s vs streamed 2.320 s -- streaming LOSES
+  //                          by ~0.4%, winning 1 of 3 interleaved rounds.
+  // On CUDA the six arrays already fit without spilling, so the recurrence's extra
+  // dependent FLOPs are pure cost.  Both evaluators are bitwise identical, so this
+  // is purely a performance switch.
+  //
+  // Note the margin here is small and was larger (~1%) when measured against the
+  // stale CUDA 3-body launch bounds this branch also removed: the two interact, so
+  // re-measure both together if either is revisited.
+#if defined(KOKKOS_ENABLE_HIP)
+  static constexpr bool use_streamed_3B = true;
+#else
+  static constexpr bool use_streamed_3B = false;
+#endif
 
   ////////////////////////
   // Sparse 4-body coefficients with the pair permutation pre-applied.

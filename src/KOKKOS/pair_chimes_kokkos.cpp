@@ -779,7 +779,14 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   if (chimes_calculatorKK.poly_orders[1] > 0)
   {
     if (evflag) {
-#if defined(KOKKOS_ENABLE_HIP)
+      // The energy/virial (parallel_reduce) variants are separate kernel
+      // instantiations from the parallel_for ones below and need their own
+      // bounds, on both backends -- and the same value happens to suit both.
+      // They only run on thermo steps, so a benchmark with infrequent output
+      // hides this: with `thermo 1` on H100 these bounds are worth 3.2% of Loop
+      // time (2.82 s -> 2.73 s, winning all three interleaved rounds), and at
+      // `thermo 10` they are within noise.
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
       using Chimes3BodyEVBounds = Kokkos::LaunchBounds<256,2>;
 #else
       using Chimes3BodyEVBounds = Kokkos::LaunchBounds<>;
@@ -792,15 +799,18 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
         Kokkos::parallel_reduce("Compute3Body", policy_3body, *this, ev_tmp);
       }
     } else {
-      // The 3-body kernel needs different launch bounds per backend.  On CUDA
-      // (H100) capping the block size raises occupancy and wins; on HIP (MI300A,
-      // gfx942) the same cap makes the compiler spill the Chebyshev arrays to
-      // scratch memory, so ask for one workgroup per CU instead and let it keep
-      // more registers.  Measured on the TATB benchmark for both.
+      // The 3-body kernel needs different launch bounds per backend.  On HIP
+      // (MI300A, gfx942) capping the block size makes the compiler spill the
+      // Chebyshev arrays to scratch memory, so ask for two workgroups per CU and
+      // let it keep more registers.  On CUDA leave the block size unconstrained:
+      // an earlier `LaunchBounds<128,6>` here was tuned before the 3-body term
+      // moved to the permutation-baked dense table, and on H100 it now *costs*
+      // 7% (Loop 2.61 s vs 2.43 s unbounded) because the dense evaluator needs
+      // more registers than the old coefficient tree did.  `<128,2>` measured
+      // equal to unbounded over interleaved rebuilds, so do not pin a value the
+      // next code change would invalidate again.  Measured on TATB for both.
 #if defined(KOKKOS_ENABLE_HIP)
       using Chimes3BodyBounds = Kokkos::LaunchBounds<256,2>;
-#elif defined(KOKKOS_ENABLE_CUDA)
-      using Chimes3BodyBounds = Kokkos::LaunchBounds<128,6>;
 #else
       using Chimes3BodyBounds = Kokkos::LaunchBounds<>;
 #endif
@@ -819,8 +829,12 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   if (chimes_calculatorKK.poly_orders[2] > 0)
   {
     if (evflag) {
+      // See the 3-body energy/virial dispatch above: these reduce variants need
+      // their own bounds on both backends.
 #if defined(KOKKOS_ENABLE_HIP)
       using Chimes4BodyEVBounds = Kokkos::LaunchBounds<128,2>;
+#elif defined(KOKKOS_ENABLE_CUDA)
+      using Chimes4BodyEVBounds = Kokkos::LaunchBounds<256,2>;
 #else
       using Chimes4BodyEVBounds = Kokkos::LaunchBounds<>;
 #endif
@@ -834,8 +848,14 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
     } else {
       // See the 3-body dispatch: the HIP compiler needs to be told it may use
       // more registers per thread, or it spills the Chebyshev arrays to scratch.
+      // CUDA wants bounds here too, but different ones -- on H100 the 4-body
+      // kernel is the one that benefits from a cap (Loop 2.43 s unbounded ->
+      // 2.32 s at <256,2>, winning all three interleaved rounds), the opposite of
+      // the 3-body kernel above, which is fastest unbounded.
 #if defined(KOKKOS_ENABLE_HIP)
       using Chimes4BodyBounds = Kokkos::LaunchBounds<128,2>;
+#elif defined(KOKKOS_ENABLE_CUDA)
+      using Chimes4BodyBounds = Kokkos::LaunchBounds<256,2>;
 #else
       using Chimes4BodyBounds = Kokkos::LaunchBounds<>;
 #endif
