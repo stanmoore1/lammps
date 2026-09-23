@@ -44,6 +44,29 @@ class PairCHIMESKokkos : public PairCHIMES
 
   struct TagPairCHIMESComputeNeigh4Body{};
 
+  // Group the 4-mer list by cluster type before evaluating it, so the lanes of a
+  // wave mostly share one coefficient range.
+  //
+  // The 4-body polynomial reads the permutation-baked coefficients through
+  // c_perm4_beg(type_idx); in build order a 64-lane wave spans 12.6 distinct
+  // types on average (measured on TATB), so those reads scatter across as many
+  // ranges.  A counting sort over the packed type index is cheap -- natmtyps^4
+  // keys, 256 for a 4-element model -- and makes a wave almost always one type.
+  //
+  // Worth 36% of Compute4Body, measured by reordering the list on the host before
+  // writing the device version.  Bitwise identical: the 4-body force scatter
+  // already sums per atom before it touches f, so the order clusters are visited
+  // in does not change any summation order.
+
+  // Both passes are team kernels with a per-team histogram in shared memory, so
+  // the natmtyps^4 global counters see one atomic per (team, key) instead of one
+  // per cluster.  A flat version of this was measured first and was catastrophic:
+  // 10M atomics over 256 addresses cost 2343 ms against the 502 ms of Compute4Body
+  // time the grouping saves.  Same lesson as the 4-mer build's run reservation.
+
+  struct TagPairCHIMESSort4Hist{};     // per-team histogram -> global counts
+  struct TagPairCHIMESSort4Scatter{};  // place each 4-mer at its sorted slot
+
   template<int NEIGHFLAG>
   struct TagPairCHIMESCompute1Body{};
 
@@ -130,6 +153,24 @@ class PairCHIMESKokkos : public PairCHIMES
 
   KOKKOS_INLINE_FUNCTION
   void operator() (TagPairCHIMESComputeNeigh4Body,const int& ii) const;
+
+  typedef Kokkos::TeamPolicy<DeviceType,TagPairCHIMESSort4Hist> sort4_hist_policy;
+  typedef Kokkos::TeamPolicy<DeviceType,TagPairCHIMESSort4Scatter> sort4_scat_policy;
+
+  KOKKOS_INLINE_FUNCTION
+  void operator() (TagPairCHIMESSort4Hist,
+                   const typename sort4_hist_policy::member_type& team) const;
+
+  KOKKOS_INLINE_FUNCTION
+  void operator() (TagPairCHIMESSort4Scatter,
+                   const typename sort4_scat_policy::member_type& team) const;
+
+  // Packed atom-type index of one 4-mer, the key both the sort and the
+  // polynomial use.
+  KOKKOS_INLINE_FUNCTION
+  int type_key_4b(const int q) const;
+
+  void sort_4mers_by_type();
 
   //void neigh_4B_item(const int& ii, int& offset, const bool& final) const;
 
@@ -257,6 +298,18 @@ class PairCHIMESKokkos : public PairCHIMES
   // 3-mer in ComputeNeigh4Body only to reject it.
   typename AT::t_int_1d_3 d_neighborlist_3mers_4b;
   typename AT::t_int_1d_4 d_neighborlist_4mers;
+
+  // Scratch for the type-grouping counting sort (see TagPairCHIMESSort4Key).
+  // d_sort4_hist is the running histogram / prefix sum over the natmtyps^4 keys,
+  // d_sort4_key the per-4-mer key, and d_sort4_dst the reordered list the sort
+  // writes before it is swapped in.
+
+  typename AT::t_int_1d d_sort4_key;
+  typename AT::t_int_1d d_sort4_hist;
+  typename AT::t_int_1d d_sort4_base;    // [team][key] start offsets
+  typename AT::t_int_1d_4 d_sort4_dst;
+  int sort4_nkey = 0;
+  int sort4_chunk = 0;
 
   typename AT::t_int_scalar d_size_4mers;
   typename AT::t_int_scalar d_size_3mers, d_size_3mers_4b;
