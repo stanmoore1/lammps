@@ -166,6 +166,11 @@ void PairCHIMESKokkos<DeviceType>::coeff(int narg, char **arg)
   // build_pair_int_trip_map/quad_map (called via PairCHIMES::coeff above) have
   // populated the maps the tree is keyed on.
   chimes_calculatorKK.build_grouped_tables();
+
+  // Tabulate the Morse transform constants the Chebyshev setup would otherwise
+  // re-derive on every interaction.  Same prerequisites as above.
+  chimes_calculatorKK.build_slot_tables();
+  chimes_calculatorKK.check_slot_tables();
 }
 
 /* ---------------------------------------------------------------------- */

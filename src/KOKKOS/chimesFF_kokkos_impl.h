@@ -412,6 +412,132 @@ void chimesFFKokkos<DeviceType>::read_parameters(string paramfile)
    base read_parameters and build_pair_int_trip_map (the maps it reads).
 ------------------------------------------------------------------------- */
 
+/* ----------------------------------------------------------------------
+   Tabulate the Morse transform constants that set_cheby_polys otherwise
+   re-derives on every interaction, per (pair parameter slot, body order).
+
+   Keyed by body order as well as pair slot because a model may give the same
+   pair different cutoffs in the 2-, 3- and 4-body terms -- the published TATB
+   parameters use 6 / 5 / 4 -- and the transform bounds depend on the cutoffs.
+
+   Verifies the one assumption it rests on: that within a body order, every
+   cluster type sharing a pair slot agrees on that slot's cutoffs.  If any
+   disagrees the table is abandoned (slot_tables_ok stays false) and the
+   evaluators keep re-deriving, rather than quietly evaluating a different
+   potential.  Must run after read_parameters and the build_pair_int_*_map calls.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+void chimesFFKokkos<DeviceType>::build_slot_tables()
+{
+  const int npairs = (int) morse_var.size();
+
+  if (npairs == 0) return;
+
+  // Collect each (pair slot, body) cutoff pair, checking consistency as we go.
+  // -1 marks "not yet seen".
+  std::vector<double> inner((size_t) npairs * 3, -1.0), outer((size_t) npairs * 3, -1.0);
+
+  bool consistent = true;
+
+  auto record = [&](int pair_idx, int body, double in, double out) {
+    const size_t r = (size_t) pair_idx * 3 + body;
+
+    if (inner[r] < 0.0) {
+      inner[r] = in;
+      outer[r] = out;
+    } else if ((inner[r] != in) || (outer[r] != out))
+      consistent = false;
+  };
+
+  for (int i = 0; i < npairs; i++) record(i, 0, chimes_2b_cutoff[i][0], chimes_2b_cutoff[i][1]);
+
+  const int n = natmtyps;
+
+  if (poly_orders[1] > 0)
+    for (int i = 0; i < n; i++)
+      for (int j = 0; j < n; j++)
+        for (int k = 0; k < n; k++) {
+          const int type_idx = (i * n + j) * n + k;
+          const int tripidx = atom_int_trip_map[type_idx];
+
+          if (tripidx < 0) continue;
+
+          const std::vector<int> &map = pair_int_trip_map[type_idx];
+          const int pidx[3] = {atom_int_pair_map[i * n + j], atom_int_pair_map[i * n + k],
+                               atom_int_pair_map[j * n + k]};
+
+          for (int p = 0; p < 3; p++)
+            record(pidx[p], 1, chimes_3b_cutoff[tripidx][0][map[p]],
+                   chimes_3b_cutoff[tripidx][1][map[p]]);
+        }
+
+  if (poly_orders[2] > 0)
+    for (int i = 0; i < n; i++)
+      for (int j = 0; j < n; j++)
+        for (int k = 0; k < n; k++)
+          for (int l = 0; l < n; l++) {
+            const int idx = ((i * n + j) * n + k) * n + l;
+            const int quadidx = atom_int_quad_map[idx];
+
+            if (quadidx < 0) continue;
+
+            const std::vector<int> &map = pair_int_quad_map[idx];
+            const int pidx[6] = {atom_int_pair_map[i * n + j], atom_int_pair_map[i * n + k],
+                                 atom_int_pair_map[i * n + l], atom_int_pair_map[j * n + k],
+                                 atom_int_pair_map[j * n + l], atom_int_pair_map[k * n + l]};
+
+            for (int p = 0; p < 6; p++)
+              record(pidx[p], 2, chimes_4b_cutoff[quadidx][0][map[p]],
+                     chimes_4b_cutoff[quadidx][1][map[p]]);
+          }
+
+  if (!consistent) return;   // slot_tables_ok stays false; evaluators re-derive
+
+  LAMMPS_NS::MemKK::realloc_kokkos(d_slot_2b, "chimesFF:slot_2b", npairs * 3, (int) SLOT_NFIELD);
+
+  auto h_slot = Kokkos::create_mirror_view(d_slot_2b);
+
+  for (int r = 0; r < npairs * 3; r++) {
+    const double morse = morse_var[r / 3];
+
+    // Expressions copied verbatim from set_cheby_polys, so the tabulated values
+    // are the same bits it computed inline.
+    const double inv_morse = 1.0 / morse;
+
+    const double in = (inner[r] < 0.0) ? 0.0 : inner[r];
+    const double out = (outer[r] < 0.0) ? 0.0 : outer[r];
+
+    const double x_min = exp(-in * inv_morse);
+    const double x_max = exp(-out * inv_morse);
+
+    const double x_avg = 0.5 * (x_max + x_min);
+    const double x_diff = -0.5 * (x_max - x_min);   // negated: special for Morse style
+
+    h_slot(r, SLOT_X_AVG) = x_avg;
+    h_slot(r, SLOT_INV_X_DIFF) = (x_diff == 0.0) ? 0.0 : (1.0 / x_diff);
+    h_slot(r, SLOT_INV_MORSE) = inv_morse;
+  }
+
+  Kokkos::deep_copy(d_slot_2b, h_slot);
+  c_slot_2b = d_slot_2b;
+  slot_tables_ok = true;
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+void chimesFFKokkos<DeviceType>::check_slot_tables() const
+{
+  // The slot-table evaluators are selected at compile time and cannot fall back
+  // per cluster type, so if the table was rejected there is nothing for them to
+  // read.  Say so rather than reading stale values.
+  if (use_slot_tables_3B && !slot_tables_ok)
+    Kokkos::abort("chimesFF/kk: built with CHIMES_SLOT_TABLES_3B, but this parameter file gives "
+                  "a pair different cutoffs within one body order, so the tabulated transform "
+                  "constants would not be unique");
+}
+
 template<class DeviceType>
 void chimesFFKokkos<DeviceType>::build_grouped_tables()
 {
@@ -1173,6 +1299,18 @@ void chimesFFKokkos<DeviceType>::compute_3B(const KK_FLOAT* dx, const KK_FLOAT* 
       get_fcut(dx[1], cutoff_1, fcut[1], fcutderiv[1]);                                        \
       get_fcut(dx[2], cutoff_2, fcut[2], fcutderiv[2]);                                        \
       poly_3B_dense_horner<N>(poly, dpoly_dx, type_idx, ax_ij, ax_jk, Tn_ik, Tnd_ik);          \
+    } else if constexpr (use_slot_tables_3B) {                                                  \
+      /* Streamed, but with the Morse transform constants read from the slot    */             \
+      /* table instead of re-derived: two of three exp() per pair go away.      */             \
+      const ChebyAxis ax_ij =                                                                  \
+        init_cheby_axis_slot(dx[0], pair_type_1 * 3 + 1, cutoff_00);                           \
+      set_cheby_polys_slot<N>(Tn_ik, Tnd_ik, dx[1], pair_type_2 * 3 + 1, cutoff_01);           \
+      set_cheby_polys_slot<N>(Tn_jk, Tnd_jk, dx[2], pair_type_3 * 3 + 1, cutoff_02);           \
+      get_fcut(dx[0], cutoff_0, fcut[0], fcutderiv[0]);                                        \
+      get_fcut(dx[1], cutoff_1, fcut[1], fcutderiv[1]);                                        \
+      get_fcut(dx[2], cutoff_2, fcut[2], fcutderiv[2]);                                        \
+      poly_3B_dense_streamed<N>(poly, dpoly_dx, type_idx,                                      \
+                                ax_ij, Tn_ik, Tnd_ik, Tn_jk, Tnd_jk);                          \
     } else if constexpr (use_streamed_3B) {                                                    \
       const ChebyAxis ax_ij =                                                                  \
         init_cheby_axis(dx[0], c_morse_var[pair_type_1], cutoff_00, cutoff_0);                 \
