@@ -64,8 +64,8 @@ class PairCHIMESKokkos : public PairCHIMES
   // 10M atomics over 256 addresses cost 2343 ms against the 502 ms of Compute4Body
   // time the grouping saves.  Same lesson as the 4-mer build's run reservation.
 
-  struct TagPairCHIMESSort4Hist{};     // per-team histogram -> global counts
-  struct TagPairCHIMESSort4Scatter{};  // place each 4-mer at its sorted slot
+  template<int WIDTH> struct TagPairCHIMESSortHist{};    // per-team histogram
+  template<int WIDTH> struct TagPairCHIMESSortScatter{};  // place each cluster
 
   template<int NEIGHFLAG>
   struct TagPairCHIMESCompute1Body{};
@@ -154,23 +154,30 @@ class PairCHIMESKokkos : public PairCHIMES
   KOKKOS_INLINE_FUNCTION
   void operator() (TagPairCHIMESComputeNeigh4Body,const int& ii) const;
 
-  typedef Kokkos::TeamPolicy<DeviceType,TagPairCHIMESSort4Hist> sort4_hist_policy;
-  typedef Kokkos::TeamPolicy<DeviceType,TagPairCHIMESSort4Scatter> sort4_scat_policy;
+  template<int WIDTH>
+  using sort_hist_policy = Kokkos::TeamPolicy<DeviceType,TagPairCHIMESSortHist<WIDTH>>;
+  template<int WIDTH>
+  using sort_scat_policy = Kokkos::TeamPolicy<DeviceType,TagPairCHIMESSortScatter<WIDTH>>;
 
+  template<int WIDTH>
   KOKKOS_INLINE_FUNCTION
-  void operator() (TagPairCHIMESSort4Hist,
-                   const typename sort4_hist_policy::member_type& team) const;
+  void operator() (TagPairCHIMESSortHist<WIDTH>,
+                   const typename sort_hist_policy<WIDTH>::member_type& team) const;
 
+  template<int WIDTH>
   KOKKOS_INLINE_FUNCTION
-  void operator() (TagPairCHIMESSort4Scatter,
-                   const typename sort4_scat_policy::member_type& team) const;
+  void operator() (TagPairCHIMESSortScatter<WIDTH>,
+                   const typename sort_scat_policy<WIDTH>::member_type& team) const;
 
-  // Packed atom-type index of one 4-mer, the key both the sort and the
-  // polynomial use.
+  // Packed atom-type index of one cluster, the key both the sort and the
+  // polynomial use.  WIDTH is 3 for a triplet, 4 for a quadruplet.
+  template<int WIDTH>
   KOKKOS_INLINE_FUNCTION
-  int type_key_4b(const int q) const;
+  int type_key(const int q) const;
 
-  void sort_4mers_by_type();
+  // Group a cluster list by type.  Called for the 3-mer and 4-mer lists.
+  template<int WIDTH>
+  void sort_mers_by_type(int nmers);
 
   //void neigh_4B_item(const int& ii, int& offset, const bool& final) const;
 
@@ -304,12 +311,14 @@ class PairCHIMESKokkos : public PairCHIMES
   // d_sort4_key the per-4-mer key, and d_sort4_dst the reordered list the sort
   // writes before it is swapped in.
 
-  typename AT::t_int_1d d_sort4_key;
-  typename AT::t_int_1d d_sort4_hist;
-  typename AT::t_int_1d d_sort4_base;    // [team][key] start offsets
+  typename AT::t_int_1d d_sort_key;
+  typename AT::t_int_1d d_sort_hist;
+  typename AT::t_int_1d d_sort_base;     // [team][key] start offsets
+  typename AT::t_int_1d_3 d_sort3_dst;
   typename AT::t_int_1d_4 d_sort4_dst;
-  int sort4_nkey = 0;
-  int sort4_chunk = 0;
+  int dsort_nkey = 0;
+  int dsort_chunk = 0;
+  int dsort_nmers = 0;
 
   typename AT::t_int_scalar d_size_4mers;
   typename AT::t_int_scalar d_size_3mers, d_size_3mers_4b;

@@ -310,6 +310,9 @@ void PairCHIMESKokkos<DeviceType>::build_mb_neighlists()
         LAMMPS_NS::MemKK::realloc_kokkos(d_neighborlist_3mers,"chimes:neighborlist_3mers",max_3mers);
       }
     }
+
+    // Same type grouping as the 4-mer list below; worth 20% of Compute3Body.
+    sort_mers_by_type<3>(size_3mers);
   }
 
   // try building 4-body list, resize if necessary
@@ -335,7 +338,7 @@ void PairCHIMESKokkos<DeviceType>::build_mb_neighlists()
     }
 
     // Group the finished list by cluster type before the compute kernel reads it.
-    sort_4mers_by_type();
+    sort_mers_by_type<4>(size_4mers);
   }
 }
 
@@ -694,15 +697,21 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESComputeNeigh4Body, c
    touching f, so the order clusters are visited in changes no summation order.
 ------------------------------------------------------------------------- */
 
+// Accessors letting the templated sort address either cluster list.
+
 template<class DeviceType>
+template<int WIDTH>
 KOKKOS_INLINE_FUNCTION
-int PairCHIMESKokkos<DeviceType>::type_key_4b(const int q) const
+int PairCHIMESKokkos<DeviceType>::type_key(const int q) const
 {
   const int nt = chimes_calculatorKK.natmtyps;
 
   int k = 0;
 
-  for (int a = 0; a < 4; a++) k = k * nt + d_chimes_type[type[d_neighborlist_4mers(q,a)] - 1];
+  if constexpr (WIDTH == 3)
+    for (int a = 0; a < 3; a++) k = k * nt + d_chimes_type[type[d_neighborlist_3mers(q,a)] - 1];
+  else
+    for (int a = 0; a < 4; a++) k = k * nt + d_chimes_type[type[d_neighborlist_4mers(q,a)] - 1];
 
   return k;
 }
@@ -712,17 +721,19 @@ int PairCHIMESKokkos<DeviceType>::type_key_4b(const int q) const
 
    Each team histograms its own slice of the list into shared memory, then adds
    its per-key totals to the global counts with one atomic per (team, key).  The
-   flat version -- one global atomic per cluster -- put 10M increments on 256
-   addresses and cost 1183 ms; this is the same privatisation the 4-mer build
-   uses for its output slots, for the same reason.
+   flat version -- one global atomic per cluster -- put 10M increments on a
+   256-entry key space and cost 1183 ms, more than the grouping saves; 39k
+   contending operations per address.  Same lesson, and same fix, as the 4-mer
+   build's run reservation.
 ------------------------------------------------------------------------- */
 
 template<class DeviceType>
+template<int WIDTH>
 KOKKOS_INLINE_FUNCTION
-void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESSort4Hist,
-    const typename sort4_hist_policy::member_type& team) const
+void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESSortHist<WIDTH>,
+    const typename sort_hist_policy<WIDTH>::member_type& team) const
 {
-  const int nkey = sort4_nkey;
+  const int nkey = dsort_nkey;
   const int t = team.league_rank();
 
   Kokkos::View<int*,typename DeviceType::scratch_memory_space,
@@ -731,127 +742,140 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESSort4Hist,
   Kokkos::parallel_for(Kokkos::TeamVectorRange(team,nkey), [&](const int k) { h(k) = 0; });
   team.team_barrier();
 
-  const int lo = t * sort4_chunk;
-  const int hi = MIN(lo + sort4_chunk, size_4mers);
+  const int lo = t * dsort_chunk;
+  const int hi = MIN(lo + dsort_chunk, dsort_nmers);
 
   Kokkos::parallel_for(Kokkos::TeamVectorRange(team,hi-lo), [&](const int off) {
     const int q = lo + off;
-    const int k = type_key_4b(q);
-    d_sort4_key(q) = k;
+    const int k = type_key<WIDTH>(q);
+    d_sort_key(q) = k;
     Kokkos::atomic_inc(&h(k));
   });
   team.team_barrier();
 
-  // One global atomic per (team, key), and remember this team's own count so the
-  // scatter knows where its slice of each key starts.
+  // One global atomic per (team, key), and record this team's own count so the
+  // scatter knows where its slice of each key begins.
   Kokkos::parallel_for(Kokkos::TeamVectorRange(team,nkey), [&](const int k) {
     const int c = h(k);
-    d_sort4_base((size_t) t * nkey + k) = c;
-    if (c) Kokkos::atomic_add(&d_sort4_hist(k+1), c);
+    d_sort_base((size_t) t * nkey + k) = c;
+    if (c) Kokkos::atomic_add(&d_sort_hist(k+1), c);
   });
 }
 
 /* ----------------------------------------------------------------------
-   Pass 2: scatter, with each team writing into its own reserved run of each key.
+   Pass 2: scatter, each team into its own reserved run of each key.
 
-   d_sort4_base holds this team's start offset within its key after the two
-   prefix sums, so the inner loop needs no atomics at all -- a team owns a
-   contiguous run of every key it contributed to.
+   The cursors live in shared memory and are bumped with an LDS atomic, so the
+   contention never reaches the global counters.  Serialising this within a team
+   instead (Kokkos::single) was measured at 392 ms against 34 ms here: 2048 teams
+   with one active lane each is far short of what the device wants.
 ------------------------------------------------------------------------- */
 
 template<class DeviceType>
+template<int WIDTH>
 KOKKOS_INLINE_FUNCTION
-void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESSort4Scatter,
-    const typename sort4_scat_policy::member_type& team) const
+void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESSortScatter<WIDTH>,
+    const typename sort_scat_policy<WIDTH>::member_type& team) const
 {
-  const int nkey = sort4_nkey;
+  const int nkey = dsort_nkey;
   const int t = team.league_rank();
 
   Kokkos::View<int*,typename DeviceType::scratch_memory_space,
                Kokkos::MemoryTraits<Kokkos::Unmanaged>> cur(team.team_scratch(0), nkey);
 
   Kokkos::parallel_for(Kokkos::TeamVectorRange(team,nkey), [&](const int k) {
-    cur(k) = d_sort4_base((size_t) t * nkey + k);
+    cur(k) = d_sort_base((size_t) t * nkey + k);
   });
   team.team_barrier();
 
-  const int lo = t * sort4_chunk;
-  const int hi = MIN(lo + sort4_chunk, size_4mers);
+  const int lo = t * dsort_chunk;
+  const int hi = MIN(lo + dsort_chunk, dsort_nmers);
 
-  // Parallel over the team's slice.  The cursors live in shared memory and are
-  // bumped with an LDS atomic, which is cheap and -- crucially -- never touches
-  // the global counters, so the contention that made the flat version cost
-  // 1160 ms stays inside one workgroup.  A serialised version of this loop
-  // (Kokkos::single) was measured first at 392 ms; the device wants far more than
-  // one lane per team.
   Kokkos::parallel_for(Kokkos::TeamVectorRange(team,hi-lo), [&](const int off) {
     const int q = lo + off;
-    const int dst = Kokkos::atomic_fetch_add(&cur(d_sort4_key(q)), 1);
-    for (int a = 0; a < 4; a++) d_sort4_dst(dst,a) = d_neighborlist_4mers(q,a);
+    const int dst = Kokkos::atomic_fetch_add(&cur(d_sort_key(q)), 1);
+
+    if constexpr (WIDTH == 3)
+      for (int a = 0; a < 3; a++) d_sort3_dst(dst,a) = d_neighborlist_3mers(q,a);
+    else
+      for (int a = 0; a < 4; a++) d_sort4_dst(dst,a) = d_neighborlist_4mers(q,a);
   });
 }
 
 /* ----------------------------------------------------------------------
-   Group the 4-mer list by cluster type, so the lanes of a wave mostly share one
+   Group a cluster list by type, so the lanes of a wave mostly share one
    coefficient range.
 
-   The 4-body polynomial reads its coefficients through c_perm4_beg(type_idx).
-   In build order a 64-lane wave spans 12.6 distinct types on average (measured
-   on TATB), so those reads scatter over as many ranges of d_perm4_*; grouped, a
-   wave is almost always a single type and the range it needs stays in cache.
-   Worth 47% of Compute4Body (1074 -> 572 ms per 100 steps on one GPU).
+   Both polynomials index their coefficients by the cluster's packed type: the
+   3-body one reads a dense cube at c_dense3_params(type_idx, ...), the 4-body
+   one a sparse range at c_perm4_beg(type_idx).  In build order a 64-lane wave
+   spans 7.6 distinct types for triplets and 12.6 for quadruplets (measured on
+   TATB), so those reads scatter over as many places.  Grouped, a wave is almost
+   always one type.
 
-   A counting sort, because the key space is tiny -- natmtyps^4, 256 for a
-   4-element model -- and the key is cheap.  Bitwise identical: the 4-body kernel
-   sums a cluster's forces per atom before touching f, so visiting clusters in a
-   different order changes no summation order.
+   Compute4Body 1074 -> 676 ms and Compute3Body 1033 -> 826 ms per 100 steps.
+   Bitwise identical: both kernels sum a cluster's forces per atom before
+   touching f, so visiting clusters in a different order changes no summation
+   order.  Within a type the order is arbitrary -- a stable variant that keeps
+   build order inside each bucket was measured and is neutral.
 ------------------------------------------------------------------------- */
 
 template<class DeviceType>
-void PairCHIMESKokkos<DeviceType>::sort_4mers_by_type()
+template<int WIDTH>
+void PairCHIMESKokkos<DeviceType>::sort_mers_by_type(int nmers)
 {
-  if (size_4mers == 0) return;
+  if (nmers == 0) return;
 
   const int nt = chimes_calculatorKK.natmtyps;
-  const int nkey = nt * nt * nt * nt;
+  int nkey = 1;
+  for (int a = 0; a < WIDTH; a++) nkey *= nt;
 
-  sort4_nkey = nkey;
+  dsort_nkey = nkey;
+  dsort_nmers = nmers;
 
-  // Enough teams to fill the device, each with a slice big enough that the
+  // Enough teams to fill the device, each with a slice long enough that the
   // per-team histogram work is amortised over it.
-  sort4_chunk = MAX(4096, (size_4mers + 2047) / 2048);
-  const int nteam = (size_4mers + sort4_chunk - 1) / sort4_chunk;
+  dsort_chunk = MAX(4096, (nmers + 2047) / 2048);
+  const int nteam = (nmers + dsort_chunk - 1) / dsort_chunk;
 
-  if ((int) d_sort4_key.extent(0) < size_4mers) {
-    LAMMPS_NS::MemKK::realloc_kokkos(d_sort4_key, "chimes:sort4_key", size_4mers);
-    LAMMPS_NS::MemKK::realloc_kokkos(d_sort4_dst, "chimes:sort4_dst", size_4mers);
+  if ((int) d_sort_key.extent(0) < nmers)
+    LAMMPS_NS::MemKK::realloc_kokkos(d_sort_key, "chimes:sort_key", nmers);
+
+  if constexpr (WIDTH == 3) {
+    if ((int) d_sort3_dst.extent(0) < nmers)
+      LAMMPS_NS::MemKK::realloc_kokkos(d_sort3_dst, "chimes:sort3_dst", nmers);
+  } else {
+    if ((int) d_sort4_dst.extent(0) < nmers)
+      LAMMPS_NS::MemKK::realloc_kokkos(d_sort4_dst, "chimes:sort4_dst", nmers);
   }
 
-  if ((int) d_sort4_hist.extent(0) < nkey + 1)
-    LAMMPS_NS::MemKK::realloc_kokkos(d_sort4_hist, "chimes:sort4_hist", nkey + 1);
+  if ((int) d_sort_hist.extent(0) < nkey + 1)
+    LAMMPS_NS::MemKK::realloc_kokkos(d_sort_hist, "chimes:sort_hist", nkey + 1);
 
-  if ((size_t) d_sort4_base.extent(0) < (size_t) nteam * nkey)
-    LAMMPS_NS::MemKK::realloc_kokkos(d_sort4_base, "chimes:sort4_base", (size_t) nteam * nkey);
+  if ((size_t) d_sort_base.extent(0) < (size_t) nteam * nkey)
+    LAMMPS_NS::MemKK::realloc_kokkos(d_sort_base, "chimes:sort_base", (size_t) nteam * nkey);
 
-  Kokkos::deep_copy(d_sort4_hist, 0);
+  Kokkos::deep_copy(d_sort_hist, 0);
 
   const size_t shmem = Kokkos::View<int*,typename DeviceType::scratch_memory_space,
       Kokkos::MemoryTraits<Kokkos::Unmanaged>>::shmem_size(nkey);
 
-  Kokkos::parallel_for("CHIMESSort4Hist",
-      sort4_hist_policy(nteam, Kokkos::AUTO).set_scratch_size(0, Kokkos::PerTeam(shmem)), *this);
+  Kokkos::parallel_for("CHIMESSortHist",
+      sort_hist_policy<WIDTH>(nteam, Kokkos::AUTO).set_scratch_size(0, Kokkos::PerTeam(shmem)),
+      *this);
 
-  // Two small prefix sums, both over nkey (or nteam*nkey) entries rather than
-  // over the 10M clusters: keys first, then each team's start within its key.
-  auto d_hist = d_sort4_hist;
-  auto d_base = d_sort4_base;
+  // Two small prefix sums, over the key space rather than over the clusters:
+  // keys first, then each team's start within each key, so the scatter needs no
+  // global atomics at all.
+  auto d_hist = d_sort_hist;
+  auto d_base = d_sort_base;
 
-  Kokkos::parallel_for("CHIMESSort4Prefix", Kokkos::RangePolicy<DeviceType>(0,1),
+  Kokkos::parallel_for("CHIMESSortPrefix", Kokkos::RangePolicy<DeviceType>(0,1),
       KOKKOS_LAMBDA(const int) {
         for (int k = 0; k < nkey; k++) d_hist(k+1) += d_hist(k);
       });
 
-  Kokkos::parallel_for("CHIMESSort4Base", Kokkos::RangePolicy<DeviceType>(0,nkey),
+  Kokkos::parallel_for("CHIMESSortBase", Kokkos::RangePolicy<DeviceType>(0,nkey),
       KOKKOS_LAMBDA(const int k) {
         int run = d_hist(k);
         for (int t = 0; t < nteam; t++) {
@@ -862,14 +886,21 @@ void PairCHIMESKokkos<DeviceType>::sort_4mers_by_type()
         }
       });
 
-  Kokkos::parallel_for("CHIMESSort4Scatter",
-      sort4_scat_policy(nteam, Kokkos::AUTO).set_scratch_size(0, Kokkos::PerTeam(shmem)), *this);
+  Kokkos::parallel_for("CHIMESSortScatter",
+      sort_scat_policy<WIDTH>(nteam, Kokkos::AUTO).set_scratch_size(0, Kokkos::PerTeam(shmem)),
+      *this);
 
-  // The reordered list becomes the live one; the old buffer becomes next step's
-  // destination, so neither is reallocated per step.
-  auto tmp = d_neighborlist_4mers;
-  d_neighborlist_4mers = d_sort4_dst;
-  d_sort4_dst = tmp;
+  // The reordered list becomes the live one and the old buffer becomes the next
+  // step's destination, so neither is reallocated per step.
+  if constexpr (WIDTH == 3) {
+    auto tmp = d_neighborlist_3mers;
+    d_neighborlist_3mers = d_sort3_dst;
+    d_sort3_dst = tmp;
+  } else {
+    auto tmp = d_neighborlist_4mers;
+    d_neighborlist_4mers = d_sort4_dst;
+    d_sort4_dst = tmp;
+  }
 }
 
 /* ----------------------------------------------------------------------
