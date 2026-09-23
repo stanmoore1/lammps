@@ -30,6 +30,8 @@ PairStyle(chimesFF/kk/host,PairCHIMESKokkos<LMPHostType>);
 #include "chimesFF_kokkos.h"
 #include "pair_chimes.h"
 
+#include <vector>
+
 namespace LAMMPS_NS {
 
 template<class DeviceType>
@@ -58,6 +60,13 @@ class PairCHIMESKokkos : public PairCHIMES
   typedef ArrayTypes<DeviceType> AT;
   typedef EV_FLOAT value_type;
 
+  // True when this instantiation executes on the host.  The host has the
+  // batched, type-grouped chimesFF evaluators, a cluster build that works in
+  // squared distances, and no limit on the polynomial order, so it takes an
+  // entirely different code path from the device kernels below.
+
+  static constexpr int host_flag = (ExecutionSpaceFromDevice<DeviceType>::space == LAMMPS_NS::HostKK);
+
   PairCHIMESKokkos(class LAMMPS *);
   ~PairCHIMESKokkos() override;
   void init_style() override;
@@ -65,6 +74,46 @@ class PairCHIMESKokkos : public PairCHIMES
   void allocate() override;
   void compute(int eflag, int vflag) override;
   void build_mb_neighlists() override;
+  void setup_neighlist_ptrs() override;
+
+  // Host path: the batched chimesFF evaluators, driven over chunks of the
+  // type-sorted cluster lists so the work threads.
+
+  void compute_host(int eflag, int vflag);
+  void host_setup_chunks();
+
+  // Threaded cluster build and the threaded counting sort that groups the
+  // result by cluster type.
+
+  void host_build_mb_neighlists();
+  void host_build_chunk(const int chunk) const;
+  void host_concat_chunk(const int chunk) const;
+
+  template<int WIDTH>
+  void host_sort_mers(std::vector<int> &mers, int nmers, std::vector<int> &mer_type);
+
+  template<int WIDTH>
+  void host_sort_count(const int chunk) const;
+
+  template<int WIDTH>
+  void host_sort_scatter(const int chunk) const;
+
+  template<int NEIGHFLAG>
+  void host_launch(EV_FLOAT &ev);
+
+  template<int NEIGHFLAG>
+  void host_2body_chunk(const int chunk, EV_FLOAT &ev) const;
+
+  template<int NEIGHFLAG>
+  void host_3body_chunk(const int chunk, EV_FLOAT &ev) const;
+
+  template<int NEIGHFLAG>
+  void host_4body_chunk(const int chunk, EV_FLOAT &ev) const;
+
+  template<class EAtomAccess, class VAtomAccess>
+  void host_tally(int ninteractionatoms, const int *atmlist, double evdwl,
+                  const double *stress, EV_FLOAT &ev, const EAtomAccess &a_eatom,
+                  const VAtomAccess &a_vatom) const;
 
   KOKKOS_INLINE_FUNCTION
   void operator()(TagPairCHIMESZero, const int&) const;
@@ -124,12 +173,56 @@ class PairCHIMESKokkos : public PairCHIMES
  private:
   int neighflag;
   int inum, maxneigh, chunk_size, chunk_offset;
-  int host_flag, max_2mers, max_3mers, max_4mers;
+  int max_2mers, max_3mers, max_4mers;
   int size_2mers, size_3mers, size_4mers;
   int size_3mers_4b;          // 3-mers that are also within the 4-body cutoffs
 
   KK_FLOAT maxcut_3b_padded, maxcut_4b_padded, mb_skin;
   KK_FLOAT maxcut_2b_padded_sq, maxcut_3b_padded_sq, maxcut_4b_padded_sq;
+
+  // Host path state.  The cluster lists are the base class's type-sorted flat
+  // arrays; each work item takes one contiguous chunk of them and runs the
+  // batched evaluator over it, so a batch only ever breaks at a chunk edge.
+
+  int host_nchunk_2b, host_nchunk_3b, host_nchunk_4b;
+
+  // Per-chunk scratch, allocated once per run rather than per launch: the
+  // batch objects own heap buffers, and the 2-body path stages one partial
+  // lane group per chemical-pair key.
+
+  std::vector<chimes3BBatch> host_batch3;
+  std::vector<chimes4BBatch> host_batch4;
+
+  std::vector<int> host_b2_cnt;
+  std::vector<int> host_b2_i, host_b2_j;
+  std::vector<double> host_b2_dist, host_b2_dr;
+
+  // Cache-line-padded per-chunk strides for the staging above (see
+  // host_setup_chunks).
+
+  size_t host_b2_cnt_stride, host_b2_stride;
+
+  // Neighbor list in the form the shared CPU loops expect.  d_neighbors is one
+  // padded 2d block, so a row is already contiguous whenever its inner stride
+  // is one; when it is not, the rows are compacted into host_neigh_buf.
+
+  std::vector<int *> host_firstneigh;
+  std::vector<int> host_neigh_buf;
+
+  // Threaded build state: one scratch and one output buffer per work item,
+  // plus the (block, key) offset table the threaded counting sort walks.
+
+  int host_nchunk_build, host_nchunk_sort;
+
+  MBContext mb_ctx;
+
+  std::vector<MBScratch> host_mb_scratch;
+  std::vector<std::vector<int>> host_out3, host_out4;
+  std::vector<size_t> host_out3_off, host_out4_off;
+
+  std::vector<int> host_sort_hist, host_sort_key, host_sort_scratch;
+  std::vector<int> *sort_mers, *sort_type;
+  int sort_nmers, sort_nkey;
 
   int eflag, vflag;
 
@@ -197,6 +290,55 @@ class PairCHIMESKokkos : public PairCHIMES
                    KK_FLOAT, KK_FLOAT[6],
                    EV_FLOAT &ev) const;
 
+};
+
+// Host cluster kernels.  These hold a pointer rather than a copy of the pair
+// style: Kokkos copies the functor into every launch, and the style owns the
+// coefficient tables and the cluster lists, which run to tens of megabytes.
+// They are host-only, so the pointer is always dereferenceable.
+
+// Host build kernels.  WHICH selects the stage, WIDTH the cluster size for the
+// two sort stages; both are compile-time so the per-cluster copy unrolls.
+
+template <class DeviceType, int WHICH, int WIDTH>
+struct PairCHIMESHostBuildFunctor {
+  typedef DeviceType execution_space;
+
+  PairCHIMESKokkos<DeviceType> *p;
+
+  PairCHIMESHostBuildFunctor(PairCHIMESKokkos<DeviceType> *p_in) : p(p_in) {}
+
+  void operator()(const int &chunk) const
+  {
+    if (WHICH == 0)
+      p->host_build_chunk(chunk);
+    else if (WHICH == 1)
+      p->template host_sort_count<WIDTH>(chunk);
+    else if (WHICH == 2)
+      p->template host_sort_scatter<WIDTH>(chunk);
+    else
+      p->host_concat_chunk(chunk);
+  }
+};
+
+template <class DeviceType, int NBODY, int NEIGHFLAG>
+struct PairCHIMESHostClusterFunctor {
+  typedef DeviceType execution_space;
+  typedef EV_FLOAT value_type;
+
+  PairCHIMESKokkos<DeviceType> *p;
+
+  PairCHIMESHostClusterFunctor(PairCHIMESKokkos<DeviceType> *p_in) : p(p_in) {}
+
+  void operator()(const int &chunk, EV_FLOAT &ev) const
+  {
+    if (NBODY == 2)
+      p->template host_2body_chunk<NEIGHFLAG>(chunk, ev);
+    else if (NBODY == 3)
+      p->template host_3body_chunk<NEIGHFLAG>(chunk, ev);
+    else
+      p->template host_4body_chunk<NEIGHFLAG>(chunk, ev);
+  }
 };
 
 template <class DeviceType>

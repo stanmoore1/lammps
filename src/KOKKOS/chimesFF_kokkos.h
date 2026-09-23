@@ -239,13 +239,6 @@ class chimesFFKokkos : public chimesFF
   typename AT::t_kkfloat_2d_const_um c_dense3_mono;
   bool dense3_mono_ok = false;
 
-  // How much growth in the coefficient magnitudes to accept when rewriting a
-  // Chebyshev row as a plain polynomial (see above).  Mirrors the CPU branch's
-  // chimesFF::mono_max_growth, which is not on this branch yet; when the two are
-  // merged this should become that member and pick up its "exact yes" keyword.
-
-  double mono_max_growth_kk = 1.0e5;
-
   // Dense evaluator over the permutation-baked table: no pointer indirection, and
   // the basis arrays are passed by reference so their address does not escape.
   template<int ORDER, int NARR>
