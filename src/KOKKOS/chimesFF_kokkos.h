@@ -223,6 +223,29 @@ class chimesFFKokkos : public chimesFF
   typename AT::t_kkfloat_2d_const_um c_dense3_params;
   int dense3_dim = 0;                              // dim, or 0 if not built
 
+  // The same cube with its innermost (jk) rows rewritten as plain polynomials in
+  // the transformed coordinate, so the innermost sum can be taken by Horner's
+  // rule and the jk basis arrays need not exist at all.  Layout matches
+  // d_dense3_params exactly, so the two are interchangeable row by row.
+  //
+  // The rewrite is exact in real arithmetic but its coefficients grow, costing
+  // accuracy; it is refused unless that growth stays within
+  // chimesFF::mono_max_growth, and "pair_style chimesFF exact yes" sets that to
+  // zero and so declines it everywhere.  dense3_mono_ok records whether every
+  // row was accepted -- it is all or nothing, because the evaluator is chosen
+  // at compile time and cannot switch per cluster type.
+
+  typename AT::t_kkfloat_2d d_dense3_mono;         // [ntypes3][dim^3]
+  typename AT::t_kkfloat_2d_const_um c_dense3_mono;
+  bool dense3_mono_ok = false;
+
+  // How much growth in the coefficient magnitudes to accept when rewriting a
+  // Chebyshev row as a plain polynomial (see above).  Mirrors the CPU branch's
+  // chimesFF::mono_max_growth, which is not on this branch yet; when the two are
+  // merged this should become that member and pick up its "exact yes" keyword.
+
+  double mono_max_growth_kk = 1.0e5;
+
   // Dense evaluator over the permutation-baked table: no pointer indirection, and
   // the basis arrays are passed by reference so their address does not escape.
   template<int ORDER, int NARR>
@@ -286,6 +309,32 @@ class chimesFFKokkos : public chimesFF
                               const KK_FLOAT (&Tn_jk)[NARR],
                               const KK_FLOAT (&Tnd_jk)[NARR]) const;
 
+  // As above, but the innermost (jk) sum is taken by Horner's rule over the
+  // rewritten coefficient cube, so the jk basis arrays are not needed either:
+  // only the ik axis stays materialized.  That removes 2*dim live doubles from
+  // the kernel, which is the quantity both 3-body kernels are bound by.
+  //
+  // The inner-cutoff damping folds in without a fallback path, unlike the host's
+  // batched version.  set_cheby_polys computes the damped arrays as
+  //   Tn_damped  = Tn  + damp_add * Tnd_raw
+  //   Tnd_damped = damp_fac * Tnd_raw
+  // both affine in the raw values, and the Horner descent yields V = sum_k r_k x^k
+  // with D = dV/dx, from which Tnd_raw's contribution is dx_dr * D.  So the two
+  // sums the evaluator needs are
+  //   S  = V + damp_add * dx_dr * D
+  //   Sd = damp_fac * dx_dr * D
+  // which reduce to V and dx_dr*D in range, where damp_fac = 1 and damp_add = 0.
+  //
+  // Costs the same FMA count as the stored form and no coefficient traffic, but
+  // couples the two accumulators into one chain where the stored form has two
+  // independent ones -- fewer registers against less instruction-level
+  // parallelism, which is why this has to be measured rather than assumed.
+  template<int ORDER, int NARR>
+  KOKKOS_INLINE_FUNCTION
+  void poly_3B_dense_horner(KK_FLOAT &e, KK_FLOAT *f, int type_idx,
+                            const ChebyAxis &ax_ij, const ChebyAxis &ax_jk,
+                            const KK_FLOAT (&Tn_ik)[NARR], const KK_FLOAT (&Tnd_ik)[NARR]) const;
+
   // Pick the 3-body dense evaluator per backend: stream the ij axis from its
   // recurrence, or keep all six basis arrays materialized.  Streaming trades
   // arithmetic for live registers, so it only wins where the kernel is register-
@@ -308,6 +357,23 @@ class chimesFFKokkos : public chimesFF
 #else
   static constexpr bool use_streamed_3B = false;
 #endif
+
+  // Take the innermost 3-body sum by Horner's rule over the rewritten cube
+  // (poly_3B_dense_horner), which removes the jk basis arrays entirely.
+  //
+  // Compile-time, and deliberately not a runtime flag: compiling an evaluator
+  // that is never called still enlarges this kernel's scratch frame (measured at
+  // ~5% once before on gfx942), which would swamp the effect being measured.
+  // Build twice and interleave instead.
+  //
+  // Only reachable when dense3_mono_ok, i.e. when the rewrite was accepted; falls
+  // back to the stored evaluator otherwise, so "exact yes" still works.
+#if defined(CHIMES_HORNER_3B)
+  static constexpr bool use_horner_3B = true;
+#else
+  static constexpr bool use_horner_3B = false;
+#endif
+
 
   ////////////////////////
   // Sparse 4-body coefficients with the pair permutation pre-applied.

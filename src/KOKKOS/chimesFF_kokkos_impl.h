@@ -655,6 +655,72 @@ void chimesFFKokkos<DeviceType>::build_grouped_tables()
     Kokkos::deep_copy(d_dense3_params, h_view);
     c_dense3_params = d_dense3_params;
     dense3_dim = dim;
+
+    // Rewrite each innermost (jk) row as a plain polynomial in the transformed
+    // coordinate, so the evaluator can take that sum by Horner's rule and the jk
+    // basis arrays need not be materialized at all.  The row is a Chebyshev
+    // series, sum_p a_p T_p(x); applying the fixed integer matrix of monomial
+    // coefficients of T_p turns it into sum_k r_k x^k.
+    //
+    // Exact in real arithmetic, so the potential is unchanged and the forces are
+    // still exactly its gradient.  What it costs is conditioning: the rewritten
+    // coefficients alternate in sign and grow, and the growth is roughly how much
+    // of the working precision goes to cancellation.  Accept only if every row
+    // stays within mono_max_growth, which "pair_style chimesFF exact yes" sets to
+    // zero -- the evaluator is picked at compile time, so this is all or nothing.
+
+    std::vector<double> M((size_t) dim * dim, 0.0);
+
+    M[0] = 1.0;
+    if (dim > 1) M[1 * dim + 1] = 1.0;
+
+    for (int pp = 2; pp < dim; pp++) {
+      for (int k = 1; k < dim; k++)
+        M[(size_t) pp * dim + k] = 2.0 * M[(size_t) (pp - 1) * dim + k - 1];
+
+      for (int k = 0; k < dim; k++) M[(size_t) pp * dim + k] -= M[(size_t) (pp - 2) * dim + k];
+    }
+
+    std::vector<double> h_mono((size_t) ntypes3 * cube, 0.0);
+
+    double amp_num = 0.0, amp_den = 0.0;
+
+    for (int t = 0; t < ntypes3; t++)
+      for (int a = 0; a < dim; a++)
+        for (int b = 0; b < dim; b++) {
+          const size_t row = ((size_t) t * cube) + ((size_t) a * dim + b) * dim;
+
+          for (int p = 0; p < dim; p++) {
+            const double v = h_dense[row + p];
+
+            if (v == 0.0) continue;
+
+            amp_den += fabs(v);
+
+            for (int k = 0; k <= p; k++) h_mono[row + k] += v * M[(size_t) p * dim + k];
+          }
+
+          for (int k = 0; k < dim; k++) amp_num += fabs(h_mono[row + k]);
+        }
+
+    dense3_mono_ok = (amp_num <= mono_max_growth_kk * amp_den);
+
+    if (dense3_mono_ok) {
+      LAMMPS_NS::MemKK::realloc_kokkos(d_dense3_mono, "chimes:dense3_mono", ntypes3, cube);
+      auto h_mview = Kokkos::create_mirror_view(d_dense3_mono);
+      for (int t = 0; t < ntypes3; t++)
+        for (size_t q = 0; q < cube; q++)
+          h_mview(t, q) = h_mono[(size_t) t * cube + q];
+      Kokkos::deep_copy(d_dense3_mono, h_mview);
+      c_dense3_mono = d_dense3_mono;
+    }
+
+    // The Horner evaluator is selected at compile time, so it cannot fall back
+    // per cluster type; if the rewrite was refused there is nothing for it to
+    // read.  Say so rather than reading an unbound View.
+    if (use_horner_3B && !dense3_mono_ok)
+      Kokkos::abort("chimesFF/kk: built with CHIMES_HORNER_3B, but the coefficient "
+                    "rewrite was refused (exact yes, or coefficient growth over the limit)");
   }
 
   // ---- Sparse 4-body coefficients with the pair permutation baked in ----
@@ -1097,7 +1163,17 @@ void chimesFFKokkos<DeviceType>::compute_3B(const KK_FLOAT* dx, const KK_FLOAT* 
   // -- which matters: a second evaluator in this kernel enlarges its scratch frame.
 #define CHIMES_PERM3(N)                                                                        \
   do {                                                                                         \
-    if constexpr (use_streamed_3B) {                                                            \
+    if constexpr (use_horner_3B) {                                                             \
+      const ChebyAxis ax_ij =                                                                  \
+        init_cheby_axis(dx[0], c_morse_var[pair_type_1], cutoff_00, cutoff_0);                 \
+      const ChebyAxis ax_jk =                                                                  \
+        init_cheby_axis(dx[2], c_morse_var[pair_type_3], cutoff_02, cutoff_2);                 \
+      set_cheby_polys<N>(Tn_ik, Tnd_ik, dx[1], c_morse_var[pair_type_2], cutoff_01, cutoff_1); \
+      get_fcut(dx[0], cutoff_0, fcut[0], fcutderiv[0]);                                        \
+      get_fcut(dx[1], cutoff_1, fcut[1], fcutderiv[1]);                                        \
+      get_fcut(dx[2], cutoff_2, fcut[2], fcutderiv[2]);                                        \
+      poly_3B_dense_horner<N>(poly, dpoly_dx, type_idx, ax_ij, ax_jk, Tn_ik, Tnd_ik);          \
+    } else if constexpr (use_streamed_3B) {                                                    \
       const ChebyAxis ax_ij =                                                                  \
         init_cheby_axis(dx[0], c_morse_var[pair_type_1], cutoff_00, cutoff_0);                 \
       set_cheby_polys<N>(Tn_ik, Tnd_ik, dx[1], c_morse_var[pair_type_2], cutoff_01, cutoff_1); \
@@ -2017,6 +2093,72 @@ void chimesFFKokkos<DeviceType>::poly_3B_dense_streamed(KK_FLOAT &e, KK_FLOAT *f
         Sd += coeff * Tnd_jk[c];
       }
       count += DIM;
+
+      E  += t01 * S;
+      F0 += d0 * t1 * S;
+      F1 += d1 * t0 * S;
+      F2 += t01 * Sd;
+    }
+  }
+
+  e = E;
+  f[0] = F0;
+  f[1] = F1;
+  f[2] = F2;
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int ORDER, int NARR>
+KOKKOS_INLINE_FUNCTION
+void chimesFFKokkos<DeviceType>::poly_3B_dense_horner(KK_FLOAT &e, KK_FLOAT *f, int type_idx,
+                                   const ChebyAxis &ax_ij, const ChebyAxis &ax_jk,
+                                   const KK_FLOAT (&Tn_ik)[NARR],
+                                   const KK_FLOAT (&Tnd_ik)[NARR]) const
+// Streams the ij axis and takes the jk sum by Horner's rule, so only the ik axis
+// is materialized.  See the declaration for the damping algebra and the
+// registers-vs-ILP trade this is testing.
+{
+  constexpr int DIM = ORDER + 1;
+  static_assert(DIM <= NARR, "polynomial order exceeds basis array bound");
+
+  auto coeffs = Kokkos::subview(c_dense3_mono, type_idx, Kokkos::ALL);
+
+  KK_FLOAT E = 0.0, F0 = 0.0, F1 = 0.0, F2 = 0.0;
+
+  ChebyState st_ij;
+  int count = 0;
+
+#pragma unroll 1
+  for (int a = 0; a < DIM; a++) {
+    KK_FLOAT t0, d0;
+    cheby_axis_step(ax_ij, a, st_ij, t0, d0);
+
+#pragma unroll
+    for (int b = 0; b < DIM; b++) {
+      const KK_FLOAT t1 = Tn_ik[b];
+      const KK_FLOAT d1 = Tnd_ik[b];
+
+      const KK_FLOAT t01 = t0 * t1;
+
+      // Horner's descent over this row, highest power first, carrying the
+      // derivative alongside the value.
+      KK_FLOAT V = 0.0, D = 0.0;
+
+#pragma unroll
+      for (int c = DIM - 1; c >= 0; c--) {
+        D = D * ax_jk.x + V;
+        V = V * ax_jk.x + coeffs(count + c);
+      }
+
+      count += DIM;
+
+      // Fold in the inner-cutoff damping; neutral (damp_fac 1, damp_add 0) in
+      // range, so the common path costs one extra multiply-add.
+      const KK_FLOAT Ddr = ax_jk.dx_dr * D;
+      const KK_FLOAT S = V + ax_jk.damp_add * Ddr;
+      const KK_FLOAT Sd = ax_jk.damp_fac * Ddr;
 
       E  += t01 * S;
       F0 += d0 * t1 * S;
