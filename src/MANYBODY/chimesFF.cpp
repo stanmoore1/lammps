@@ -2199,7 +2199,8 @@ void chimesFF::build_interaction_tables()
 
       for (int k = 0; k < dim; k++) amp_num += fabs(row[k]);
 
-      if (amp_num <= 1.0e5 * amp_den) mono_2b[pi].swap(row);
+      if ((mono_max_growth > 0.0) && (amp_num <= mono_max_growth * amp_den))
+        mono_2b[pi].swap(row);
     }
   }
 
@@ -2509,7 +2510,8 @@ int chimesFF::build_grouped(int npairs, const vector<int> &flatpow, const double
     // multi-element model at two-fifths fill loses ten.
 
     const bool dense_enough = rowsum <= (long) (1.3 * ncoeffs);
-    const bool well_conditioned = amp_num <= 1.0e5 * amp_den;
+    const bool well_conditioned =
+        (mono_max_growth > 0.0) && (amp_num <= mono_max_growth * amp_den);
 
     if (dense_enough && well_conditioned)
       g.mono_c.swap(rows);

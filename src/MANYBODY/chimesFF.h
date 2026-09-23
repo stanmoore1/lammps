@@ -453,6 +453,22 @@ class chimesFF {
   // after read_parameters() and the two build_pair_int_*_map() calls.
   void build_interaction_tables();
 
+  // How much growth in the size of the polynomial coefficients to accept when
+  // rewriting a Chebyshev series as a plain polynomial in x (see mono_c and
+  // mono_2b).  The rewrite is exact in real arithmetic, so the two forms
+  // describe the same potential, but the rewritten coefficients alternate in
+  // sign and grow, and what that growth costs is accuracy: the ratio below is
+  // roughly how much of the working precision is lost to cancellation.  On
+  // real parameter files it lands near 1e3, i.e. about three digits of the
+  // sixteen a double carries.
+  //
+  // Setting this to zero refuses the rewrite everywhere, which costs a few
+  // percent of speed and keeps the reported energies and pressures bit-for-bit
+  // equal to the unoptimized code.  It is a per-run choice because how much
+  // growth appears depends on the parameter file, not on the code.
+
+  double mono_max_growth = 1.0e5;
+
  protected:
   void fill_slot(chimesSlotConst &sc, int pair_idx, double inner, double outer);
   int permuted_powers(map<pair<int, vector<int>>, int> &pool_slot, int cluster_idx, int npairs,

@@ -111,10 +111,32 @@ PairCHIMES::~PairCHIMES()
 
 void PairCHIMES::settings(int narg, char **arg)
 {
-  if (narg != 0)
-    error->all(FLERR, "Illegal pair_style command. Expects no arguments beyond pair_style name.");
+  // pair_style chimesFF [exact yes/no]
+  //
+  // "exact yes" gives up a few percent of speed to keep the reported energies
+  // and pressures bit-for-bit equal to the unoptimized code, by declining to
+  // rewrite the Chebyshev series as plain polynomials in x.  See
+  // chimesFF::mono_max_growth for what the rewrite trades away.
 
-  return;
+  int iarg = 0;
+
+  while (iarg < narg) {
+    if (strcmp(arg[iarg], "exact") == 0) {
+      if (iarg + 2 > narg)
+        error->all(FLERR, "Illegal pair_style chimesFF command: \"exact\" needs yes or no");
+
+      if (strcmp(arg[iarg + 1], "yes") == 0)
+        chimes_calculator->mono_max_growth = 0.0;
+      else if (strcmp(arg[iarg + 1], "no") == 0)
+        chimes_calculator->mono_max_growth = 1.0e5;
+      else
+        error->all(FLERR, "Illegal pair_style chimesFF command: \"exact\" needs yes or no");
+
+      iarg += 2;
+
+    } else
+      error->all(FLERR, "Illegal pair_style chimesFF command: unknown keyword {}", arg[iarg]);
+  }
 }
 
 void PairCHIMES::coeff(int narg, char **arg)
