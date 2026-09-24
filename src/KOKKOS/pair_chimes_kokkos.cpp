@@ -833,9 +833,14 @@ void PairCHIMESKokkos<DeviceType>::sort_mers_by_type(int nmers)
   dsort_nkey = nkey;
   dsort_nmers = nmers;
 
-  // Enough teams to fill the device, each with a slice long enough that the
-  // per-team histogram work is amortised over it.
-  dsort_chunk = MAX(4096, (nmers + 2047) / 2048);
+  // Team count matters in both directions, so this is a measured optimum, not a
+  // guess.  Each team zeroes and combines a whole histogram and contributes one
+  // global atomic per key it touches, and the per-team base table the prefix pass
+  // walks is nteam*nkey -- so too many teams makes that bookkeeping dominate.
+  // Too few underfills the device.  Targeting 2048/1024/512/256/128 teams
+  // measured 2.592/2.538/2.536/2.553/2.588 s; 512-1024 is the flat part, and
+  // 1024 keeps more parallelism for problems smaller than this benchmark.
+  dsort_chunk = MAX(4096, (nmers + 1023) / 1024);
   const int nteam = (nmers + dsort_chunk - 1) / dsort_chunk;
 
   if ((int) d_sort_key.extent(0) < nmers)
@@ -864,26 +869,39 @@ void PairCHIMESKokkos<DeviceType>::sort_mers_by_type(int nmers)
       sort_hist_policy<WIDTH>(nteam, Kokkos::AUTO).set_scratch_size(0, Kokkos::PerTeam(shmem)),
       *this);
 
-  // Two small prefix sums, over the key space rather than over the clusters:
-  // keys first, then each team's start within each key, so the scatter needs no
-  // global atomics at all.
+  // The two prefix sums, over the key space rather than over the clusters: the
+  // running total across keys, then each team's start within its key, so the
+  // scatter needs no global atomics at all.
+  //
+  // One team, so the two can share a barrier instead of two kernel launches.
+  // As two RangePolicy kernels this cost 100 ms per 100 steps -- one of them was
+  // a single thread scanning 256 entries and the other had 256 threads each
+  // striding over 2048 teams -- against 6 ms like this.  Small serial work still
+  // wants to be launched once, not twice.
   auto d_hist = d_sort_hist;
   auto d_base = d_sort_base;
 
-  Kokkos::parallel_for("CHIMESSortPrefix", Kokkos::RangePolicy<DeviceType>(0,1),
-      KOKKOS_LAMBDA(const int) {
-        for (int k = 0; k < nkey; k++) d_hist(k+1) += d_hist(k);
-      });
+  Kokkos::parallel_for("CHIMESSortPrefix",
+      Kokkos::TeamPolicy<DeviceType>(1, Kokkos::AUTO),
+      KOKKOS_LAMBDA(const typename Kokkos::TeamPolicy<DeviceType>::member_type& team) {
+        Kokkos::single(Kokkos::PerTeam(team), [&]() {
+          for (int k = 0; k < nkey; k++) d_hist(k+1) += d_hist(k);
+        });
 
-  Kokkos::parallel_for("CHIMESSortBase", Kokkos::RangePolicy<DeviceType>(0,nkey),
-      KOKKOS_LAMBDA(const int k) {
-        int run = d_hist(k);
-        for (int t = 0; t < nteam; t++) {
-          const size_t idx = (size_t) t * nkey + k;
-          const int c = d_base(idx);
-          d_base(idx) = run;
-          run += c;
-        }
+        team.team_barrier();
+
+        // Thread per key, walking that key's teams.  The stride is nkey, which is
+        // what keeps consecutive threads on consecutive addresses within a t.
+        Kokkos::parallel_for(Kokkos::TeamVectorRange(team,nkey), [&](const int k) {
+          int run = d_hist(k);
+
+          for (int t = 0; t < nteam; t++) {
+            const size_t idx = (size_t) t * nkey + k;
+            const int c = d_base(idx);
+            d_base(idx) = run;
+            run += c;
+          }
+        });
       });
 
   Kokkos::parallel_for("CHIMESSortScatter",
