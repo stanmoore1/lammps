@@ -286,6 +286,11 @@ void PairCHIMESKokkos<DeviceType>::build_mb_neighlists()
   // 4-body candidate sub-list, so no separate compaction is needed.
 
   if (chimes_calculatorKK.poly_orders[1] > 0 || chimes_calculatorKK.poly_orders[2] > 0) {
+    // Both cluster builds filter their inner loop on "is this neighbor inside my
+    // cutoff", which depends only on the pair; precompute it once per (atom,
+    // neighbor) so neither build repeats it per cluster.
+    build_neigh_masks();
+
     resize = 1;
     while (resize) {
       resize = 0;
@@ -318,19 +323,6 @@ void PairCHIMESKokkos<DeviceType>::build_mb_neighlists()
   // try building 4-body list, resize if necessary
 
   if (chimes_calculatorKK.poly_orders[2] > 0) {
-    // Precompute the per-atom 4-body neighbor mask the fourth-atom loop filters on.
-    const int maxn = d_neighbors.extent(1);
-    mask4_words = (maxn + 63) / 64;
-
-    const size_t need = (size_t) (atom->nlocal + atom->nghost) * mask4_words;
-
-    if (d_mask4.extent(0) < need)
-      d_mask4 = Kokkos::View<uint64_t*,DeviceType>(
-          Kokkos::view_alloc("chimes:mask4", Kokkos::WithoutInitializing), need);
-
-    Kokkos::parallel_for("Build4Mask",
-        Kokkos::RangePolicy<DeviceType,TagPairCHIMESBuild4Mask>(0,inum), *this);
-
     resize = 1;
     while (resize) {
       resize = 0;
@@ -447,20 +439,33 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESComputeNeigh3Body, c
   int kbuf_4b[BUF];
   int nbuf_4b = 0;
 
-  for (int kk = 0; kk < knum; kk++) {
-    int k = d_neighbors(i,kk);
-    k &= NEIGHMASK;
-    const tagint ktag = tag[k];
+  // Walk only the neighbors inside atom i's 3-body cutoff.  86% of candidates fail
+  // that test, and taking it from the mask skips their tag load as well as their
+  // distance: one word test rejects 64 of them.
+  const uint64_t *const mask_i = &d_mask3[(size_t) i * mask_words];
+  const int nword = (knum + 63) >> 6;
 
-    if ((k == i) || (k == j)) continue;
+  for (int w = 0; w < nword; w++) {
+    uint64_t m = mask_i[w];
 
-    if ((ktag < itag) || (ktag < jtag)) continue;
+    if (w == nword - 1) {
+      const int rem = knum - (w << 6);
+      if (rem < 64) m &= ((uint64_t) 1 << rem) - 1;
+    }
 
-    // Check ik distance
+    while (m) {
+      const int kk = (w << 6) + __builtin_ctzll(m);
+      m &= m - 1;
 
-    const KK_FLOAT distsq_ik = get_distsq(i,k);
+      int k = d_neighbors(i,kk);
+      k &= NEIGHMASK;
+      const tagint ktag = tag[k];
 
-    if (distsq_ik >= maxcut_3b_padded_sq) continue;
+      if ((k == i) || (k == j)) continue;
+
+      if ((ktag < itag) || (ktag < jtag)) continue;
+
+      const KK_FLOAT distsq_ik = get_distsq(i,k);
 
     // Check jk distance
 
@@ -508,7 +513,8 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESComputeNeigh3Body, c
         nbuf_4b = 0;
       }
     }
-  }
+    }   // while (m)
+  }     // for (w)
 
   // flush the partial runs
 
@@ -554,32 +560,70 @@ void PairCHIMESKokkos<DeviceType>::flush_3mers(const int i, const int j,
 /* ---------------------------------------------------------------------- */
 
 /* ----------------------------------------------------------------------
-   Mark which of atom i's neighbors are inside the padded 4-body cutoff.
+   Mark which of atom i's neighbors are inside the padded 3- and 4-body cutoffs.
 
-   ComputeNeigh4Body's fourth-atom loop opens with exactly this test, and it
-   depends only on the pair (i,l), so every 3-mer seeded by atom i repeats it.
-   On TATB that is 362M tests per step of which 4.5M are distinct -- an 80x
-   redundancy -- and they reject 81% of all candidates, so this is the bulk of
-   that kernel's distance work.  One bit each, built once.
+   Both cluster builds open their inner loop with exactly this test, and it
+   depends only on the pair (i,l), so every 2-mer or 3-mer of atom i repeats it.
+   Measured on TATB per step: the 3-body build visits 300M candidates of which
+   only 14% pass, the 4-body build 362M of which 19% pass, against 4.5M distinct
+   (i,l) pairs.  One bit each, built once, from one squared distance shared by the
+   two comparisons.
 ------------------------------------------------------------------------- */
 
 template<class DeviceType>
 KOKKOS_INLINE_FUNCTION
-void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESBuild4Mask, const int& ii) const
+void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESBuildMasks, const int& ii) const
 {
   const int i = d_ilist[ii];
   const int jnum = d_numneigh[i];
 
-  uint64_t *const row = &d_mask4[(size_t) i * mask4_words];
+  uint64_t *const row3 = masks_3b ? &d_mask3[(size_t) i * mask_words] : nullptr;
+  uint64_t *const row4 = masks_4b ? &d_mask4[(size_t) i * mask_words] : nullptr;
 
-  for (int w = 0; w < mask4_words; w++) row[w] = 0;
+  for (int w = 0; w < mask_words; w++) {
+    if (masks_3b) row3[w] = 0;
+    if (masks_4b) row4[w] = 0;
+  }
 
   for (int jj = 0; jj < jnum; jj++) {
     const int j = d_neighbors(i,jj) & NEIGHMASK;
 
-    if (get_distsq(i,j) < maxcut_4b_padded_sq)
-      row[jj >> 6] |= (uint64_t) 1 << (jj & 63);
+    const KK_FLOAT rsq = get_distsq(i,j);
+    const uint64_t bit = (uint64_t) 1 << (jj & 63);
+    const int w = jj >> 6;
+
+    if (masks_3b && (rsq < maxcut_3b_padded_sq)) row3[w] |= bit;
+    if (masks_4b && (rsq < maxcut_4b_padded_sq)) row4[w] |= bit;
   }
+}
+
+/* ----------------------------------------------------------------------
+   Allocate and fill the per-atom neighbor masks.  Must run after the padded
+   squared cutoffs are set and before either cluster build.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+void PairCHIMESKokkos<DeviceType>::build_neigh_masks()
+{
+  masks_3b = (chimes_calculatorKK.poly_orders[1] > 0) || (chimes_calculatorKK.poly_orders[2] > 0);
+  masks_4b = (chimes_calculatorKK.poly_orders[2] > 0);
+
+  if (!masks_3b && !masks_4b) return;
+
+  mask_words = (d_neighbors.extent(1) + 63) / 64;
+
+  const size_t need = (size_t) (atom->nlocal + atom->nghost) * mask_words;
+
+  if (masks_3b && d_mask3.extent(0) < need)
+    d_mask3 = Kokkos::View<uint64_t*,DeviceType>(
+        Kokkos::view_alloc("chimes:mask3", Kokkos::WithoutInitializing), need);
+
+  if (masks_4b && d_mask4.extent(0) < need)
+    d_mask4 = Kokkos::View<uint64_t*,DeviceType>(
+        Kokkos::view_alloc("chimes:mask4", Kokkos::WithoutInitializing), need);
+
+  Kokkos::parallel_for("BuildNeighMasks",
+      Kokkos::RangePolicy<DeviceType,TagPairCHIMESBuildMasks>(0,inum), *this);
 }
 
 template<class DeviceType>
@@ -626,7 +670,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESComputeNeigh4Body, c
   int lbuf[BUF];
   int nbuf = 0;
 
-  const uint64_t *const mask_i = &d_mask4[(size_t) i * mask4_words];
+  const uint64_t *const mask_i = &d_mask4[(size_t) i * mask_words];
 
   // Walk only the set bits.  81% of this atom's neighbors fail the il cutoff, and
   // the mask lets whole 64-candidate words of them be skipped with one test

@@ -52,7 +52,7 @@ class PairCHIMESKokkos : public PairCHIMES
   // which only 4.5M are distinct, a 80x redundancy, and they reject 81% of all
   // candidates.  Precomputing them into one bit each turns the inner loop's first
   // filter into a word load.
-  struct TagPairCHIMESBuild4Mask{};
+  struct TagPairCHIMESBuildMasks{};
 
   // Group the 4-mer list by cluster type before evaluating it, so the lanes of a
   // wave mostly share one coefficient range.
@@ -165,7 +165,9 @@ class PairCHIMESKokkos : public PairCHIMES
   void operator() (TagPairCHIMESComputeNeigh4Body,const int& ii) const;
 
   KOKKOS_INLINE_FUNCTION
-  void operator() (TagPairCHIMESBuild4Mask,const int& ii) const;
+  void operator() (TagPairCHIMESBuildMasks,const int& ii) const;
+
+  void build_neigh_masks();
 
   template<int WIDTH>
   using sort_hist_policy = Kokkos::TeamPolicy<DeviceType,TagPairCHIMESSortHist<WIDTH>>;
@@ -324,10 +326,14 @@ class PairCHIMESKokkos : public PairCHIMES
   // d_sort4_key the per-4-mer key, and d_sort4_dst the reordered list the sort
   // writes before it is swapped in.
 
-  // Per-atom bitmap over that atom's neighbor list: bit p set iff neighbor p is
-  // within the padded 4-body cutoff.  mask4_words 64-bit words per atom.
+  // Per-atom bitmaps over that atom's neighbor list: bit p set iff neighbor p is
+  // within the padded 3- or 4-body cutoff of that atom.  mask_words 64-bit words
+  // per atom each.  Both are filled from one pass over the neighbor list, since
+  // the two tests share the squared distance.
+  Kokkos::View<uint64_t*,DeviceType> d_mask3;
   Kokkos::View<uint64_t*,DeviceType> d_mask4;
-  int mask4_words = 0;
+  int mask_words = 0;
+  bool masks_3b = false, masks_4b = false;
 
   typename AT::t_int_1d d_sort_key;
   typename AT::t_int_1d d_sort_hist;
