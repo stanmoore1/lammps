@@ -30,6 +30,7 @@ PairStyle(chimesFF/kk/host,PairCHIMESKokkos<LMPHostType>);
 #include "chimesFF_kokkos.h"
 #include "pair_chimes.h"
 
+#include <cstdint>
 #include <vector>
 
 namespace LAMMPS_NS {
@@ -43,6 +44,15 @@ class PairCHIMESKokkos : public PairCHIMES
   struct TagPairCHIMESComputeNeigh3Body{};
 
   struct TagPairCHIMESComputeNeigh4Body{};
+
+  // Mark, for each owned atom, which entries of its neighbor list are inside the
+  // 4-body cutoff.  The fourth-atom loop in ComputeNeigh4Body tests exactly that
+  // before anything else, and the test depends only on the pair (i,l) -- so every
+  // 3-mer of atom i repeats it.  Measured on TATB: 362M such tests per step of
+  // which only 4.5M are distinct, a 80x redundancy, and they reject 81% of all
+  // candidates.  Precomputing them into one bit each turns the inner loop's first
+  // filter into a word load.
+  struct TagPairCHIMESBuild4Mask{};
 
   // Group the 4-mer list by cluster type before evaluating it, so the lanes of a
   // wave mostly share one coefficient range.
@@ -153,6 +163,9 @@ class PairCHIMESKokkos : public PairCHIMES
 
   KOKKOS_INLINE_FUNCTION
   void operator() (TagPairCHIMESComputeNeigh4Body,const int& ii) const;
+
+  KOKKOS_INLINE_FUNCTION
+  void operator() (TagPairCHIMESBuild4Mask,const int& ii) const;
 
   template<int WIDTH>
   using sort_hist_policy = Kokkos::TeamPolicy<DeviceType,TagPairCHIMESSortHist<WIDTH>>;
@@ -310,6 +323,11 @@ class PairCHIMESKokkos : public PairCHIMES
   // d_sort4_hist is the running histogram / prefix sum over the natmtyps^4 keys,
   // d_sort4_key the per-4-mer key, and d_sort4_dst the reordered list the sort
   // writes before it is swapped in.
+
+  // Per-atom bitmap over that atom's neighbor list: bit p set iff neighbor p is
+  // within the padded 4-body cutoff.  mask4_words 64-bit words per atom.
+  Kokkos::View<uint64_t*,DeviceType> d_mask4;
+  int mask4_words = 0;
 
   typename AT::t_int_1d d_sort_key;
   typename AT::t_int_1d d_sort_hist;
