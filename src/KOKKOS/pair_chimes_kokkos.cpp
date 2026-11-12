@@ -54,6 +54,41 @@
 
 using namespace LAMMPS_NS;
 
+#if defined(KOKKOS_ENABLE_HIP)
+// The HIP runtime grows the per-thread scratch (private segment) of the GPU
+// the first time a kernel needs more than any kernel launched before, and
+// that costs about 50 ms.  The ChIMES kernels differ by a few bytes, so which
+// one grows it depends on the compiler.  Launch one trivial kernel that needs
+// more private memory than any of them (about 1.3 kB) at setup, so no growth
+// happens inside the first timed step.  The scratch belongs to the queue, so
+// the kernel runs on the Kokkos stream, and it covers the whole device since
+// the amount allocated scales with the size of the launch.
+
+namespace {
+constexpr int CHIMES_PRESIZE_SCRATCH = 4096;
+
+__global__ void chimes_presize_scratch_kernel(int n, int *out)
+{
+  volatile char buf[CHIMES_PRESIZE_SCRATCH];
+  for (int i = 0; i < CHIMES_PRESIZE_SCRATCH; i += 64) buf[i] = (char) (n + i);
+  int s = 0;
+  for (int i = 0; i < CHIMES_PRESIZE_SCRATCH; i += 64) s += buf[(i + n) % CHIMES_PRESIZE_SCRATCH];
+  if (n < 0) out[0] = s;
+}
+
+void chimes_presize_hip_scratch()
+{
+  static bool done = false;
+  if (done) return;
+  done = true;
+  int ncu = 0;
+  hipDeviceGetAttribute(&ncu,hipDeviceAttributeMultiprocessorCount,0);
+  chimes_presize_scratch_kernel<<<64*(ncu > 0 ? ncu : 1),1024,0,Kokkos::HIP().hip_stream()>>>(0,nullptr);
+  Kokkos::HIP().fence();
+}
+}
+#endif
+
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
@@ -157,6 +192,10 @@ void PairCHIMESKokkos<DeviceType>::init_style()
                "on\" or the equivalent package kokkos command");
 
   PairCHIMES::init_style();
+
+#if defined(KOKKOS_ENABLE_HIP)
+  if constexpr (std::is_same_v<DeviceType,LMPDeviceType>) chimes_presize_hip_scratch();
+#endif
 
   // adjust neighbor list request for KOKKOS
 
