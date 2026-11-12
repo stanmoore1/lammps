@@ -375,12 +375,17 @@ class PairCHIMESKokkos : public PairCHIMES
       idx  = o; o += pad(sizeof(int) * cap);
       info = o; o += pad(sizeof(int) * cap);
       tg   = o; o += pad(sizeof(tagint) * cap);
-      // The neighbor-order gather (2 ints per slot) is dead once the slot
-      // records are built, before the candidate masks and prefix are, so it
-      // shares their space (which is always at least 2 ints per slot).
+      // The neighbor-order gather (2 ints per slot) and the per-wave 2-body
+      // pair queues (128 ints per wave) are dead once the slot records are
+      // built, before the candidate masks and prefix are, so they share
+      // that space.
       tmp  = o;
-      rmask = o; o += pad(sizeof(uint32_t) * cap * ((cap + 31) / 32));   // candidate k bits per j
-      pre  = o; o += pad(sizeof(int) * (cap * nt + 1));                   // triplet prefix per row segment
+      const size_t nmask = (size_t) cap * ((cap + 31) / 32);
+      size_t npre = (size_t) cap * nt + 1;
+      const size_t ngather = 2 * (size_t) cap + 128 * (size_t) nwave;
+      if (nmask + npre < ngather) npre = ngather - nmask;
+      rmask = o; o += pad(sizeof(uint32_t) * nmask);                      // candidate k bits per j
+      pre  = o; o += pad(sizeof(int) * npre);                             // triplet prefix per row segment
       tabi = o; o += pad(sizeof(int) * nt * nt);
       cnt  = o; o += pad(sizeof(int) * 2 * nt);
       wsum = o; o += pad(sizeof(int) * 2 * nwave);

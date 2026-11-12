@@ -3042,10 +3042,57 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
   KK_FLOAT fi0 = 0.0, fi1 = 0.0, fi2 = 0.0, ei = 0.0;
   KK_FLOAT vi[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
 
+  // One 2-body pair (i, neighbor jj) through the Compute2Body kernel body.
+  auto pair_2b = [&](const int jj2, const int tj2) {
+    const int j = d_neighbors(i,jj2) & NEIGHMASK;
+
+    KK_FLOAT dr[3];
+    const KK_FLOAT dist = get_dist(i,j,&dr[0]);
+
+    int typ_idxs_2b[2];
+    typ_idxs_2b[0] = ti;
+    typ_idxs_2b[1] = tj2;
+
+    KK_FLOAT energy = 0.0;
+    KK_FLOAT force_2b[2*CHDIM];
+    for (int idx = 0; idx < 3; idx++) {
+      force_2b[idx] = 0.0;
+      force_2b[CHDIM+idx] = 0.0;
+    }
+    KK_FLOAT stensor[6];
+    for (int n = 0; n < 6; n++) stensor[n] = 0.0;
+
+    chimes_calculatorKK.compute_2B(dist, dr, typ_idxs_2b, force_2b, stensor, energy);
+
+    fi0 += force_2b[0];
+    fi1 += force_2b[1];
+    fi2 += force_2b[2];
+    a_f(j,0) += force_2b[CHDIM+0];
+    a_f(j,1) += force_2b[CHDIM+1];
+    a_f(j,2) += force_2b[CHDIM+2];
+
+    if (EVFLAG) {
+      int atmidxlst[6][2];
+      atmidxlst[0][0] = i;
+      atmidxlst[0][1] = j;
+      ev_tally_mb<NEIGHFLAG>(2, 1, atmidxlst, energy, stensor, ev);
+    }
+  };
+
+#if defined(LMP_CHIMES_AMD_WAVE64)
+  // About 40% of a chunk's neighbors are 2-body pairs of i, so each wave
+  // queues its pairs (jj | type << 24) and evaluates them 64 at a time.  The
+  // queue (128 per wave) shares the candidate-mask space with the gather.
+  int *const q2 = s_tmpj + 2*cap + (rank >> 6) * 128;
+  const int lane2 = rank & 63;
+  int n2 = 0;
+#endif
+
   int ns = 0;
   for (int jbase = 0; jbase < jnum; jbase += T) {
     const int jj = jbase + rank;
     int ok = 0, tj = 0;
+    bool is2 = false;
 
     if (jj < jnum) {
       const int j = d_neighbors(i,jj) & NEIGHMASK;
@@ -3056,47 +3103,37 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
         ok = in3;
 
         if (t3_do2b) {
-          // neigh_2B_item's tests, then the Compute2Body kernel body.
+          // neigh_2B_item's tests
           const KK_FLOAT distsq_ij = get_distsq(i,j);
           const int pair_idx = chimes_calculatorKK.c_atom_int_pair_map(ti*nt + tj);
           const KK_FLOAT cutoff_ij = chimes_calculatorKK.c_chimes_2b_cutoff(pair_idx,1) + mb_skin;
-
-          if ((distsq_ij < maxcut_2b_padded_sq) && (distsq_ij < cutoff_ij*cutoff_ij)) {
-            KK_FLOAT dr[3];
-            const KK_FLOAT dist = get_dist(i,j,&dr[0]);
-
-            int typ_idxs_2b[2];
-            typ_idxs_2b[0] = ti;
-            typ_idxs_2b[1] = tj;
-
-            KK_FLOAT energy = 0.0;
-            KK_FLOAT force_2b[2*CHDIM];
-            for (int idx = 0; idx < 3; idx++) {
-              force_2b[idx] = 0.0;
-              force_2b[CHDIM+idx] = 0.0;
-            }
-            KK_FLOAT stensor[6];
-            for (int n = 0; n < 6; n++) stensor[n] = 0.0;
-
-            chimes_calculatorKK.compute_2B(dist, dr, typ_idxs_2b, force_2b, stensor, energy);
-
-            fi0 += force_2b[0];
-            fi1 += force_2b[1];
-            fi2 += force_2b[2];
-            a_f(j,0) += force_2b[CHDIM+0];
-            a_f(j,1) += force_2b[CHDIM+1];
-            a_f(j,2) += force_2b[CHDIM+2];
-
-            if (EVFLAG) {
-              int atmidxlst[6][2];
-              atmidxlst[0][0] = i;
-              atmidxlst[0][1] = j;
-              ev_tally_mb<NEIGHFLAG>(2, 1, atmidxlst, energy, stensor, ev);
-            }
-          }
+          is2 = (distsq_ij < maxcut_2b_padded_sq) && (distsq_ij < cutoff_ij*cutoff_ij);
         }
       }
     }
+
+#if defined(LMP_CHIMES_AMD_WAVE64)
+    if (t3_do2b) {
+      const unsigned long long m2 = __ballot(is2);
+      if (is2) q2[n2 + __popcll(m2 & ((1ull << lane2) - 1ull))] = jj | (tj << 24);
+      n2 += __popcll(m2);
+
+      const bool last = (jbase + T >= jnum);
+      while ((n2 >= 64) || (last && (n2 > 0))) {
+        const int cnt = (n2 < 64) ? n2 : 64;
+        if (lane2 < cnt) {
+          const int e2 = q2[lane2];
+          pair_2b(e2 & 0xffffff, (int) ((unsigned int) e2 >> 24));
+        }
+        const int rem = n2 - cnt;
+        const int mv = (lane2 < rem) ? q2[cnt + lane2] : 0;
+        if (lane2 < rem) q2[lane2] = mv;
+        n2 = rem;
+      }
+    }
+#else
+    if (is2) pair_2b(jj, tj);
+#endif
 
     int nadd;
     const int off = team3b_flag_scan(team, s_wsum + scan_buf * t3_nwave, ok, nadd);
