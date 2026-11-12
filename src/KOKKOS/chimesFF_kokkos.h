@@ -517,6 +517,56 @@ class chimesFFKokkos : public chimesFF
                         const KK_FLOAT* Tnd_ij, const KK_FLOAT* Tnd_ik, const KK_FLOAT* Tnd_il,
                         const KK_FLOAT* Tnd_jk, const KK_FLOAT* Tnd_jl, const KK_FLOAT* Tnd_kl) const;
 
+  ////////////////////////
+  // Tables for the owner-atom team kernel of the 4-body term (PairCHIMESKokkos,
+  // TagPairCHIMESTeam4B).  That kernel computes the Chebyshev basis of every pair
+  // once per owner atom and reads it from shared memory, so it needs the basis of
+  // a pair to depend on the pair's two atom types only.  build_team4b_tables
+  // checks that (one inner/outer 4-body cutoff per pair type, a symmetric pair
+  // map), that every power fits the T4_NB-entry basis and the 2-bit packing, and
+  // that the type count fits the kernel's masks; team4b_ok stays false otherwise
+  // and the flat 4-mer path is used.
+  ////////////////////////
+
+  static constexpr int T4_NB = 3;          // powers 0..T4_NB-1 (2 bits each when packed)
+  static constexpr int T4_NTYPE = 6;       // most atom types the team kernel supports
+  static constexpr int T4_NBUCKET = 64;    // ordering buckets per owner type
+
+  // One permutation-baked coefficient: its value and the six powers, two bits
+  // each in runtime pair order (ij, ik, il, jk, jl, kl from the low bits up).
+  // 16 bytes, so one record is a single 128-bit load.
+  struct alignas(16) Team4BRec {
+    KK_FLOAT c;
+    unsigned int pw;
+    unsigned int pad;
+  };
+
+  // Per type pair (t_a*natmtyps + t_b), 4 values: Morse lambda, 4-body inner and
+  // outer cutoff (outer 0 if no 4-body type uses the pair), 2-body outer cutoff.
+  typename AT::t_kkfloat_1d d_t4_pair;
+  // Per (t_i,t_j,t_k): bit t set iff the quadruplet type (t_i,t_j,t_k,t) is not excluded.
+  typename AT::t_int_1d d_t4_vmask;
+  // Per packed 4-body type index: ordering bucket in [0,T4_NBUCKET), types with
+  // the most coefficients first, so a wave's lanes have similar trip counts.
+  typename AT::t_int_1d d_t4_bkt;
+  // Coefficient records, laid out like d_perm4_c (same c_perm4_beg/end ranges).
+  Kokkos::View<Team4BRec*, DeviceType> d_t4_rec;
+  bool team4b_ok = false;
+
+  void build_team4b_tables();
+
+  // The 4-body Chebyshev basis and cutoff of one pair, by the same expressions
+  // compute_4B evaluates (set_cheby_polys, get_fcut), for powers 0..NB-1.
+  template<int NB>
+  KOKKOS_INLINE_FUNCTION
+  void team4b_basis(const KK_FLOAT r, const KK_FLOAT morse, const KK_FLOAT inner,
+                    const KK_FLOAT outer, KK_FLOAT (&Tn)[NB], KK_FLOAT (&Tnd)[NB],
+                    KK_FLOAT &fc, KK_FLOAT &fcd) const
+  {
+    set_cheby_polys<NB-1, NB>(Tn, Tnd, r, morse, inner, outer);
+    get_fcut(r, outer, fc, fcd);
+  }
+
   // 4-body: five group levels (ij, ik, il, jk, jl) over a leaf (kl), same
   // explicit-tree layout as the 3-body case.  Indexed by the packed atom-type
   // index type_idx (natmtyps^4).  d_g4_l0_beg(type_idx) < 0 -> flat poly_4B.

@@ -1,0 +1,1289 @@
+// clang-format off
+/* -*- c++ -*- ----------------------------------------------------------
+   LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
+
+   Copyright (2003) Sandia Corporation.  Under the terms of Contract
+   DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
+   certain rights in this software.  This software is distributed under
+   the GNU General Public License.
+
+   See the README file in the top-level LAMMPS directory.
+------------------------------------------------------------------------- */
+
+/* ----------------------------------------------------------------------
+   Owner-atom team kernel for the ChIMES 4-body term (KOKKOS device path).
+   Included by pair_chimes_kokkos.cpp; not a stand-alone header.
+
+   The flat path builds every quadruplet into a global list (ComputeNeigh4Body),
+   sorts it by type and evaluates one quadruplet per thread (Compute4Body).  Per
+   quadruplet that thread re-derives six Chebyshev bases, gathers ~50 dependent
+   values and issues 12 global double atomics, against ~414 quadruplets per
+   owned atom that share only ~23 distinct neighbors and ~136 distinct
+   neighbor-neighbor pairs (TATB).
+
+   Here one team owns one atom i and does all of i's quadruplets:
+     A  slots: i's neighbors inside the 4-body cutoff with tag >= tag[i], each
+        with the basis of the pair (i,slot) and the j-candidate test
+     C  adjacency: one 64-bit word per slot, slot pairs inside the cutoff
+     D  prefix sums giving each adjacent slot pair an index
+     E  per slot pair: its basis
+     F  seeds (j,k) and fourth atoms l from the adjacency words, queued by
+        type bucket, evaluated with every basis read from shared memory and the
+        six force scalars added to shared-memory accumulators
+     G  flush: one global atomic per component per slot, plus the owner
+   The quadruplet set is the flat build's exactly: every predicate of
+   neigh_2B_item, ComputeNeigh3Body and ComputeNeigh4Body is applied to the
+   same squared distances.  Per quadruplet the arithmetic is compute_4B's,
+   expression for expression; only the order forces are summed in changes.
+
+   Shared memory per team bounds the slots and pairs an owner may have, and
+   owners vary ~5x, so there are three tiers, each correct for any owner it
+   accepts:
+     tier 0  one team per owner, sized for the typical owner; owners that do not
+             fit are listed for tier 1 (heaviest first)
+     tier 1  persistent teams with the largest shared-memory layout, taking
+             listed owners one at a time
+     tier 2  persistent teams with the slot and pair table in global memory,
+             for whatever tier 1 cannot hold (any owner with <= 64 slots)
+   and owners with more than 64 slots (one adjacency word) go to the Direct
+   kernel, which walks the flat build's loops and calls compute_4B.  No owner
+   is truncated, and no host synchronization is needed: the tier kernels read
+   their work counts on the device.
+------------------------------------------------------------------------- */
+
+namespace LAMMPS_NS {
+
+static constexpr int T4_SCAP = 64;    // slots per owner: one 64-bit adjacency word each
+static constexpr int T4_ESTR = 10;    // doubles per entry: (T,T') x 3, fc, fcd, r, A
+static constexpr int T4_NMI = 16;     // shared integer counters
+static constexpr int T4_NDIRECT = 240 * 256;    // Direct kernel threads
+static constexpr int T4_GCAP = T4_SCAP + T4_SCAP * (T4_SCAP - 1) / 2;   // tier 2 entries
+
+enum { T4_MI_NS = 0, T4_MI_NP, T4_MI_NC, T4_MI_M, T4_MI_QN, T4_MI_NB, T4_MI_FETCH };
+enum { T4_MU_LIVE = 0, T4_MU_J };
+enum { T4_ST_N1F = 0, T4_ST_N1B, T4_ST_N2, T4_ST_N3, T4_ST_F1, T4_ST_F2, T4_ST_NQUAD,
+       T4_ST_MAXNS, T4_ST_MAXNP, T4_ST_NT0, T4_ST_N = T4_ST_NT0 + 3 };
+
+// Shared-memory layout of one team, byte offsets.  Every region starts on a
+// 16-byte boundary so that a (T,T') pair is one 128-bit read.
+struct PairCHIMEST4Layout {
+  int ent, sx, sr2, adjb, adjl, ge, sidx, styp, stag, pbase, cbase, tmask, tpair, c3sq,
+      vm3, qbkt, qbeg, qend, hist, wsum, work, seedab, mi, mu, total;
+};
+
+KOKKOS_INLINE_FUNCTION
+PairCHIMEST4Layout pair_chimes_t4_layout(const int ecap, const int qcap, const int ts,
+                                          const int nt, const int nbkt)
+{
+  PairCHIMEST4Layout L;
+  int o = 0;
+  auto take = [&](const int bytes) { const int at = o; o += (bytes + 15) & ~15; return at; };
+  const int nt2 = nt * nt, nt3 = nt * nt * nt;
+  const int nd = (int) sizeof(KK_FLOAT);
+  L.ent = take(ecap * T4_ESTR * nd);    // ecap 0: the table is in global memory
+  L.sx = take(T4_SCAP * 3 * nd);
+  L.sr2 = take(T4_SCAP * nd);
+  L.adjb = take(T4_SCAP * 8);
+  L.adjl = take(T4_SCAP * 8);
+  L.ge = take(T4_SCAP * 8);
+  L.sidx = take(T4_SCAP * 4);
+  L.styp = take(T4_SCAP * 4);
+  L.stag = take(T4_SCAP * (int) sizeof(tagint));
+  L.pbase = take((T4_SCAP + 1) * 4);
+  L.cbase = take((T4_SCAP + 1) * 4);
+  L.tmask = take(nt * 8);
+  L.tpair = take(nt2 * 4 * nd);
+  L.c3sq = take(nt2 * 3 * nd);
+  L.vm3 = take(nt2 * 4);
+  L.qbkt = take(nt3 * 4);
+  L.qbeg = take(nt3 * 4);
+  L.qend = take(nt3 * 4);
+  L.hist = take((nbkt + 1) * 4);
+  L.wsum = take(16 * 4);
+  // queue and seed staging; the flush reuses the region for slot vectors
+  const int qbytes = (qcap * 2 + 15) & ~15;
+  const int wbytes = qbytes + ts * 4;
+  const int vbytes = (T4_SCAP * 3 + 4) * nd;
+  L.work = take(wbytes > vbytes ? wbytes : vbytes);
+  L.seedab = L.work + qbytes;
+  L.mi = take(T4_NMI * 4);
+  L.mu = take(4 * 8);
+  L.total = o;
+  return L;
+}
+
+// Position of the k-th (0-based) set bit of m; m must have more than k bits set.
+KOKKOS_INLINE_FUNCTION
+int pair_chimes_t4_select(uint64_t m, int k)
+{
+  int pos = 0;
+  int c = __builtin_popcountll(m & 0xffffffffull);
+  if (k >= c) { k -= c; m >>= 32; pos += 32; }
+  c = __builtin_popcountll(m & 0xffffull);
+  if (k >= c) { k -= c; m >>= 16; pos += 16; }
+  c = __builtin_popcountll(m & 0xffull);
+  if (k >= c) { k -= c; m >>= 8; pos += 8; }
+  c = __builtin_popcountll(m & 0xfull);
+  if (k >= c) { k -= c; m >>= 4; pos += 4; }
+  c = __builtin_popcountll(m & 0x3ull);
+  if (k >= c) { k -= c; m >>= 2; pos += 2; }
+  c = (int) (m & 1ull);
+  if (k >= c) pos += 1;
+  return pos;
+}
+
+// Bits strictly above position u.
+KOKKOS_INLINE_FUNCTION
+uint64_t pair_chimes_t4_above(const int u)
+{
+  return ~((2ull << u) - 1ull);    // u = 63: 2ull<<63 wraps to 0, giving 0
+}
+
+// Largest u in [0,n) with base[u] <= p (base non-decreasing, base[0] = 0).
+KOKKOS_INLINE_FUNCTION
+int pair_chimes_t4_row(const int *base, const int n, const int p)
+{
+  int lo = 0, hi = n - 1;
+  while (lo < hi) {
+    const int mid = (lo + hi + 1) >> 1;
+    if (base[mid] <= p) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+// Exclusive prefix sum of one int per thread in team-rank order, plus the
+// total.  On AMD GPUs a wave-shuffle scan and one barrier; wsum needs one int
+// per wave and must not be reused before the next barrier.
+template<class Member>
+KOKKOS_INLINE_FUNCTION
+int pair_chimes_t4_scan(const Member &team, const int v, int *wsum, int &total)
+{
+#if defined(__HIP_DEVICE_COMPILE__)
+  const int tr = team.team_rank();
+  const int lane = tr & 63, wv = tr >> 6, nw = (team.team_size() + 63) >> 6;
+  int x = v;
+  for (int d = 1; d < 64; d <<= 1) {
+    const int y = __shfl_up(x, d, 64);
+    if (lane >= d) x += y;
+  }
+  if (lane == 63) wsum[wv] = x;
+  team.team_barrier();
+  int base = 0, all = 0;
+  for (int w = 0; w < nw; w++) {
+    const int s = wsum[w];
+    if (w < wv) base += s;
+    all += s;
+  }
+  total = all;
+  return base + x - v;
+#else
+  (void) wsum;
+  const int ex = team.team_scan(v);
+  int t = v;
+  team.team_reduce(Kokkos::Sum<int>(t));
+  total = t;
+  return ex;
+#endif
+}
+
+// Exclusive prefix sums of two ints held by threads 0..63 (the others hold 0);
+// returns the inclusive totals in *ta, *tb on thread 63.  Wave 0 only on AMD
+// GPUs, no barrier; elsewhere a team scan.
+template<class Member>
+KOKKOS_INLINE_FUNCTION
+void pair_chimes_t4_scan64(const Member &team, int &a, int &b)
+{
+#if defined(__HIP_DEVICE_COMPILE__)
+  // a and b become inclusive prefixes within wave 0
+  if (team.team_rank() < 64) {
+    const int lane = team.team_rank();
+    for (int d = 1; d < 64; d <<= 1) {
+      const int ya = __shfl_up(a, d, 64);
+      const int yb = __shfl_up(b, d, 64);
+      if (lane >= d) {
+        a += ya;
+        b += yb;
+      }
+    }
+  }
+#else
+  const int va = a, vb = b;
+  a = team.team_scan(va) + va;
+  b = team.team_scan(vb) + vb;
+#endif
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int NEIGHFLAG, int EVFLAG, int TIER>
+KOKKOS_INLINE_FUNCTION
+void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam4B<NEIGHFLAG,EVFLAG,TIER>,
+                                               const t4_member_type &team) const
+{
+  EV_FLOAT ev;
+  team4b_run<NEIGHFLAG,EVFLAG,TIER>(team, ev);
+}
+
+template<class DeviceType>
+template<int NEIGHFLAG, int EVFLAG, int TIER>
+KOKKOS_INLINE_FUNCTION
+void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam4B<NEIGHFLAG,EVFLAG,TIER>,
+                                               const t4_member_type &team, EV_FLOAT &ev) const
+{
+  team4b_run<NEIGHFLAG,EVFLAG,TIER>(team, ev);
+}
+
+/* ----------------------------------------------------------------------
+   Tier 0 takes owner league_rank; tiers 1 and 2 are persistent and fetch
+   listed owners until their list is exhausted.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int NEIGHFLAG, int EVFLAG, int TIER>
+KOKKOS_INLINE_FUNCTION
+void PairCHIMESKokkos<DeviceType>::team4b_run(const t4_member_type &team, EV_FLOAT &ev) const
+{
+  const int nt = chimes_calculatorKK.natmtyps;
+  const PairCHIMEST4Layout lay = pair_chimes_t4_layout((TIER == 2) ? 0 : t4_ecap[TIER], t4_qcap,
+      team.team_size(), nt, chimesFFKokkos<DeviceType>::T4_NBUCKET);
+  char *const shm = (char *) team.team_shmem().get_shmem_aligned(lay.total, 16);
+
+  if (TIER == 0) {
+    team4b_owner<NEIGHFLAG,EVFLAG,TIER>(team, ev, d_ilist[team.league_rank()], shm, lay);
+    return;
+  }
+
+  int *const mi = (int *) (shm + lay.mi);
+
+  while (true) {
+    if (team.team_rank() == 0) {
+      int i = -1;
+      if (TIER == 1) {
+        const int k = Kokkos::atomic_fetch_add(&d_t4_stat(T4_ST_F1), 1);
+        const int nf = d_t4_stat(T4_ST_N1F);
+        const int nb = d_t4_stat(T4_ST_N1B);
+        if (k < nf) i = d_t4_list(k);
+        else if (k - nf < nb) i = d_t4_list(t4_nlist - 1 - (k - nf));
+      } else {
+        const int k = Kokkos::atomic_fetch_add(&d_t4_stat(T4_ST_F2), 1);
+        if (k < d_t4_stat(T4_ST_N2)) i = d_t4_list(t4_nlist + k);
+      }
+      mi[T4_MI_FETCH] = i;
+    }
+    team.team_barrier();
+    const int i = mi[T4_MI_FETCH];
+    if (i < 0) return;
+    team4b_owner<NEIGHFLAG,EVFLAG,TIER>(team, ev, i, shm, lay);
+    team.team_barrier();
+  }
+}
+
+/* ----------------------------------------------------------------------
+   One owner atom, one team.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int NEIGHFLAG, int EVFLAG, int TIER>
+KOKKOS_INLINE_FUNCTION
+void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_FLOAT &ev,
+                                                const int i, char *const shm,
+                                                const PairCHIMEST4Layout &lay) const
+{
+  using CF = chimesFFKokkos<DeviceType>;
+  constexpr int NB = CF::T4_NB;
+  constexpr int NBKT = CF::T4_NBUCKET;
+  constexpr int ES = T4_ESTR;
+  constexpr int EO_FC = 2 * NB;       // fc, fcd
+  constexpr int EO_R = 2 * NB + 2;    // r
+  constexpr int EO_A = 2 * NB + 3;    // force scalar accumulator
+
+  const auto v_f = ScatterViewHelper<NeedDup_v<NEIGHFLAG,DeviceType>,decltype(dup_f),decltype(ndup_f)>::get(dup_f,ndup_f);
+  const auto a_f = v_f.template access<AtomicDup_v<NEIGHFLAG,DeviceType>>();
+
+  const auto &cf = chimes_calculatorKK;
+  const int nt = cf.natmtyps;
+  const int nt2 = nt * nt;
+  const int nt3 = nt2 * nt;
+  const int ts = team.team_size();
+  const int tr = team.team_rank();
+  const int ecap = (TIER == 2) ? T4_GCAP : t4_ecap[TIER];
+
+  KK_FLOAT *const ent = (TIER == 2) ? (d_t4_gent.data() + (size_t) team.league_rank() * T4_GCAP * ES)
+                                    : (KK_FLOAT *) (shm + lay.ent);
+  KK_FLOAT *const sx = (KK_FLOAT *) (shm + lay.sx);
+  KK_FLOAT *const sr2 = (KK_FLOAT *) (shm + lay.sr2);
+  uint64_t *const adjb = (uint64_t *) (shm + lay.adjb);
+  uint64_t *const adjl = (uint64_t *) (shm + lay.adjl);
+  uint64_t *const ge = (uint64_t *) (shm + lay.ge);
+  int *const sidx = (int *) (shm + lay.sidx);
+  int *const styp = (int *) (shm + lay.styp);
+  tagint *const stag = (tagint *) (shm + lay.stag);
+  int *const pbase = (int *) (shm + lay.pbase);
+  int *const cbase = (int *) (shm + lay.cbase);
+  uint64_t *const tmask = (uint64_t *) (shm + lay.tmask);
+  KK_FLOAT *const tpair = (KK_FLOAT *) (shm + lay.tpair);
+  KK_FLOAT *const c3sq = (KK_FLOAT *) (shm + lay.c3sq);
+  int *const vm3 = (int *) (shm + lay.vm3);
+  int *const qbkt = (int *) (shm + lay.qbkt);
+  int *const qbeg = (int *) (shm + lay.qbeg);
+  int *const qend = (int *) (shm + lay.qend);
+  int *const hist = (int *) (shm + lay.hist);
+  int *const wsum = (int *) (shm + lay.wsum);
+  unsigned short *const queue = (unsigned short *) (shm + lay.work);
+  unsigned int *const seedab = (unsigned int *) (shm + lay.seedab);
+  KK_FLOAT *const vv = (KK_FLOAT *) (shm + lay.work);    // flush only
+  int *const mi = (int *) (shm + lay.mi);
+  uint64_t *const mu = (uint64_t *) (shm + lay.mu);
+
+  const tagint itag = tag[i];
+  const int ti = d_chimes_type[type[i]-1];
+  const KK_FLOAT xi0 = x(i,0);
+  const KK_FLOAT xi1 = x(i,1);
+  const KK_FLOAT xi2 = x(i,2);
+  const int jnum = d_numneigh[i];
+  const KK_FLOAT skin = mb_skin;
+
+  // Debug phase timer (CHIMES_TEAM4B_DEBUG=2): thread 0 adds the cycles since
+  // its previous tick to counter k.
+  long long t4_t0 = 0;
+  auto tick = [&](const int k) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    if ((team4b_debug > 1) && (tr == 0)) {
+      const long long t1 = (long long) clock64();
+      if (k >= 0) Kokkos::atomic_add(&d_t4_clk(TIER * 10 + k), (unsigned long long) (t1 - t4_t0));
+      t4_t0 = t1;
+    }
+#else
+    (void) k;
+#endif
+  };
+  tick(-1);
+
+  for (int m = tr; m < T4_NMI; m += ts)
+    if (m != T4_MI_FETCH) mi[m] = 0;
+  for (int m = tr; m < 4; m += ts) mu[m] = 0;
+  for (int m = tr; m < nt; m += ts) tmask[m] = 0;
+  for (int m = tr; m <= NBKT; m += ts) hist[m] = 0;
+  for (int m = tr; m < T4_SCAP; m += ts) {
+    adjb[m] = 0;
+    adjl[m] = 0;
+    ge[m] = 0;
+  }
+
+  team.team_barrier();
+  tick(0);
+
+  // A: slots.  The mask bit is ComputeNeigh4Body's first filter on l and the
+  // 4-body seed test on j and k; the tag and per-type cutoff tests are the
+  // remaining ones that depend on the pair (i,slot) alone.  Each accepted
+  // neighbor's lane also fills its slot, so the dependent loads are one chain.
+  // Alongside, the per-type tables this owner needs are staged in shared memory.
+
+  for (int m = tr; m < nt2; m += ts) {
+    // m = t_a*nt + t_b
+    for (int f = 0; f < 4; f++) tpair[m * 4 + f] = cf.d_t4_pair(m * 4 + f);
+
+    // ComputeNeigh3Body's type exclusion and 3-body cutoffs for (t_i, t_a, t_b)
+    const int tidx3 = ti * nt2 + m;
+    const int tripidx = cf.c_atom_int_trip_map[tidx3];
+    if (tripidx >= 0) {
+      for (int p = 0; p < 3; p++) {
+        const KK_FLOAT c = cf.c_chimes_3b_cutoff(tripidx,cf.c_pair_int_trip_map(tidx3,p),1) + skin;
+        c3sq[3*m+p] = c * c;
+      }
+      vm3[m] = cf.d_t4_vmask(tidx3);
+    } else {
+      c3sq[3*m+0] = c3sq[3*m+1] = c3sq[3*m+2] = 0.0;
+      vm3[m] = 0;
+    }
+  }
+  for (int m = tr; m < nt3; m += ts) {
+    const int idx4 = ti * nt3 + m;
+    qbkt[m] = cf.d_t4_bkt(idx4);
+    qbeg[m] = cf.c_perm4_beg(idx4);
+    qend[m] = cf.c_perm4_end(idx4);
+  }
+
+  {
+    const uint64_t *const mrow = &d_mask4[(size_t) i * mask_words];
+
+    for (int jj = tr; jj < jnum; jj += ts) {
+      if (!((mrow[jj >> 6] >> (jj & 63)) & 1ull)) continue;
+
+      const int n = d_neighbors(i,jj) & NEIGHMASK;
+      if (n == i) continue;
+      const tagint tg = tag[n];
+      if (tg < itag) continue;
+
+      // get_distsq / get_dist's expressions
+      KK_FLOAT dr[3];
+      const KK_FLOAT xn0 = x(n,0);
+      const KK_FLOAT xn1 = x(n,1);
+      const KK_FLOAT xn2 = x(n,2);
+      dr[0] = xn0 - xi0;
+      dr[1] = xn1 - xi1;
+      dr[2] = xn2 - xi2;
+      const KK_FLOAT r2 = dr[0]*dr[0] + dr[1]*dr[1] + dr[2]*dr[2];
+
+      const int tn = d_chimes_type[type[n]-1];
+      const int tt = (ti * nt + tn) * 4;
+      const KK_FLOAT out = cf.d_t4_pair(tt+2);
+      if (r2 >= out * out) continue;
+
+      const int s = Kokkos::atomic_fetch_add(&mi[T4_MI_NS], 1);
+      if (s >= T4_SCAP) continue;
+
+      sidx[s] = n;
+      styp[s] = tn;
+      stag[s] = tg;
+      sx[3*s+0] = xn0;
+      sx[3*s+1] = xn1;
+      sx[3*s+2] = xn2;
+      sr2[s] = r2;
+
+      const KK_FLOAT r = sqrt(r2);
+      KK_FLOAT Tn[NB], Tnd[NB], fc, fcd;
+      cf.template team4b_basis<NB>(r, cf.d_t4_pair(tt+0), cf.d_t4_pair(tt+1), out, Tn, Tnd, fc, fcd);
+
+      KK_FLOAT *const e = ent + s * ES;
+      for (int q = 0; q < NB; q++) {
+        e[2*q] = Tn[q];
+        e[2*q+1] = Tnd[q];
+      }
+      e[EO_FC] = fc;
+      e[EO_FC+1] = fcd;
+      e[EO_R] = r;
+      e[EO_A] = 0.0;
+
+      const uint64_t bit = 1ull << s;
+      if (r < out) Kokkos::atomic_or(&mu[T4_MU_LIVE], bit);
+
+      // neigh_2B_item's tests on (i,j)
+      const KK_FLOAT cut2 = cf.d_t4_pair(tt+3) + skin;
+      if ((tg > itag) && (r2 < maxcut_2b_padded_sq) && (r2 < cut2 * cut2))
+        Kokkos::atomic_or(&mu[T4_MU_J], bit);
+
+      Kokkos::atomic_or(&tmask[tn], bit);
+    }
+  }
+
+  team.team_barrier();
+  tick(1);
+
+  const int ns = mi[T4_MI_NS];
+
+  if (ns > T4_SCAP) {
+    // more slots than an adjacency word: the Direct kernel
+    if (tr == 0) {
+      const int w = Kokkos::atomic_fetch_add(&d_t4_stat(T4_ST_N3), 1);
+      d_t4_list(2 * t4_nlist + w) = i;
+    }
+    return;
+  }
+  if (ns < 3) return;     // a quadruplet needs three slots
+
+  // C: adjacency, and tag order on adjacent pairs (the only bits it is used
+  // on).  adjb is the build predicate (padded maximum and per-type 4-body
+  // cutoff on the squared distance); adjl additionally requires compute_4B's
+  // exact test r < cutoff, which a quadruplet must pass on all six pairs to
+  // contribute.
+
+  {
+    const int npp = ns * (ns - 1) / 2;
+    const int w = 2 * ns - 1;
+    for (int f = tr; f < npp; f += ts) {
+      // row u holds pairs (u,v>u); it starts at u*(2ns-u-1)/2
+      int u = (int) (0.5f * ((float) w - sqrtf((float) (w * w - 8 * f))));
+      if (u < 0) u = 0;
+      if (u > ns - 2) u = ns - 2;
+      while ((u > 0) && ((u * (w - u)) / 2 > f)) u--;
+      while ((u < ns - 2) && (((u + 1) * (w - u - 1)) / 2 <= f)) u++;
+      const int v = u + 1 + (f - (u * (w - u)) / 2);
+
+      const KK_FLOAT d0 = sx[3*v+0] - sx[3*u+0];
+      const KK_FLOAT d1 = sx[3*v+1] - sx[3*u+1];
+      const KK_FLOAT d2 = sx[3*v+2] - sx[3*u+2];
+      const KK_FLOAT r2 = d0*d0 + d1*d1 + d2*d2;
+      const KK_FLOAT out = tpair[(styp[u] * nt + styp[v]) * 4 + 2];
+
+      if ((r2 < maxcut_4b_padded_sq) && (r2 < out * out)) {
+        const uint64_t bu = 1ull << u, bv = 1ull << v;
+        Kokkos::atomic_or(&adjb[u], bv);
+        Kokkos::atomic_or(&adjb[v], bu);
+        const tagint tu = stag[u], tv = stag[v];
+        if (tv >= tu) Kokkos::atomic_or(&ge[u], bv);
+        if (tu >= tv) Kokkos::atomic_or(&ge[v], bu);
+        if (sqrt(r2) < out) {
+          Kokkos::atomic_or(&adjl[u], bv);
+          Kokkos::atomic_or(&adjl[v], bu);
+        }
+      }
+    }
+  }
+
+  team.team_barrier();
+  tick(2);
+
+  // D: index the adjacent slot pairs (upper triangle, row-major) and the seed
+  // candidates (j, k): j a j-candidate, k adjacent with tag[k] >= tag[j].
+
+  {
+    const uint64_t jmask = mu[T4_MU_J];
+    int vp = 0, vc = 0;
+    if (tr < ns) {
+      vp = __builtin_popcountll(adjb[tr] & pair_chimes_t4_above(tr));
+      if ((jmask >> tr) & 1ull) vc = __builtin_popcountll(adjb[tr] & ge[tr] & ~(1ull << tr));
+    }
+    int ip = vp, ic = vc;
+    pair_chimes_t4_scan64(team, ip, ic);
+    if (tr < ns) {
+      pbase[tr] = ip - vp;
+      cbase[tr] = ic - vc;
+    }
+    if (tr == ns - 1) {
+      mi[T4_MI_NP] = ip;
+      mi[T4_MI_NC] = ic;
+    }
+  }
+
+  team.team_barrier();
+  tick(3);
+
+  const int np = mi[T4_MI_NP];
+  const int nc = mi[T4_MI_NC];
+
+  if (team4b_debug && (tr == 0)) {
+    Kokkos::atomic_max(&d_t4_stat(T4_ST_MAXNS), ns);
+    Kokkos::atomic_max(&d_t4_stat(T4_ST_MAXNP), np);
+  }
+
+  if (ns + np > ecap) {
+    // the next tier; tier 2 holds any owner with ns <= T4_SCAP
+    if (tr == 0) {
+      if (TIER == 0) {
+        if (ns + np > t4_split) {
+          const int w = Kokkos::atomic_fetch_add(&d_t4_stat(T4_ST_N1F), 1);
+          d_t4_list(w) = i;
+        } else {
+          const int w = Kokkos::atomic_fetch_add(&d_t4_stat(T4_ST_N1B), 1);
+          d_t4_list(t4_nlist - 1 - w) = i;
+        }
+      } else {
+        const int w = Kokkos::atomic_fetch_add(&d_t4_stat(T4_ST_N2), 1);
+        d_t4_list(t4_nlist + w) = i;
+      }
+    }
+    return;
+  }
+
+  if (team4b_debug && (tr == 0)) Kokkos::atomic_add(&d_t4_stat(T4_ST_NT0 + TIER), 1);
+
+  // E: per adjacent slot pair, its basis.  Entry ns+p.
+
+  for (int p = tr; p < np; p += ts) {
+    const int u = pair_chimes_t4_row(pbase, ns, p);
+    const int v = pair_chimes_t4_select(adjb[u] & pair_chimes_t4_above(u), p - pbase[u]);
+
+    KK_FLOAT dr[3];
+    dr[0] = sx[3*v+0] - sx[3*u+0];
+    dr[1] = sx[3*v+1] - sx[3*u+1];
+    dr[2] = sx[3*v+2] - sx[3*u+2];
+    const KK_FLOAT r = sqrt(dr[0]*dr[0] + dr[1]*dr[1] + dr[2]*dr[2]);
+
+    const KK_FLOAT *const tp = tpair + (styp[u] * nt + styp[v]) * 4;
+    KK_FLOAT Tn[NB], Tnd[NB], fc, fcd;
+    cf.template team4b_basis<NB>(r, tp[0], tp[1], tp[2], Tn, Tnd, fc, fcd);
+
+    KK_FLOAT *const e = ent + (ns + p) * ES;
+    for (int q = 0; q < NB; q++) {
+      e[2*q] = Tn[q];
+      e[2*q+1] = Tnd[q];
+    }
+    e[EO_FC] = fc;
+    e[EO_FC+1] = fcd;
+    e[EO_R] = r;
+    e[EO_A] = 0.0;
+  }
+
+  team.team_barrier();
+  tick(4);
+
+  // F: seeds and quadruplets, in chunks of one seed candidate per thread.  A
+  // chunk's quadruplets are bucketed by type into the queue (heaviest types
+  // first, so lanes of a wave mostly run one coefficient range), then
+  // evaluated one per thread.  Candidates whose quadruplets would overflow the
+  // queue are deferred to the next chunk.
+
+  const uint64_t live = mu[T4_MU_LIVE];
+  int nbuilt = 0;
+
+  for (int cb0 = 0; cb0 < nc; ) {
+    const int cand = cb0 + tr;
+    int a = 0, b = 0, k3 = 0, ecnt = 0;
+    uint64_t lv = 0, lmask = 0;
+
+    if (cand < nc) {
+      a = pair_chimes_t4_row(cbase, ns, cand);
+      b = pair_chimes_t4_select(adjb[a] & ge[a] & ~(1ull << a), cand - cbase[a]);
+
+      k3 = styp[a] * nt + styp[b];
+      const int vm = vm3[k3];
+
+      if (vm) {
+        // ComputeNeigh3Body's 3-body cutoffs: a 4-mer is only built on a valid 3-mer
+        const KK_FLOAT d0 = sx[3*b+0] - sx[3*a+0];
+        const KK_FLOAT d1 = sx[3*b+1] - sx[3*a+1];
+        const KK_FLOAT d2 = sx[3*b+2] - sx[3*a+2];
+        const KK_FLOAT r2_ab = d0*d0 + d1*d1 + d2*d2;
+
+        if ((sr2[a] < c3sq[3*k3+0]) && (sr2[b] < c3sq[3*k3+1]) && (r2_ab < c3sq[3*k3+2]) &&
+            (r2_ab < maxcut_3b_padded_sq)) {
+          uint64_t tm = 0;
+          for (int t = 0; t < nt; t++)
+            if ((vm >> t) & 1) tm |= tmask[t];
+
+          lmask = adjb[a] & adjb[b] & ge[a] & ge[b] & tm & ~((1ull << a) | (1ull << b));
+
+          if (((live >> a) & (live >> b) & (adjl[a] >> b)) & 1ull)
+            lv = lmask & adjl[a] & adjl[b] & live;
+          ecnt = __builtin_popcountll(lv);
+        }
+      }
+    }
+
+    int qtot;
+    const int ex = pair_chimes_t4_scan(team, ecnt, wsum, qtot);
+    const bool acc = (cand < nc) && (ex + ecnt <= t4_qcap);
+
+    if (acc) {
+      Kokkos::atomic_add(&mi[T4_MI_M], 1);
+      nbuilt += __builtin_popcountll(lmask);
+      if (ecnt) {
+        seedab[tr] = (unsigned int) (a | (b << 8));
+        for (int t = 0; t < nt; t++) {
+          const int c = __builtin_popcountll(lv & tmask[t]);
+          if (c) Kokkos::atomic_add(&hist[qbkt[k3 * nt + t]], c);
+        }
+      }
+    }
+
+    team.team_barrier();
+
+    {
+      int hv = (tr < NBKT) ? hist[tr] : 0, dummy = 0;
+      const int h0 = hv;
+      pair_chimes_t4_scan64(team, hv, dummy);
+      if (tr < NBKT) hist[tr] = hv - h0;
+      if (tr == NBKT - 1) mi[T4_MI_QN] = hv;
+    }
+
+    team.team_barrier();
+
+    if (acc && ecnt) {
+      for (int t = 0; t < nt; t++) {
+        uint64_t m = lv & tmask[t];
+        const int c = __builtin_popcountll(m);
+        if (!c) continue;
+        int pos = Kokkos::atomic_fetch_add(&hist[qbkt[k3 * nt + t]], c);
+        while (m) {
+          const int l = __builtin_ctzll(m);
+          m &= m - 1;
+          queue[pos++] = (unsigned short) ((tr << 6) | l);
+        }
+      }
+    }
+
+    team.team_barrier();
+    tick(5);
+
+    const int qn = mi[T4_MI_QN];
+    const int macc = mi[T4_MI_M];
+
+    for (int q = tr; q < qn; q += ts) {
+      const int en = queue[q];
+      const unsigned int ab = seedab[en >> 6];
+      const int sa = (int) (ab & 255u);
+      const int sb = (int) (ab >> 8);
+      const int sc = en & 63;
+
+      const int q3 = (styp[sa] * nt + styp[sb]) * nt + styp[sc];
+
+      // Entries of the six pairs in compute_4B's order ij, ik, il, jk, jl, kl.
+      int ep3, ep4, ep5;
+      {
+        const int u3 = (sa < sb) ? sa : sb, v3 = (sa < sb) ? sb : sa;
+        const int u4 = (sa < sc) ? sa : sc, v4 = (sa < sc) ? sc : sa;
+        const int u5 = (sb < sc) ? sb : sc, v5 = (sb < sc) ? sc : sb;
+        ep3 = ns + pbase[u3] + __builtin_popcountll(adjb[u3] & pair_chimes_t4_above(u3) & ((1ull << v3) - 1ull));
+        ep4 = ns + pbase[u4] + __builtin_popcountll(adjb[u4] & pair_chimes_t4_above(u4) & ((1ull << v4) - 1ull));
+        ep5 = ns + pbase[u5] + __builtin_popcountll(adjb[u5] & pair_chimes_t4_above(u5) & ((1ull << v5) - 1ull));
+      }
+
+      const KK_FLOAT *const b0 = ent + sa * ES;
+      const KK_FLOAT *const b1 = ent + sb * ES;
+      const KK_FLOAT *const b2 = ent + sc * ES;
+      const KK_FLOAT *const b3 = ent + ep3 * ES;
+      const KK_FLOAT *const b4 = ent + ep4 * ES;
+      const KK_FLOAT *const b5 = ent + ep5 * ES;
+
+      // poly_4B_permuted, with each basis value read from shared memory at the
+      // coefficient's power instead of selected from a register array.  The
+      // next coefficient record is loaded one iteration ahead.
+      KK_FLOAT E = 0.0, F0 = 0.0, F1 = 0.0, F2 = 0.0, F3 = 0.0, F4 = 0.0, F5 = 0.0;
+
+      const int c0 = qbeg[q3];
+      const int c1 = qend[q3];
+
+      if (c0 < c1) {
+        typename CF::Team4BRec rn = cf.d_t4_rec(c0);
+        for (int cc = c0; cc < c1; cc++) {
+          const KK_FLOAT coeff = rn.c;
+          const unsigned int pw = rn.pw;
+          rn = cf.d_t4_rec((cc + 1 < c1) ? cc + 1 : cc);
+
+          const KK_FLOAT *const q0 = b0 + 2 * (int) ((pw      ) & 3u);
+          const KK_FLOAT *const q1 = b1 + 2 * (int) ((pw >>  2) & 3u);
+          const KK_FLOAT *const q2 = b2 + 2 * (int) ((pw >>  4) & 3u);
+          const KK_FLOAT *const qq3 = b3 + 2 * (int) ((pw >>  6) & 3u);
+          const KK_FLOAT *const qq4 = b4 + 2 * (int) ((pw >>  8) & 3u);
+          const KK_FLOAT *const qq5 = b5 + 2 * (int) ((pw >> 10) & 3u);
+
+          const KK_FLOAT t0 = q0[0], d0 = q0[1];
+          const KK_FLOAT t1 = q1[0], d1 = q1[1];
+          const KK_FLOAT t2 = q2[0], d2 = q2[1];
+          const KK_FLOAT t3 = qq3[0], d3 = qq3[1];
+          const KK_FLOAT t4 = qq4[0], d4 = qq4[1];
+          const KK_FLOAT t5 = qq5[0], d5 = qq5[1];
+
+          const KK_FLOAT t012 = t0 * t1 * t2;
+          const KK_FLOAT t34 = t3 * t4;
+          const KK_FLOAT t345 = t34 * t5;
+          const KK_FLOAT ct345 = coeff * t345;
+
+          E  += t012 * ct345;
+          F0 += d0 * t1 * t2 * ct345;
+          F1 += d1 * t0 * t2 * ct345;
+          F2 += d2 * t0 * t1 * ct345;
+          F3 += coeff * t012 * d3 * t4 * t5;
+          F4 += coeff * t012 * t3 * d4 * t5;
+          F5 += coeff * t012 * t34 * d5;
+        }
+      }
+
+      const KK_FLOAT poly = E;
+      KK_FLOAT dpoly_dx[6];
+      dpoly_dx[0] = F0; dpoly_dx[1] = F1; dpoly_dx[2] = F2;
+      dpoly_dx[3] = F3; dpoly_dx[4] = F4; dpoly_dx[5] = F5;
+
+      // compute_4B from here on.
+      KK_FLOAT fcut[6], fcutderiv[6], dx[6];
+      fcut[0] = b0[EO_FC]; fcutderiv[0] = b0[EO_FC+1]; dx[0] = b0[EO_R];
+      fcut[1] = b1[EO_FC]; fcutderiv[1] = b1[EO_FC+1]; dx[1] = b1[EO_R];
+      fcut[2] = b2[EO_FC]; fcutderiv[2] = b2[EO_FC+1]; dx[2] = b2[EO_R];
+      fcut[3] = b3[EO_FC]; fcutderiv[3] = b3[EO_FC+1]; dx[3] = b3[EO_R];
+      fcut[4] = b4[EO_FC]; fcutderiv[4] = b4[EO_FC+1]; dx[4] = b4[EO_R];
+      fcut[5] = b5[EO_FC]; fcutderiv[5] = b5[EO_FC+1]; dx[5] = b5[EO_R];
+
+      const KK_FLOAT fcut_all = fcut[0] * fcut[1] * fcut[2] * fcut[3] * fcut[4] * fcut[5];
+
+      KK_FLOAT fcut_5[6];
+      fcut_5[0] = fcut[1] * fcut[2] * fcut[3] * fcut[4] * fcut[5];
+      fcut_5[1] = fcut[0] * fcut[2] * fcut[3] * fcut[4] * fcut[5];
+      fcut_5[2] = fcut[0] * fcut[1] * fcut[3] * fcut[4] * fcut[5];
+      fcut_5[3] = fcut[0] * fcut[1] * fcut[2] * fcut[4] * fcut[5];
+      fcut_5[4] = fcut[0] * fcut[1] * fcut[2] * fcut[3] * fcut[5];
+      fcut_5[5] = fcut[0] * fcut[1] * fcut[2] * fcut[3] * fcut[4];
+
+      KK_FLOAT force_scalar[6];
+      for (int p = 0; p < 6; p++)
+        force_scalar[p] = (fcut_all * dpoly_dx[p] + fcutderiv[p] * fcut_5[p] * poly) / dx[p];
+
+      Kokkos::atomic_add(const_cast<KK_FLOAT *>(b0 + EO_A), force_scalar[0]);
+      Kokkos::atomic_add(const_cast<KK_FLOAT *>(b1 + EO_A), force_scalar[1]);
+      Kokkos::atomic_add(const_cast<KK_FLOAT *>(b2 + EO_A), force_scalar[2]);
+      Kokkos::atomic_add(const_cast<KK_FLOAT *>(b3 + EO_A), force_scalar[3]);
+      Kokkos::atomic_add(const_cast<KK_FLOAT *>(b4 + EO_A), force_scalar[4]);
+      Kokkos::atomic_add(const_cast<KK_FLOAT *>(b5 + EO_A), force_scalar[5]);
+
+      if (EVFLAG) {
+        KK_FLOAT energy = 0.0;
+        if (cf.eflag) energy += poly * fcut_all;
+
+        KK_FLOAT stensor[6];
+        for (int n = 0; n < 6; n++) stensor[n] = 0.0;
+
+        if (vflag_either) {
+          // The six pair vectors as compute_4B receives them.
+          const KK_FLOAT xa[4][3] = {{xi0, xi1, xi2},
+                                     {sx[3*sa+0], sx[3*sa+1], sx[3*sa+2]},
+                                     {sx[3*sb+0], sx[3*sb+1], sx[3*sb+2]},
+                                     {sx[3*sc+0], sx[3*sc+1], sx[3*sc+2]}};
+          const int pa[6] = {0, 0, 0, 1, 1, 2};
+          const int pb[6] = {1, 2, 3, 2, 3, 3};
+          for (int p = 0; p < 6; p++) {
+            KK_FLOAT dr[3];
+            for (int d = 0; d < 3; d++) dr[d] = xa[pb[p]][d] - xa[pa[p]][d];
+            stensor[0] -= force_scalar[p] * dr[0] * dr[0];
+            stensor[1] -= force_scalar[p] * dr[0] * dr[1];
+            stensor[2] -= force_scalar[p] * dr[0] * dr[2];
+            stensor[3] -= force_scalar[p] * dr[1] * dr[1];
+            stensor[4] -= force_scalar[p] * dr[1] * dr[2];
+            stensor[5] -= force_scalar[p] * dr[2] * dr[2];
+          }
+        }
+
+        int atmidxlst[6][2];
+        atmidxlst[0][0] = i;
+        atmidxlst[0][1] = sidx[sa];
+        atmidxlst[1][0] = i;
+        atmidxlst[1][1] = sidx[sb];
+        atmidxlst[2][0] = i;
+        atmidxlst[2][1] = sidx[sc];
+
+        ev_tally_mb<NEIGHFLAG>(4, 6, atmidxlst, energy, stensor, ev);
+      }
+    }
+
+    team.team_barrier();
+    tick(6);
+
+    if (tr <= NBKT) hist[tr] = 0;
+    if (tr == 0) mi[T4_MI_M] = 0;
+    cb0 += macc;
+  }
+
+  if (team4b_debug) {
+    if (nbuilt) Kokkos::atomic_add(&mi[T4_MI_NB], nbuilt);
+  }
+
+  // G: flush.  A pair's accumulated scalar A gives +A*d to its first slot and
+  // -A*d to its second (d = x_second - x_first), as compute_4B's per-pair force
+  // terms do; slot-slot pairs go into per-slot vectors first so every atom gets
+  // one global update per component.
+
+  team.team_barrier();
+
+  for (int m = tr; m < 3 * T4_SCAP + 4; m += ts) vv[m] = 0.0;
+
+  team.team_barrier();
+
+  for (int p = tr; p < np; p += ts) {
+    const KK_FLOAT A = ent[(ns + p) * ES + EO_A];
+    if (A == 0.0) continue;
+    const int u = pair_chimes_t4_row(pbase, ns, p);
+    const int v = pair_chimes_t4_select(adjb[u] & pair_chimes_t4_above(u), p - pbase[u]);
+    for (int d = 0; d < 3; d++) {
+      const KK_FLOAT fd = A * (sx[3*v+d] - sx[3*u+d]);
+      Kokkos::atomic_add(&vv[3*u+d], fd);
+      Kokkos::atomic_add(&vv[3*v+d], -fd);
+    }
+  }
+
+  team.team_barrier();
+
+  for (int s = tr; s < ns; s += ts) {
+    const KK_FLOAT A = ent[s * ES + EO_A];
+    KK_FLOAT dr[3];
+    dr[0] = sx[3*s+0] - xi0;
+    dr[1] = sx[3*s+1] - xi1;
+    dr[2] = sx[3*s+2] - xi2;
+    const KK_FLOAT f0 = vv[3*s+0] - A * dr[0];
+    const KK_FLOAT f1 = vv[3*s+1] - A * dr[1];
+    const KK_FLOAT f2 = vv[3*s+2] - A * dr[2];
+    if ((f0 != 0.0) || (f1 != 0.0) || (f2 != 0.0)) {
+      const int n = sidx[s];
+      a_f(n,0) += f0;
+      a_f(n,1) += f1;
+      a_f(n,2) += f2;
+    }
+    if (A != 0.0) {
+      Kokkos::atomic_add(&vv[3*T4_SCAP+0], A * dr[0]);
+      Kokkos::atomic_add(&vv[3*T4_SCAP+1], A * dr[1]);
+      Kokkos::atomic_add(&vv[3*T4_SCAP+2], A * dr[2]);
+    }
+  }
+
+  team.team_barrier();
+
+  if (tr == 0) {
+    a_f(i,0) += vv[3*T4_SCAP+0];
+    a_f(i,1) += vv[3*T4_SCAP+1];
+    a_f(i,2) += vv[3*T4_SCAP+2];
+    if (team4b_debug) Kokkos::atomic_add(&d_t4_stat(T4_ST_NQUAD), mi[T4_MI_NB]);
+  }
+  tick(7);
+}
+
+/* ----------------------------------------------------------------------
+   One quadruplet the flat way: Compute4Body's body for given atoms.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int NEIGHFLAG, int EVFLAG>
+KOKKOS_INLINE_FUNCTION
+void PairCHIMESKokkos<DeviceType>::team4b_quad(const int i, const int j, const int k, const int l,
+                                               EV_FLOAT &ev) const
+{
+  const auto v_f = ScatterViewHelper<NeedDup_v<NEIGHFLAG,DeviceType>,decltype(dup_f),decltype(ndup_f)>::get(dup_f,ndup_f);
+  const auto a_f = v_f.template access<AtomicDup_v<NEIGHFLAG,DeviceType>>();
+
+  KK_FLOAT dist_4b[6], dr_4b[6*CHDIM];
+  dist_4b[0] = get_dist(i,j,&dr_4b[0*CHDIM]);
+  dist_4b[1] = get_dist(i,k,&dr_4b[CHDIM]);
+  dist_4b[2] = get_dist(i,l,&dr_4b[2*CHDIM]);
+  dist_4b[3] = get_dist(j,k,&dr_4b[3*CHDIM]);
+  dist_4b[4] = get_dist(j,l,&dr_4b[4*CHDIM]);
+  dist_4b[5] = get_dist(k,l,&dr_4b[5*CHDIM]);
+
+  int typ_idxs_4b[4];
+  typ_idxs_4b[0] = d_chimes_type[type[i]-1];
+  typ_idxs_4b[1] = d_chimes_type[type[j]-1];
+  typ_idxs_4b[2] = d_chimes_type[type[k]-1];
+  typ_idxs_4b[3] = d_chimes_type[type[l]-1];
+
+  KK_FLOAT energy = 0.0;
+
+  KK_FLOAT force_4b[4*CHDIM];
+  for (int idx = 0; idx < 4*CHDIM; idx++) force_4b[idx] = 0.0;
+
+  KK_FLOAT stensor[6];
+  for (int n = 0; n < 6; n++) stensor[n] = 0.0;
+
+  chimes_calculatorKK.compute_4B(dist_4b, dr_4b, typ_idxs_4b, force_4b, stensor, energy);
+
+  for (int idx = 0; idx < 3; idx++) {
+    a_f(i,idx) += force_4b[idx];
+    a_f(j,idx) += force_4b[CHDIM+idx];
+    a_f(k,idx) += force_4b[2*CHDIM+idx];
+    a_f(l,idx) += force_4b[3*CHDIM+idx];
+  }
+
+  if (EVFLAG) {
+    int atmidxlst[6][2];
+    atmidxlst[0][0] = i;
+    atmidxlst[0][1] = j;
+    atmidxlst[1][0] = i;
+    atmidxlst[1][1] = k;
+    atmidxlst[2][0] = i;
+    atmidxlst[2][1] = l;
+    ev_tally_mb<NEIGHFLAG>(4, 6, atmidxlst, energy, stensor, ev);
+  }
+}
+
+/* ----------------------------------------------------------------------
+   Direct kernel: owners with more slots than an adjacency word holds.  A
+   work item is one listed owner and one position of its neighbor list: it
+   applies neigh_2B_item's tests to that neighbor as j, then walks
+   ComputeNeigh3Body's k loop and ComputeNeigh4Body's l loop with their
+   predicates unchanged, evaluating each quadruplet by compute_4B.  A fixed
+   thread count strides over the items, so an empty list costs one counter
+   read per thread.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int NEIGHFLAG, int EVFLAG>
+KOKKOS_INLINE_FUNCTION
+void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam4BDirect<NEIGHFLAG,EVFLAG>,
+                                               const int &ii) const
+{
+  EV_FLOAT ev;
+  this->template operator()<NEIGHFLAG,EVFLAG>(TagPairCHIMESTeam4BDirect<NEIGHFLAG,EVFLAG>(), ii, ev);
+}
+
+template<class DeviceType>
+template<int NEIGHFLAG, int EVFLAG>
+KOKKOS_INLINE_FUNCTION
+void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam4BDirect<NEIGHFLAG,EVFLAG>,
+                                               const int &tid, EV_FLOAT &ev) const
+{
+  const int nover = d_t4_stat(T4_ST_N3);
+  if (nover == 0) return;
+
+  const auto &cf = chimes_calculatorKK;
+  const int natmtyps = cf.natmtyps;
+  const KK_FLOAT skin = mb_skin;
+  const long mn = (long) d_neighbors.extent(1);
+  const long nitem = (long) nover * mn;
+
+  for (long item = tid; item < nitem; item += T4_NDIRECT) {
+    const int i = d_t4_list(2 * t4_nlist + (int) (item / mn));
+    const int jj = (int) (item % mn);
+    const int jnum = d_numneigh[i];
+    if (jj >= jnum) continue;
+
+    const tagint itag = tag[i];
+    const int ti = d_chimes_type[type[i]-1];
+    const uint64_t *const mask3_i = &d_mask3[(size_t) i * mask_words];
+    const uint64_t *const mask4_i = &d_mask4[(size_t) i * mask_words];
+    const int nword = (jnum + 63) >> 6;
+
+    // neigh_2B_item
+    const int j = d_neighbors(i,jj) & NEIGHMASK;
+    const tagint jtag = tag[j];
+    if (j == i) continue;
+    if (jtag <= itag) continue;
+    const KK_FLOAT distsq_ij = get_distsq(i,j);
+    if (distsq_ij >= maxcut_2b_padded_sq) continue;
+    const int tj = d_chimes_type[type[j]-1];
+    {
+      const int pair_idx = cf.c_atom_int_pair_map(ti*natmtyps + tj);
+      const KK_FLOAT cutoff_ij = cf.c_chimes_2b_cutoff(pair_idx,1) + skin;
+      if (distsq_ij >= cutoff_ij*cutoff_ij) continue;
+    }
+
+    // ComputeNeigh3Body
+    if (distsq_ij >= maxcut_3b_padded_sq) continue;
+
+    for (int wk = 0; wk < nword; wk++) {
+      uint64_t mk = mask3_i[wk];
+      if (wk == nword - 1) {
+        const int rem = jnum - (wk << 6);
+        if (rem < 64) mk &= ((uint64_t) 1 << rem) - 1;
+      }
+      while (mk) {
+        const int kk = (wk << 6) + __builtin_ctzll(mk);
+        mk &= mk - 1;
+
+        const int k = d_neighbors(i,kk) & NEIGHMASK;
+        const tagint ktag = tag[k];
+        if ((k == i) || (k == j)) continue;
+        if ((ktag < itag) || (ktag < jtag)) continue;
+
+        const KK_FLOAT distsq_ik = get_distsq(i,k);
+        const KK_FLOAT distsq_jk = get_distsq(j,k);
+        if ((distsq_ik >= maxcut_3b_padded_sq) || (distsq_jk >= maxcut_3b_padded_sq)) continue;
+
+        const int tk = d_chimes_type[type[k]-1];
+        const int type_idx = ti*natmtyps*natmtyps + tj*natmtyps + tk;
+        const int tripidx = cf.c_atom_int_trip_map[type_idx];
+        if (tripidx < 0) continue;
+
+        const KK_FLOAT cutoff_0 = cf.c_chimes_3b_cutoff(tripidx,cf.c_pair_int_trip_map(type_idx,0),1) + skin;
+        if (distsq_ij >= cutoff_0*cutoff_0) continue;
+        const KK_FLOAT cutoff_1 = cf.c_chimes_3b_cutoff(tripidx,cf.c_pair_int_trip_map(type_idx,1),1) + skin;
+        if (distsq_ik >= cutoff_1*cutoff_1) continue;
+        const KK_FLOAT cutoff_2 = cf.c_chimes_3b_cutoff(tripidx,cf.c_pair_int_trip_map(type_idx,2),1) + skin;
+        if (distsq_jk >= cutoff_2*cutoff_2) continue;
+
+        if ((distsq_ij >= maxcut_4b_padded_sq) || (distsq_ik >= maxcut_4b_padded_sq) ||
+            (distsq_jk >= maxcut_4b_padded_sq)) continue;
+
+        // ComputeNeigh4Body
+        for (int wl = 0; wl < nword; wl++) {
+          uint64_t ml = mask4_i[wl];
+          if (wl == nword - 1) {
+            const int rem = jnum - (wl << 6);
+            if (rem < 64) ml &= ((uint64_t) 1 << rem) - 1;
+          }
+          while (ml) {
+            const int ll = (wl << 6) + __builtin_ctzll(ml);
+            ml &= ml - 1;
+
+            const int l = d_neighbors(i,ll) & NEIGHMASK;
+            const tagint ltag = tag[l];
+            if ((l == i) || (l == j) || (l == k)) continue;
+            if ((ltag < itag) || (ltag < jtag) || (ltag < ktag)) continue;
+
+            const KK_FLOAT distsq_il = get_distsq(i,l);
+            const KK_FLOAT distsq_jl = get_distsq(j,l);
+            if (distsq_jl >= maxcut_4b_padded_sq) continue;
+            const KK_FLOAT distsq_kl = get_distsq(k,l);
+            if (distsq_kl >= maxcut_4b_padded_sq) continue;
+
+            const int tl = d_chimes_type[type[l]-1];
+            const int idx = ti*natmtyps*natmtyps*natmtyps + tj*natmtyps*natmtyps + tk*natmtyps + tl;
+            const int quadidx = cf.c_atom_int_quad_map[idx];
+            if (quadidx < 0) continue;
+
+            const KK_FLOAT c0 = cf.c_chimes_4b_cutoff(quadidx,cf.c_pair_int_quad_map(idx,0),1) + skin;
+            if (distsq_ij >= c0*c0) continue;
+            const KK_FLOAT c1 = cf.c_chimes_4b_cutoff(quadidx,cf.c_pair_int_quad_map(idx,1),1) + skin;
+            if (distsq_ik >= c1*c1) continue;
+            const KK_FLOAT c2 = cf.c_chimes_4b_cutoff(quadidx,cf.c_pair_int_quad_map(idx,2),1) + skin;
+            if (distsq_il >= c2*c2) continue;
+            const KK_FLOAT c3 = cf.c_chimes_4b_cutoff(quadidx,cf.c_pair_int_quad_map(idx,3),1) + skin;
+            if (distsq_jk >= c3*c3) continue;
+            const KK_FLOAT c4 = cf.c_chimes_4b_cutoff(quadidx,cf.c_pair_int_quad_map(idx,4),1) + skin;
+            if (distsq_jl >= c4*c4) continue;
+            const KK_FLOAT c5 = cf.c_chimes_4b_cutoff(quadidx,cf.c_pair_int_quad_map(idx,5),1) + skin;
+            if (distsq_kl >= c5*c5) continue;
+
+            if (team4b_debug) Kokkos::atomic_add(&d_t4_stat(T4_ST_NQUAD), 1);
+            team4b_quad<NEIGHFLAG,EVFLAG>(i, j, k, l, ev);
+          }
+        }
+      }
+    }
+  }
+}
+
+/* ----------------------------------------------------------------------
+   Host: decide once per step whether the team path runs.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+void PairCHIMESKokkos<DeviceType>::team4b_select()
+{
+  using CF = chimesFFKokkos<DeviceType>;
+
+  if (team4b_mode < 0) {
+    const char *s = getenv("CHIMES_TEAM4B");
+    team4b_mode = s ? atoi(s) : 0;
+    const char *d = getenv("CHIMES_TEAM4B_DEBUG");
+    team4b_debug = d ? atoi(d) : 0;
+
+    const char *e;
+    t4_tsize[0] = ((e = getenv("CHIMES_T4_TS0"))) ? atoi(e) : 256;
+    t4_tsize[1] = 512;
+    t4_tsize[2] = 256;
+    t4_qcap = ((e = getenv("CHIMES_T4_QCAP"))) ? atoi(e) : 512;
+    if (t4_tsize[0] < 64) t4_tsize[0] = 64;
+    if (t4_tsize[0] > 256) t4_tsize[0] = 256;
+    t4_tsize[0] = (t4_tsize[0] / 64) * 64;
+    if (t4_qcap < 64) t4_qcap = 64;
+
+    // Entries per tier: the most that fit the shared memory a team may use
+    // (tier 0 a share that leaves room for t4_teams0 teams per CU, tier 1 the
+    // whole 64 KiB), less what Kokkos reserves (~8 bytes per thread).
+    const int nt = chimes_calculatorKK.natmtyps;
+    const int teams0 = ((e = getenv("CHIMES_T4_TEAMS0"))) ? atoi(e) : 2;
+    const int budget[2] = {65536 / MAX(teams0,1), 65536};
+    for (int t = 0; t < 2; t++) {
+      const PairCHIMEST4Layout base = pair_chimes_t4_layout(0, t4_qcap, t4_tsize[t], nt, CF::T4_NBUCKET);
+      const int reserve = 16 + 8 * t4_tsize[t] + 64;
+      const int avail = budget[t] - base.total - reserve;
+      t4_ecap[t] = MAX(avail / (T4_ESTR * (int) sizeof(KK_FLOAT)) - 1, 2 * T4_SCAP);
+    }
+    if ((e = getenv("CHIMES_T4_ECAP0"))) t4_ecap[0] = atoi(e);
+    t4_ecap[2] = T4_GCAP;
+    t4_split = (t4_ecap[0] + t4_ecap[1]) / 2;
+
+    if ((comm->me == 0) && team4b_mode)
+      utils::logmesg(lmp, "ChIMES/kk: 4-body owner-team kernel {} (entries {} / {} / {}, "
+                     "queue {}, team sizes {} / {} / {}){}\n",
+                     chimes_calculatorKK.team4b_ok ? "on" : "unavailable", t4_ecap[0], t4_ecap[1],
+                     t4_ecap[2], t4_qcap, t4_tsize[0], t4_tsize[1], t4_tsize[2],
+                     team4b_debug ? ", debug counts" : "");
+  }
+
+  t4_on = (team4b_mode != 0) && (chimes_calculatorKK.poly_orders[2] > 0) &&
+          chimes_calculatorKK.team4b_ok;
+}
+
+/* ----------------------------------------------------------------------
+   Host: launch the tiers and the Direct kernel for this step.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int NEIGHFLAG>
+void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
+{
+  using CF = chimesFFKokkos<DeviceType>;
+  typedef typename DeviceType::execution_space exec_space;
+
+  const int nlocal = atom->nlocal;
+  const int nt = chimes_calculatorKK.natmtyps;
+
+  // three lists of up to nlocal owners: tier 1 (two-ended), tier 2, Direct
+  if (t4_nlist < MAX(nlocal,1)) {
+    t4_nlist = MAX(nlocal,1);
+    d_t4_list = Kokkos::View<int*,DeviceType>("chimes:t4_list", 3 * (size_t) t4_nlist);
+  }
+  if (d_t4_stat.extent(0) < T4_ST_N)
+    d_t4_stat = Kokkos::View<int*,DeviceType>("chimes:t4_stat", T4_ST_N);
+  if (d_t4_clk.extent(0) < 32)
+    d_t4_clk = Kokkos::View<unsigned long long*,DeviceType>("chimes:t4_clk", 32);
+
+  // persistent teams: tier 1 one per CU (its layout takes the whole shared
+  // memory), tier 2 two per CU, each with its own slice of the global table
+  const int ncu = MAX(1, (int) (exec_space().concurrency() / 2048));
+  const int nteam1 = ncu;
+  const int nteam2 = 2 * ncu;
+  if (d_t4_gent.extent(0) < (size_t) nteam2 * T4_GCAP * T4_ESTR)
+    d_t4_gent = Kokkos::View<KK_FLOAT*,DeviceType>(
+        Kokkos::view_alloc("chimes:t4_gent", Kokkos::WithoutInitializing),
+        (size_t) nteam2 * T4_GCAP * T4_ESTR);
+
+  Kokkos::deep_copy(exec_space(), d_t4_stat, 0);
+  if (team4b_debug > 1) Kokkos::deep_copy(exec_space(), d_t4_clk, 0);
+
+  // Kokkos may allow fewer threads per team for the reducing (energy/virial)
+  // variants; the layout only shrinks with the team size, so clamping is safe.
+  int tsz[3] = {t4_tsize[0], t4_tsize[1], t4_tsize[2]};
+  if (evflag)
+    for (int t = 0; t < 3; t++) tsz[t] = MIN(tsz[t], 256);
+
+  size_t shmem[3];
+  for (int t = 0; t < 3; t++)
+    shmem[t] = (size_t) pair_chimes_t4_layout((t == 2) ? 0 : t4_ecap[t], t4_qcap, tsz[t], nt,
+                                              CF::T4_NBUCKET).total + 16;
+
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+  using B0 = Kokkos::LaunchBounds<256,2>;
+  using B1 = Kokkos::LaunchBounds<512,1>;
+  using B2 = Kokkos::LaunchBounds<256,1>;
+#else
+  using B0 = Kokkos::LaunchBounds<>;
+  using B1 = Kokkos::LaunchBounds<>;
+  using B2 = Kokkos::LaunchBounds<>;
+#endif
+
+  EV_FLOAT ev;
+
+  if (evflag) {
+    EV_FLOAT e0, e1, e2, e3;
+    Kokkos::parallel_reduce("CHIMESTeam4B_0",
+        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,1,0>,B0>(inum, tsz[0])
+        .set_scratch_size(0, Kokkos::PerTeam(shmem[0])), *this, e0);
+    Kokkos::parallel_reduce("CHIMESTeam4B_1",
+        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,1,1>,B1>(nteam1, tsz[1])
+        .set_scratch_size(0, Kokkos::PerTeam(shmem[1])), *this, e1);
+    Kokkos::parallel_reduce("CHIMESTeam4B_2",
+        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,1,2>,B2>(nteam2, tsz[2])
+        .set_scratch_size(0, Kokkos::PerTeam(shmem[2])), *this, e2);
+    Kokkos::parallel_reduce("CHIMESTeam4BDirect",
+        Kokkos::RangePolicy<DeviceType,TagPairCHIMESTeam4BDirect<NEIGHFLAG,1>>(0, T4_NDIRECT), *this, e3);
+    ev += e0;
+    ev += e1;
+    ev += e2;
+    ev += e3;
+  } else {
+    Kokkos::parallel_for("CHIMESTeam4B_0",
+        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,0,0>,B0>(inum, tsz[0])
+        .set_scratch_size(0, Kokkos::PerTeam(shmem[0])), *this);
+    Kokkos::parallel_for("CHIMESTeam4B_1",
+        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,0,1>,B1>(nteam1, tsz[1])
+        .set_scratch_size(0, Kokkos::PerTeam(shmem[1])), *this);
+    Kokkos::parallel_for("CHIMESTeam4B_2",
+        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,0,2>,B2>(nteam2, tsz[2])
+        .set_scratch_size(0, Kokkos::PerTeam(shmem[2])), *this);
+    Kokkos::parallel_for("CHIMESTeam4BDirect",
+        Kokkos::RangePolicy<DeviceType,TagPairCHIMESTeam4BDirect<NEIGHFLAG,0>>(0, T4_NDIRECT), *this);
+  }
+
+  ev_out = ev;
+
+  if (team4b_debug) {
+    auto h_stat = Kokkos::create_mirror_view_and_copy(LMPHostType(), d_t4_stat);
+    if (comm->me == 0)
+      utils::logmesg(lmp, "ChIMES/kk team4b step {}: quadruplets {} (flat build {}); owners by tier "
+                     "{} / {} / {}, direct {}; listed {}+{} / {}, fetched {} / {}; max slots {}, "
+                     "max pairs {}; {} CUs\n",
+                     update->ntimestep, h_stat(T4_ST_NQUAD), size_4mers, h_stat(T4_ST_NT0),
+                     h_stat(T4_ST_NT0+1), h_stat(T4_ST_NT0+2), h_stat(T4_ST_N3), h_stat(T4_ST_N1F),
+                     h_stat(T4_ST_N1B), h_stat(T4_ST_N2), h_stat(T4_ST_F1), h_stat(T4_ST_F2),
+                     h_stat(T4_ST_MAXNS), h_stat(T4_ST_MAXNP), ncu);
+    if (team4b_debug > 1) {
+      auto h_clk = Kokkos::create_mirror_view_and_copy(LMPHostType(), d_t4_clk);
+      std::string line = "ChIMES/kk team4b tier 0 cycles per owner (init A C D E Fq Feval G):";
+      for (int k = 0; k < 8; k++) line += fmt::format(" {:.0f}", (double) h_clk(k) / MAX(inum,1));
+      if (comm->me == 0) utils::logmesg(lmp, line + "\n");
+    }
+  }
+}
+
+}    // namespace LAMMPS_NS
