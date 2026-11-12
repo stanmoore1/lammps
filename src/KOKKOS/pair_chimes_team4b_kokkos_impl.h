@@ -134,6 +134,14 @@ int pair_chimes_t4_select(uint64_t m, int k)
   return pos;
 }
 
+// Keeps the compiler's scheduler from moving instructions across this point
+// (AMD GPUs only), used to hold loads ahead of the arithmetic they feed.
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+#define T4_SCHED_BARRIER() __builtin_amdgcn_sched_barrier(0)
+#else
+#define T4_SCHED_BARRIER() do {} while (0)
+#endif
+
 // Bits strictly above position u.
 KOKKOS_INLINE_FUNCTION
 uint64_t pair_chimes_t4_above(const int u)
@@ -732,8 +740,11 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
 
       // poly_4B_permuted, with each basis value read from shared memory at the
       // coefficient's power instead of selected from a register array.  Two
-      // coefficients per iteration, so their loads overlap; the sums still run
-      // in coefficient order.
+      // coefficients per iteration: the next pair's records are loaded first,
+      // then all twelve (T,T') reads of this pair are issued, then the
+      // arithmetic, so the waits overlap.  The sums still run in coefficient
+      // order.  On AMD GPUs a scheduling barrier keeps the compiler from moving
+      // the loads back next to their uses.
       KK_FLOAT E = 0.0, F0 = 0.0, F1 = 0.0, F2 = 0.0, F3 = 0.0, F4 = 0.0, F5 = 0.0;
 
       const char *const e0p = (const char *) b0;
@@ -743,20 +754,30 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
       const char *const e4p = (const char *) b4;
       const char *const e5p = (const char *) b5;
 
-      auto term = [&](const KK_FLOAT coeff, const unsigned int wa, const unsigned int wb) {
+      struct Basis6 { KK_FLOAT t[6], d[6]; };
+
+      auto fetch = [&](const unsigned int wa, const unsigned int wb, Basis6 &v) {
         const KK_FLOAT *const q0 = (const KK_FLOAT *) (e0p + (wa & 255u));
         const KK_FLOAT *const q1 = (const KK_FLOAT *) (e1p + ((wa >> 8) & 255u));
         const KK_FLOAT *const q2 = (const KK_FLOAT *) (e2p + ((wa >> 16) & 255u));
         const KK_FLOAT *const qq3 = (const KK_FLOAT *) (e3p + (wa >> 24));
         const KK_FLOAT *const qq4 = (const KK_FLOAT *) (e4p + (wb & 255u));
         const KK_FLOAT *const qq5 = (const KK_FLOAT *) (e5p + ((wb >> 8) & 255u));
+        v.t[0] = q0[0]; v.d[0] = q0[1];
+        v.t[1] = q1[0]; v.d[1] = q1[1];
+        v.t[2] = q2[0]; v.d[2] = q2[1];
+        v.t[3] = qq3[0]; v.d[3] = qq3[1];
+        v.t[4] = qq4[0]; v.d[4] = qq4[1];
+        v.t[5] = qq5[0]; v.d[5] = qq5[1];
+      };
 
-        const KK_FLOAT t0 = q0[0], d0 = q0[1];
-        const KK_FLOAT t1 = q1[0], d1 = q1[1];
-        const KK_FLOAT t2 = q2[0], d2 = q2[1];
-        const KK_FLOAT t3 = qq3[0], d3 = qq3[1];
-        const KK_FLOAT t4 = qq4[0], d4 = qq4[1];
-        const KK_FLOAT t5 = qq5[0], d5 = qq5[1];
+      auto term = [&](const KK_FLOAT coeff, const Basis6 &v) {
+        const KK_FLOAT t0 = v.t[0], d0 = v.d[0];
+        const KK_FLOAT t1 = v.t[1], d1 = v.d[1];
+        const KK_FLOAT t2 = v.t[2], d2 = v.d[2];
+        const KK_FLOAT t3 = v.t[3], d3 = v.d[3];
+        const KK_FLOAT t4 = v.t[4], d4 = v.d[4];
+        const KK_FLOAT t5 = v.t[5], d5 = v.d[5];
 
         const KK_FLOAT t012 = t0 * t1 * t2;
         const KK_FLOAT t34 = t3 * t4;
@@ -775,16 +796,28 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
       const int c0 = qbeg[q3];
       const int c1 = qend[q3];
 
-      int cc = c0;
-      for (; cc + 1 < c1; cc += 2) {
-        const typename CF::Team4BRec ra = cf.d_t4_rec(cc);
-        const typename CF::Team4BRec rb = cf.d_t4_rec(cc + 1);
-        term(ra.c, ra.off_a, ra.off_b);
-        term(rb.c, rb.off_a, rb.off_b);
-      }
-      if (cc < c1) {
-        const typename CF::Team4BRec ra = cf.d_t4_rec(cc);
-        term(ra.c, ra.off_a, ra.off_b);
+      if (c0 < c1) {
+        typename CF::Team4BRec r0 = cf.d_t4_rec(c0);
+        typename CF::Team4BRec r1 = cf.d_t4_rec((c0 + 1 < c1) ? c0 + 1 : c0);
+
+        for (int cc = c0; cc < c1; cc += 2) {
+          const int n0 = (cc + 2 < c1) ? cc + 2 : c1 - 1;
+          const int n1 = (cc + 3 < c1) ? cc + 3 : c1 - 1;
+          const typename CF::Team4BRec p0 = cf.d_t4_rec(n0);
+          const typename CF::Team4BRec p1 = cf.d_t4_rec(n1);
+          T4_SCHED_BARRIER();
+
+          Basis6 v0, v1;
+          fetch(r0.off_a, r0.off_b, v0);
+          fetch(r1.off_a, r1.off_b, v1);
+          T4_SCHED_BARRIER();
+
+          term(r0.c, v0);
+          if (cc + 1 < c1) term(r1.c, v1);
+
+          r0 = p0;
+          r1 = p1;
+        }
       }
 
       const KK_FLOAT poly = E;
