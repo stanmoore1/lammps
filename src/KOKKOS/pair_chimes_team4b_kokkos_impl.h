@@ -88,7 +88,7 @@ static constexpr int T4_VV_E = 3 * T4_SCAP + 4;    // flush region: energy parti
 enum { T4_MI_NS = 0, T4_MI_NP, T4_MI_NC, T4_MI_M, T4_MI_QN, T4_MI_NB, T4_MI_FETCH };
 enum { T4_MU_LIVE = 0, T4_MU_J };
 enum { T4_ST_N1F = 0, T4_ST_N1B, T4_ST_N2, T4_ST_N3, T4_ST_F1, T4_ST_F2, T4_ST_NM, T4_ST_FM,
-       T4_ST_NQUAD, T4_ST_MAXNS, T4_ST_MAXNP, T4_ST_NT0, T4_ST_NU = T4_ST_NT0 + 4,
+       T4_ST_MAXNS, T4_ST_MAXNP, T4_ST_NT0, T4_ST_NU = T4_ST_NT0 + 4,
        T4_ST_N = T4_ST_NU + 4 * T4_UMAX };
 
 // Shared-memory layout of one team, byte offsets.  Every region starts on a
@@ -1174,7 +1174,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
       a_f(i,0) += fi0;
       a_f(i,1) += fi1;
       a_f(i,2) += fi2;
-      if (team4b_debug) Kokkos::atomic_add(&d_t4_stat(T4_ST_NQUAD), mi[T4_MI_NB]);
+      if (team4b_debug) Kokkos::atomic_add(&d_t4_nquad(), (unsigned long long) mi[T4_MI_NB]);
       if constexpr (EVFLAG == 2) {
         const KK_ACC_FLOAT *const ew = (const KK_ACC_FLOAT *) (vv + T4_VV_E);
         KK_ACC_FLOAT e = 0.0;
@@ -1198,7 +1198,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
     a_f(i,0) += vv[3*T4_SCAP+0];
     a_f(i,1) += vv[3*T4_SCAP+1];
     a_f(i,2) += vv[3*T4_SCAP+2];
-    if (team4b_debug) Kokkos::atomic_add(&d_t4_stat(T4_ST_NQUAD), mi[T4_MI_NB]);
+    if (team4b_debug) Kokkos::atomic_add(&d_t4_nquad(), (unsigned long long) mi[T4_MI_NB]);
     if constexpr (EVFLAG == 2) d_t4_epart(i) = eown;
   }
 #endif
@@ -1401,7 +1401,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam4BDirect<NEIGHFL
             const KK_FLOAT c5 = cf.c_chimes_4b_cutoff(quadidx,cf.c_pair_int_quad_map(idx,5),1) + skin;
             if (distsq_kl >= c5*c5) continue;
 
-            if (team4b_debug) Kokkos::atomic_add(&d_t4_stat(T4_ST_NQUAD), 1);
+            if (team4b_debug) Kokkos::atomic_add(&d_t4_nquad(), 1ULL);
             team4b_quad<NEIGHFLAG,EVFLAG>(i, j, k, l, ev);
           }
         }
@@ -1543,6 +1543,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
         (size_t) nteam2 * T4_GCAP * T4_ESTR);
 
   Kokkos::deep_copy(exec_space(), d_t4_stat, 0);
+  if (team4b_debug) Kokkos::deep_copy(exec_space(), d_t4_nquad, 0ULL);
   if (team4b_debug > 1) Kokkos::deep_copy(exec_space(), d_t4_clk, 0);
 
   // Steps that need the global energy alone (most thermo steps: the virial
@@ -1654,11 +1655,12 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
 
   if (team4b_debug) {
     auto h_stat = Kokkos::create_mirror_view_and_copy(LMPHostType(), d_t4_stat);
+    auto h_nquad = Kokkos::create_mirror_view_and_copy(LMPHostType(), d_t4_nquad);
     if (comm->me == 0)
       utils::logmesg(lmp, "ChIMES/kk team4b step {}: quadruplets {} (flat build {}); owners by tier "
                      "(0 / middle / 1 / 2) {} / {} / {} / {}, direct {}; listed {} / {}+{} / {}, "
                      "fetched {} / {} / {}; max slots {}, max pairs {}; {} CUs\n",
-                     update->ntimestep, h_stat(T4_ST_NQUAD), size_4mers, h_stat(T4_ST_NT0),
+                     update->ntimestep, h_nquad(), size_4mers, h_stat(T4_ST_NT0),
                      h_stat(T4_ST_NT0+T4_TMID), h_stat(T4_ST_NT0+1), h_stat(T4_ST_NT0+2),
                      h_stat(T4_ST_N3), h_stat(T4_ST_NM), h_stat(T4_ST_N1F), h_stat(T4_ST_N1B),
                      h_stat(T4_ST_N2), h_stat(T4_ST_FM), h_stat(T4_ST_F1), h_stat(T4_ST_F2),

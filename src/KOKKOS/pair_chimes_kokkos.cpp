@@ -100,7 +100,8 @@ PairCHIMESKokkos<DeviceType>::PairCHIMESKokkos(LAMMPS *lmp) : PairCHIMES(lmp)
   if (team3b_cap < 0) team3b_cap = 0;
   if (team3b_cap > 1024) team3b_cap = 1024;
 
-  d_t3_ntrip = typename AT::t_int_scalar("pair:t3_ntrip");
+  d_t3_ntrip = Kokkos::View<unsigned long long,DeviceType>("pair:t3_ntrip");
+  d_t4_nquad = Kokkos::View<unsigned long long,DeviceType>("pair:t4_nquad");
   d_t3_cnt = Kokkos::View<int[2][2],DeviceType>("pair:t3_cnt");
   h_t3_maxns = Kokkos::View<int,Kokkos::SharedHostPinnedSpace>("pair:t3_maxns");
   t3_clean[0] = t3_clean[1] = true;
@@ -1413,7 +1414,7 @@ void PairCHIMESKokkos<DeviceType>::sort_mers_by_type(int nmers)
   // Too few underfills the device.  Targeting 2048/1024/512/256/128 teams
   // measured 2.592/2.538/2.536/2.553/2.588 s; 512-1024 is the flat part, and
   // 1024 keeps more parallelism for problems smaller than this benchmark.
-  dsort_chunk = MAX(4096, (nmers + 1023) / 1024);
+  dsort_chunk = MAX(4096, (int) (((bigint) nmers + 1023) / 1024));
   const int nteam = (nmers + dsort_chunk - 1) / dsort_chunk;
 
   if ((int) d_sort_key.extent(0) < nmers)
@@ -2120,7 +2121,7 @@ void PairCHIMESKokkos<DeviceType>::host_3body_chunk(const int chunk, EV_FLOAT &e
     int i = 0, j = 0, k = 0;
 
     if (ii < hi) {
-      const int *mer = &neighborlist_3mers[3 * ii];
+      const int *mer = &neighborlist_3mers[(size_t) 3 * ii];
 
       i = mer[0];
       j = mer[1];
@@ -2261,7 +2262,7 @@ void PairCHIMESKokkos<DeviceType>::host_4body_chunk(const int chunk, EV_FLOAT &e
     int i = 0, j = 0, k = 0, l = 0;
 
     if (ii < hi) {
-      const int *mer = &neighborlist_4mers[4 * ii];
+      const int *mer = &neighborlist_4mers[(size_t) 4 * ii];
 
       i = mer[0];
       j = mer[1];
@@ -4109,7 +4110,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     }
   });
 
-  if (team3b_check && (rank == 0)) Kokkos::atomic_add(&d_t3_ntrip(), ntrip);
+  if (team3b_check && (rank == 0)) Kokkos::atomic_add(&d_t3_ntrip(), (unsigned long long) ntrip);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -4225,7 +4226,8 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3BOverflow<NEIGH
       }
     }, ntrip);
 
-    if (team3b_check && (team.team_rank() == 0)) Kokkos::atomic_add(&d_t3_ntrip(), ntrip);
+    if (team3b_check && (team.team_rank() == 0))
+      Kokkos::atomic_add(&d_t3_ntrip(), (unsigned long long) ntrip);
   }
 }
 
@@ -4416,7 +4418,7 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
     // when there was none (or it ran for the other parity) clear them here.
     if (!t3_clean[par])
       Kokkos::deep_copy(Kokkos::subview(d_t3_cnt, par, Kokkos::ALL), 0);
-    if (team3b_check) Kokkos::deep_copy(d_t3_ntrip, 0);
+    if (team3b_check) Kokkos::deep_copy(d_t3_ntrip, 0ULL);
 
     const size_t shmem = team3b_shmem(t3_cap, t3_eatom, t3_vatom);
 

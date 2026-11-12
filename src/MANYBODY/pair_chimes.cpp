@@ -563,6 +563,12 @@ void PairCHIMES::build_mb_neighlists()
   for (int ii = 0; ii < nl_inum; ii++)    // Loop over real atoms (ai)
     mb_clusters_for_atom(nl_ilist[ii], ctx, mb_scratch, neighborlist_3mers, neighborlist_4mers);
 
+  // The clusters are counted and indexed with 32-bit integers.
+  if ((neighborlist_3mers.size() / 3 > (size_t) MAXSMALLINT) ||
+      (neighborlist_4mers.size() / 4 > (size_t) MAXSMALLINT))
+    error->one(FLERR, "Pair style chimesFF: too many clusters on one processor; use more "
+               "processors");
+
   n_3mers = neighborlist_3mers.size() / 3;
   n_4mers = neighborlist_4mers.size() / 4;
 
@@ -848,7 +854,7 @@ void PairCHIMES::compute(int eflag, int vflag)
       const chimesSlotConst *sc3 = nullptr;
 
       if (ii < n_3mers) {
-        const int *mer = &neighborlist_3mers[3 * ii];
+        const int *mer = &neighborlist_3mers[(size_t) 3 * ii];
         i = mer[0];
         j = mer[1];
         k = mer[2];
@@ -993,7 +999,7 @@ void PairCHIMES::compute(int eflag, int vflag)
       int this_type = -1;
 
       if (ii < n_4mers) {
-        const int *mer = &neighborlist_4mers[4 * ii];
+        const int *mer = &neighborlist_4mers[(size_t) 4 * ii];
         i = mer[0];
         j = mer[1];
         k = mer[2];

@@ -578,6 +578,7 @@ class PairCHIMESKokkos : public PairCHIMES
   int t4_lanes = 4;                             // most lanes sharing one unit
   Kokkos::View<int*,DeviceType> d_t4_list;
   Kokkos::View<int*,DeviceType> d_t4_stat;
+  Kokkos::View<unsigned long long,DeviceType> d_t4_nquad;    // debug: quadruplets evaluated
   Kokkos::View<unsigned long long*,DeviceType> d_t4_clk;
   Kokkos::View<KK_FLOAT*,DeviceType> d_t4_gent;
   Kokkos::View<KK_ACC_FLOAT*,DeviceType> d_t4_epart;
@@ -592,7 +593,7 @@ class PairCHIMESKokkos : public PairCHIMES
   int t3_do2b = 0;              // the team kernel also evaluates the 2-body term
   bool t3_clean[2];
   typename AT::t_int_1d d_t3_over;              // owners that did not fit
-  typename AT::t_int_scalar d_t3_ntrip;
+  Kokkos::View<unsigned long long,DeviceType> d_t3_ntrip;
   Kokkos::View<double*,DeviceType> d_t3_epart;  // per-owner energy, energy-only steps
 
   // Per-step counters, double buffered by step parity so that no launch is
