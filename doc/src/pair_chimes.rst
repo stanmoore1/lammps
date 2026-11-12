@@ -254,8 +254,9 @@ their first line, as the files in the potentials folder do.
 The neighbor list cutoff is set by the 2-body outer cutoffs.  The 3-body
 cutoffs therefore must not be larger than the 2-body cutoffs, and the
 4-body cutoffs must not be larger than the 3-body cutoffs; LAMMPS prints
-a warning to remind of this.  The *chimesFF/kk* style stops with an
-error if a 3-body cutoff is larger than the largest 2-body cutoff.
+a warning to remind of this.  When running on GPUs, the *chimesFF/kk*
+style stops with an error if the largest 3-body cutoff is larger than
+the largest 2-body cutoff.
 
 The interaction of an atom with its own periodic images is not
 included, so the periodic box must be longer than the largest 2-body
