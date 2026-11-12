@@ -488,6 +488,13 @@ class PairCHIMESKokkos : public PairCHIMES
   typename AT::t_tagint_1d tag;
   typename AT::t_int_1d_randomread type;
 
+  // Cluster ownership keys (see order_keys()).  The kernels use `tag` only to
+  // order atoms, so on the device it points at d_okey unless okey_mode is 0.
+  typename AT::t_tagint_1d d_okey;
+  int okey_mode = 1;            // CHIMES_OKEY: 0 = order atoms by their raw IDs
+  int okey_valid = 0, okey_built = 0;
+  void order_keys();
+
   typedef Kokkos::DualView<KK_FLOAT**, DeviceType> tdual_fparams;
   tdual_fparams k_cutsq, k_scale;
   typedef Kokkos::View<KK_FLOAT**, DeviceType> t_fparams;

@@ -42,6 +42,7 @@
 //#include <iostream>
 //#include <sstream>
 #include <cstring>
+#include <type_traits>
 
 using namespace LAMMPS_NS;
 
@@ -90,6 +91,7 @@ PairCHIMESKokkos<DeviceType>::PairCHIMESKokkos(LAMMPS *lmp) : PairCHIMES(lmp)
   if (const char *s = getenv("CHIMES_TEAM3B_T")) team3b_tsize = atoi(s);
   if (const char *s = getenv("CHIMES_TEAM3B_CAP")) team3b_cap = atoi(s);
   if (const char *s = getenv("CHIMES_TEAM3B_CHECK")) team3b_check = atoi(s);
+  if (const char *s = getenv("CHIMES_OKEY")) okey_mode = atoi(s);
 
   if ((team3b_tsize < 64) || (team3b_tsize % 64)) team3b_tsize = 128;
   if (team3b_cap < 0) team3b_cap = 0;
@@ -2339,6 +2341,7 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   f = atomKK->k_f.view<DeviceType>();
   type = atomKK->k_type.view<DeviceType>();
   tag = atomKK->k_tag.view<DeviceType>();
+  if (okey_mode) order_keys();
 
   // Set up vars controlling if energy/pressure (virial) contributions are computed
 
@@ -4209,6 +4212,77 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
 
     t3_parity ^= 1;
   }
+}
+
+/* ----------------------------------------------------------------------
+   Cluster ownership keys.  Each kernel evaluates a cluster from the atom of it
+   that compares lowest by `tag`, and compares tags for nothing else, so any
+   one-to-one key per atom ID selects the same clusters, each exactly once.
+   The key here orders atoms first by ChIMES type, then by a scrambled ID:
+
+   - The raw IDs of a replicated or lattice-built system grow with position,
+     so across a subdomain face the side with the lower IDs owned every
+     crossing cluster.  On TATB with a 1x2x2 grid that left rank 0 with 24%
+     more pair-kernel time than rank 3 (2236 vs 1807 us/step), and every rank
+     waited for it.  The scramble splits the crossing clusters evenly.
+   - Letting the lowest type own its clusters makes the team kernels' owners
+     more uniform: TATB pair kernels take 6% less time on one GPU (ChIMES type
+     order C, H, N, O; reversed order gains 4%, a full scramble loses 7%).
+   - The scramble permutes blocks of 512 consecutive IDs and keeps the order
+     inside a block, so short-range ID order (molecules, lattice rows) is kept
+     for systems where it is what makes the raw-ID owners efficient; a full
+     scramble of the IDs gains another 0.8% on TATB but could lose that.
+
+   IDs and ghost atoms change only on reneighboring, so the keys are rebuilt
+   then.  They need the type bits free at the top of a tagint; with larger IDs
+   every rank falls back to the raw IDs.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+void PairCHIMESKokkos<DeviceType>::order_keys()
+{
+  if (okey_built && (neighbor->ago != 0)) {
+    if (okey_valid) tag = d_okey;
+    return;
+  }
+
+  const int nall = atom->nlocal + atom->nghost;
+  if ((int) d_okey.extent(0) < nall)
+    d_okey = typename AT::t_tagint_1d(Kokkos::view_alloc("chimes:okey", Kokkos::WithoutInitializing), nall);
+
+  using U = typename std::make_unsigned<tagint>::type;
+  constexpr int B = 8 * (int) sizeof(tagint) - 1;      // value bits of a tagint
+  constexpr int SH = 9;                                // 512 IDs per block
+  int tb = 0;
+  while ((1 << tb) < chimes_calculatorKK.natmtyps) tb++;
+  const int w = B - tb;                                // bits left for the ID
+
+  auto d_tag = atomKK->k_tag.view<DeviceType>();
+  auto d_type = type;
+  auto d_ctype = d_chimes_type;
+  auto d_key = d_okey;
+  tagint maxtag = 0;
+  Kokkos::parallel_reduce("CHIMESOrderKeys", Kokkos::RangePolicy<typename DeviceType::execution_space>(0, nall),
+    KOKKOS_LAMBDA(const int i, tagint &m) {
+      // multiply / xor-shift / multiply / xor-shift: each a bijection on [0, 2^n)
+      const int n = w - SH;
+      const U mask = (((U) 1) << n) - 1;
+      const U t = (U) d_tag(i);
+      U b = t >> SH;
+      b = (b * (U) 0x9E3779B97F4A7C15ULL) & mask;
+      b ^= b >> (n / 2);
+      b = (b * (U) 0xBF58476D1CE4E5B9ULL) & mask;
+      b ^= b >> (n / 2 + 1);
+      const int ct = d_ctype[d_type[i]-1];
+      const U k = (((U) (ct > 0 ? ct : 0)) << w) | (b << SH) | (t & ((((U) 1) << SH) - 1));
+      d_key(i) = (tagint) k;
+      if (d_tag(i) > m) m = d_tag(i);
+    }, Kokkos::Max<tagint>(maxtag));
+
+  MPI_Allreduce(MPI_IN_PLACE, &maxtag, 1, MPI_LMP_TAGINT, MPI_MAX, world);
+  okey_valid = ((w >= B) || (maxtag < (((tagint) 1) << w))) ? 1 : 0;
+  okey_built = 1;
+  if (okey_valid) tag = d_okey;
 }
 
 /* ----------------------------------------------------------------------
