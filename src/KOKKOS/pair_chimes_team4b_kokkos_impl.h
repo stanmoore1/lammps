@@ -36,7 +36,9 @@
    The quadruplet set is the flat build's exactly: every predicate of
    neigh_2B_item, ComputeNeigh3Body and ComputeNeigh4Body is applied to the
    same squared distances.  Per quadruplet the arithmetic is compute_4B's,
-   expression for expression; only the order forces are summed in changes.
+   expression for expression, except that each pair's 1/r is formed once, in
+   its entry, and the force scalars multiply by it where compute_4B divides by
+   r; otherwise only the order forces are summed in changes.
 
    Shared memory per team bounds the slots and pairs an owner may have, and
    owners vary ~5x, so there are three tiers, each correct for any owner it
@@ -57,7 +59,7 @@ namespace LAMMPS_NS {
 
 static constexpr int T4_SCAP = 64;    // slots per owner: one 64-bit adjacency word each
 static constexpr int T4_UMAX = 3;     // most quadruplets per queued unit (2-bit count)
-static constexpr int T4_ESTR = 10;    // doubles per entry: (T,T') x 3, fc, fcd, r, A
+static constexpr int T4_ESTR = 10;    // doubles per entry: (T,T') x 3, fc, fcd, 1/r, A
 static constexpr int T4_NMI = 16;     // shared integer counters
 static constexpr int T4_NDIRECT = 240 * 256;    // Direct kernel threads
 static constexpr int T4_GCAP = T4_SCAP + T4_SCAP * (T4_SCAP - 1) / 2;   // tier 2 entries
@@ -321,7 +323,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
   constexpr int NBKT = CF::T4_NBUCKET;
   constexpr int ES = T4_ESTR;
   constexpr int EO_FC = 2 * NB;       // fc, fcd
-  constexpr int EO_R = 2 * NB + 2;    // r
+  constexpr int EO_R = 2 * NB + 2;    // 1/r
   constexpr int EO_A = 2 * NB + 3;    // force scalar accumulator
 
   const auto v_f = ScatterViewHelper<NeedDup_v<NEIGHFLAG,DeviceType>,decltype(dup_f),decltype(ndup_f)>::get(dup_f,ndup_f);
@@ -481,7 +483,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
       }
       e[EO_FC] = fc;
       e[EO_FC+1] = fcd;
-      e[EO_R] = r;
+      e[EO_R] = 1.0 / r;
       e[EO_A] = 0.0;
 
       const uint64_t bit = 1ull << s;
@@ -632,7 +634,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
     }
     e[EO_FC] = fc;
     e[EO_FC+1] = fcd;
-    e[EO_R] = r;
+    e[EO_R] = 1.0 / r;
     e[EO_A] = 0.0;
   }
 
@@ -995,13 +997,13 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
         KK_FLOAT dpoly_dx[6];
         for (int p = 0; p < 6; p++) dpoly_dx[p] = Fq[j][p];
 
-        KK_FLOAT fcut[6], fcutderiv[6], dx[6];
-        fcut[0] = b0[EO_FC]; fcutderiv[0] = b0[EO_FC+1]; dx[0] = b0[EO_R];
-        fcut[1] = b1[EO_FC]; fcutderiv[1] = b1[EO_FC+1]; dx[1] = b1[EO_R];
-        fcut[2] = b2[EO_FC]; fcutderiv[2] = b2[EO_FC+1]; dx[2] = b2[EO_R];
-        fcut[3] = b3[EO_FC]; fcutderiv[3] = b3[EO_FC+1]; dx[3] = b3[EO_R];
-        fcut[4] = b4[EO_FC]; fcutderiv[4] = b4[EO_FC+1]; dx[4] = b4[EO_R];
-        fcut[5] = b5[EO_FC]; fcutderiv[5] = b5[EO_FC+1]; dx[5] = b5[EO_R];
+        KK_FLOAT fcut[6], fcutderiv[6], rinv[6];
+        fcut[0] = b0[EO_FC]; fcutderiv[0] = b0[EO_FC+1]; rinv[0] = b0[EO_R];
+        fcut[1] = b1[EO_FC]; fcutderiv[1] = b1[EO_FC+1]; rinv[1] = b1[EO_R];
+        fcut[2] = b2[EO_FC]; fcutderiv[2] = b2[EO_FC+1]; rinv[2] = b2[EO_R];
+        fcut[3] = b3[EO_FC]; fcutderiv[3] = b3[EO_FC+1]; rinv[3] = b3[EO_R];
+        fcut[4] = b4[EO_FC]; fcutderiv[4] = b4[EO_FC+1]; rinv[4] = b4[EO_R];
+        fcut[5] = b5[EO_FC]; fcutderiv[5] = b5[EO_FC+1]; rinv[5] = b5[EO_R];
 
         const KK_FLOAT fcut_all = fcut[0] * fcut[1] * fcut[2] * fcut[3] * fcut[4] * fcut[5];
 
@@ -1015,7 +1017,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
 
         KK_FLOAT force_scalar[6];
         for (int p = 0; p < 6; p++)
-          force_scalar[p] = (fcut_all * dpoly_dx[p] + fcutderiv[p] * fcut_5[p] * poly) / dx[p];
+          force_scalar[p] = (fcut_all * dpoly_dx[p] + fcutderiv[p] * fcut_5[p] * poly) * rinv[p];
 
         Kokkos::atomic_add(const_cast<KK_FLOAT *>(b0 + EO_A), force_scalar[0]);
         Kokkos::atomic_add(const_cast<KK_FLOAT *>(b1 + EO_A), force_scalar[1]);
