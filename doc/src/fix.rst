@@ -382,11 +382,15 @@ accelerated styles exist.
 * :doc:`qeq/dynamic <fix_qeq>` - charge equilibration via dynamic method
 * :doc:`qeq/fire <fix_qeq>` - charge equilibration via FIRE minimizer
 * :doc:`qeq/point <fix_qeq>` - charge equilibration via point method
+* :doc:`qeq/point/xlmd <fix_qeq>` - charge equilibration via point method with extended-Lagrangian propagation
 * :doc:`qeq/reaxff <fix_qeq_reaxff>` - charge equilibration for ReaxFF potential
 * :doc:`qeq/rel/reaxff <fix_qeq_rel_reaxff>` - charge equilibration for ReaxFF potential with alternate efield implementation
 * :doc:`qeq/shielded <fix_qeq>` - charge equilibration via shielded method
+* :doc:`qeq/shielded/xlmd <fix_qeq>` - charge equilibration via shielded method with extended-Lagrangian propagation
 * :doc:`qeq/slater <fix_qeq>` - charge equilibration via Slater method
+* :doc:`qeq/slater/xlmd <fix_qeq>` - charge equilibration via Slater method with extended-Lagrangian propagation
 * :doc:`qmmm <fix_qmmm>` - functionality to enable a quantum mechanics/molecular mechanics coupling
+* :doc:`qmmm/xtb <fix_qmmm_xtb>` - self-consistent GFN-xTB QM/MM with periodic PPPM electrostatics
 * :doc:`qtb <fix_qtb>` - implement quantum thermal bath scheme
 * :doc:`qtpie/reaxff <fix_qtpie_reaxff>` - apply QTPIE charge equilibration
 * :doc:`rattle <fix_shake>` - RATTLE constraints on bonds and/or angles
@@ -438,6 +442,7 @@ accelerated styles exist.
 * :doc:`store/state <fix_store_state>` - store attributes for each atom
 * :doc:`surface/global <fix_surface_global>` - global granular surface model, each proc has copy
 * :doc:`surface/local <fix_surface_local>` - local granular surface model, distributed across procs
+* :doc:`symmetry <fix_symmetry>` - constrain MD to obey a chosen crystallographic space-group symmetry
 * :doc:`tdpd/source <fix_dpd_source>` - add external concentration source
 * :doc:`temp/berendsen <fix_temp_berendsen>` - temperature control by Berendsen thermostat
 * :doc:`temp/csld <fix_temp_csvr>` - canonical sampling thermostat with Langevin dynamics

@@ -80,7 +80,7 @@ FixRigid::FixRigid(LAMMPS *lmp, int narg, char **arg) :
   orient = nullptr;
   dorient = nullptr;
   FixRigid::grow_arrays(atom->nmax);
-  atom->add_callback(Atom::GROW);
+  atom->add_callback(this, Atom::GROW);
 
   // parse args for rigid body specification
   // set nbody and body[i] for each atom
@@ -637,7 +637,7 @@ FixRigid::~FixRigid()
 {
   // unregister callbacks to this fix from Atom class
 
-  if (modify->get_fix_by_id(id)) atom->delete_callback(id,Atom::GROW);
+  if (modify->get_fix_by_id(id)) atom->delete_callback(this, Atom::GROW);
 
   delete random;
   delete[] inpfile;
@@ -732,7 +732,7 @@ void FixRigid::init()
   //   and gravity is not applied correctly
 
   if (inpfile && !id_gravity) {
-    if (modify->get_fix_by_style("^gravity").size() > 0)
+    if (!modify->get_fix_by_style("^gravity").empty())
       if (comm->me == 0)
         error->warning(FLERR,"Gravity may not be correctly applied to rigid "
                        "bodies if they consist of overlapped particles");
@@ -1220,7 +1220,7 @@ bigint FixRigid::dof(int tgroup)
     if (body[i] >= 0 && mask[i] & tgroupbit) {
       // do not count point particles or point dipoles as extended particles
       // a spheroid dipole will be counted as extended
-      if (extended && (eflags[i] & ~(POINT | DIPOLE))) mcount[body[i]]++;
+      if (extended && (eflags[i] & ~(POINT | DIPOLE | TORQUE))) mcount[body[i]]++;
       else ncount[body[i]]++;
     }
 
@@ -1704,9 +1704,13 @@ void FixRigid::setup_bodies_static()
       } else eflags[i] |= POINT;
 
       // set DIPOLE if atom->mu and mu[3] > 0.0
+      // point dipoles also need TORQUE so the torque
+      // from dipole interactions acts on the body
 
-      if (atom->mu_flag && mu[i][3] > 0.0)
+      if (atom->mu_flag && mu[i][3] > 0.0) {
         eflags[i] |= DIPOLE;
+        if (atom->torque_flag) eflags[i] |= TORQUE;
+      }
     }
   }
 
@@ -2619,6 +2623,8 @@ void FixRigid::reset_dt()
 
 void FixRigid::zero_momentum()
 {
+  setup_bodies_early();
+
   for (int ibody = 0; ibody < nbody; ibody++)
     vcm[ibody][0] = vcm[ibody][1] = vcm[ibody][2] = 0.0;
 
@@ -2633,6 +2639,8 @@ void FixRigid::zero_momentum()
 
 void FixRigid::zero_rotation()
 {
+  setup_bodies_early();
+
   for (int ibody = 0; ibody < nbody; ibody++) {
     angmom[ibody][0] = angmom[ibody][1] = angmom[ibody][2] = 0.0;
     omega[ibody][0] = omega[ibody][1] = omega[ibody][2] = 0.0;
@@ -2640,6 +2648,30 @@ void FixRigid::zero_rotation()
 
   evflag = 0;
   set_v();
+}
+
+/* ----------------------------------------------------------------------
+   initialize rigid bodies from current atom info, if not yet done by a run
+   needed when body properties are used before the first run,
+     e.g. by the velocity command with the rigid keyword
+------------------------------------------------------------------------- */
+
+void FixRigid::setup_bodies_early()
+{
+  if (setupflag) return;
+
+  triclinic = domain->triclinic;
+  avec_ellipsoid = dynamic_cast<AtomVecEllipsoid *>(atom->style_match("ellipsoid"));
+  avec_line = dynamic_cast<AtomVecLine *>(atom->style_match("line"));
+  avec_tri = dynamic_cast<AtomVecTri *>(atom->style_match("tri"));
+
+  setup_bodies_static();
+  if (!inpfile) setup_bodies_dynamic();
+  setupflag = 1;
+
+  for (int ibody = 0; ibody < nbody; ibody++)
+    MathExtra::angmom_to_omega(angmom[ibody],ex_space[ibody],ey_space[ibody],
+                               ez_space[ibody],inertia[ibody],omega[ibody]);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -2656,12 +2688,8 @@ int FixRigid::modify_param(int narg, char **arg)
     // must do here and not in init,
     // since modify.cpp::init() uses fix masks before calling fix::init()
 
-    for (int i = 0; i < modify->nfix; i++)
-      if (strcmp(modify->fix[i]->id,id) == 0) {
-        if (earlyflag) modify->fmask[i] |= POST_FORCE;
-        else if (!langflag) modify->fmask[i] &= ~POST_FORCE;
-        break;
-      }
+    if (earlyflag) modify->set_fix_mask(this, POST_FORCE);
+    else if (!langflag) modify->clear_fix_mask(this, POST_FORCE);
     return 2;
   }
 

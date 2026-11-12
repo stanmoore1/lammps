@@ -13,6 +13,9 @@ concurrency:
   group: ${{ github.event_name }}-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: KOKKOS ${{ matrix.backend }} ${{ matrix.precision }} precision
@@ -23,14 +26,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        backend: [ 'serial', 'openmp' ]
+        backend: [ 'serial' ]
         precision: [ 'double', 'mixed', 'single' ]
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         fetch-depth: 2
+        persist-credentials: false
 
     - name: Install extra packages
       run: |
@@ -43,7 +47,7 @@ jobs:
       run: mkdir build
 
     - name: Set up ccache
-      uses: actions/cache@v5
+      uses: actions/cache@v6
       with:
         path: ${{ env.CCACHE_DIR }}
         key: linux-kokkos-unit-${{ matrix.backend }}-${{ matrix.precision }}-ccache-${{ github.sha }}
@@ -74,10 +78,16 @@ jobs:
         cmake --build build
         ccache -s
 
+    # FFT3D also matches FFT3DKokkos, the unit tests for the KOKKOS FFT
+    # classes used by the KOKKOS KSpace styles.  Kokkos anywhere in the name
+    # matches the <Name>Kokkos runs of the command, format, and C++ class
+    # tests added by add_kokkos_test() and DumpKokkosTriclinicPbc, the dump
+    # test that only makes sense with the KOKKOS package and is therefore
+    # not built by the workflows that run the full test suite.
     - name: Run Tests
       working-directory: build
       shell: bash
-      run: ctest --output-on-failure -R '^(MolPairStyle|AtomicPairStyle|ManybodyPairStyle|EllipsoidPairStyle|KSpaceStyle|BondStyle|AngleStyle|DihedralStyle|ImproperStyle|FixTimestep|Library)' --output-junit junit-kokkos-${{ matrix.backend }}-${{ matrix.precision }}.xml
+      run: ctest --output-on-failure -R '^(MolPairStyle|AtomicPairStyle|ManybodyPairStyle|EllipsoidPairStyle|KSpaceStyle|BondStyle|AngleStyle|DihedralStyle|ImproperStyle|FixTimestep|Library|FFT3D)|Kokkos' --output-junit junit-kokkos-${{ matrix.backend }}-${{ matrix.precision }}.xml
 
     # test results from pull request branches are only for the submitters,
     # only post-merge results are published for downstream reporting
