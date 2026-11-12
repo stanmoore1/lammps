@@ -58,7 +58,11 @@ single                force and energy fo a single pairwise interaction between 
 
 PairCHIMES::PairCHIMES(LAMMPS *lmp) : Pair(lmp)
 {
+  single_enable = 0;
   restartinfo = 0;
+  one_coeff = 1;
+  manybody_flag = 1;
+  centroidstressflag = CENTROID_NOTAVAIL;
 
   const int me = comm->me;
 
@@ -149,7 +153,27 @@ void PairCHIMES::coeff(int narg, char **arg)
 
   chimesFF_paramfile = arg[2];
 
-  chimes_calculator->read_parameters(chimesFF_paramfile);
+  // Look for the parameter file like for any other potential file: as
+  // given, then in the folder named by the LAMMPS_POTENTIALS environment
+  // variable.  Report its DATE and check its UNITS, if the file has them.
+
+  const std::string filepath = utils::get_potential_file_path(arg[2]);
+
+  if (filepath.empty()) error->all(FLERR, "Cannot open ChIMES parameter file {}", arg[2]);
+
+  if (comm->me == 0) {
+    const std::string date = utils::get_potential_date(filepath, "ChIMES");
+    const std::string units = utils::get_potential_units(filepath, "ChIMES");
+
+    if (!date.empty())
+      utils::logmesg(lmp, "Reading ChIMES parameter file {} with DATE: {}\n", arg[2], date);
+
+    if (!units.empty() && (units != update->unit_style))
+      error->one(FLERR, "ChIMES parameter file {} requires {} units but {} units are in use",
+                 arg[2], units, update->unit_style);
+  }
+
+  chimes_calculator->read_parameters(filepath);
 
   set_chimes_type();
 

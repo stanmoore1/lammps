@@ -247,8 +247,9 @@ requires the KOKKOS package.  See the :doc:`Build package
 This pair style requires the :doc:`newton <newton>` setting to be "on"
 for pair interactions, and it requires atom IDs.
 
-This pair style requires :doc:`units real <units>`.  LAMMPS does not
-check this.
+This pair style requires :doc:`units real <units>`.  LAMMPS checks the
+units only for parameter files that name them with a UNITS: tag in
+their first line, as the files in the potentials folder do.
 
 The neighbor list cutoff is set by the 2-body outer cutoffs.  The 3-body
 cutoffs therefore must not be larger than the 2-body cutoffs, and the
