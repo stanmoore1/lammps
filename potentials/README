@@ -88,6 +88,7 @@ airebo        AI-REBO potentials
 bop.table     BOP potential, tabulated form
 cdeam         concentration-dependent EAM
 cgdna         potential files for styles in the CG-DNA package
+chimes        ChIMES many-body Chebyshev potential
 comb          COMB potential
 comb3         COMB3 potential
 ctip          Coulombic portion of CTIP potential
