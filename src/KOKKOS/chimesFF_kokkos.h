@@ -447,6 +447,25 @@ class chimesFFKokkos : public chimesFF
   typename AT::t_kkfloat_1d_2_const_um c_team3_cut;
   bool team3_ok = false;
 
+  // The 2-body coefficients as one dense row per pair type, d_dense2(pair, q)
+  // for q = power+1 (the Chebyshev index poly_2B uses), zero where a power is
+  // absent.  Built only when every pair's powers are strictly increasing, so
+  // that summing the dense row in q order adds the same terms in the same
+  // order as poly_2B (an absent power adds an exact zero).
+  typename AT::t_kkfloat_2d d_dense2;              // [npairs][MAX_2B_POLY]
+  typename AT::t_kkfloat_2d_const_um c_dense2;
+  bool dense2_ok = false;
+
+  void build_dense2_table();
+
+  // compute_2B with the Chebyshev arrays filled and summed by loops of
+  // compile-time length MAX_2B_POLY, the run-time order a guard inside them,
+  // so the arrays stay in registers instead of scratch.  Requires dense2_ok;
+  // same arithmetic as compute_2B.
+  KOKKOS_FORCEINLINE_FUNCTION
+  void compute_2B_dense(const KK_FLOAT dx, const KK_FLOAT* dr, const int* typ_idxs, KK_FLOAT* force,
+                        KK_FLOAT* stress, KK_FLOAT &energy) const;
+
   void build_team3_tables();
 
   // Cached per-pair quantities for the (owner, neighbor) pair: the Chebyshev

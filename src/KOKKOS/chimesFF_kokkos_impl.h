@@ -118,6 +118,9 @@ chimesFFKokkos<DeviceType>::chimesFFKokkos(const chimesFFKokkos &o) :
   d_team3_cut(o.d_team3_cut),
   c_team3_cut(o.c_team3_cut),
   team3_ok(o.team3_ok),
+  d_dense2(o.d_dense2),
+  c_dense2(o.c_dense2),
+  dense2_ok(o.dense2_ok),
   d_perm4_beg(o.d_perm4_beg),
   d_perm4_end(o.d_perm4_end),
   c_perm4_beg(o.c_perm4_beg),
@@ -1681,6 +1684,184 @@ void chimesFFKokkos<DeviceType>::build_team3_tables()
   Kokkos::deep_copy(d_team3_cut, h_cut);
   c_team3_cut = d_team3_cut;
   team3_ok = true;
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+void chimesFFKokkos<DeviceType>::build_dense2_table()
+{
+  dense2_ok = false;
+
+  const int npairs = (int) chimes_2b_pows.size();
+  if ((npairs == 0) || (poly_orders[0] + 1 > MAX_2B_POLY)) return;
+
+  for (int p = 0; p < npairs; p++)
+    for (size_t c = 0; c < chimes_2b_pows[p].size(); c++) {
+      const int q = chimes_2b_pows[p][c] + 1;
+      if ((q < 1) || (q >= MAX_2B_POLY) || (q > poly_orders[0])) return;
+      if ((c > 0) && (chimes_2b_pows[p][c] <= chimes_2b_pows[p][c-1])) return;
+    }
+
+  LAMMPS_NS::MemKK::realloc_kokkos(d_dense2, "chimesFF:dense2", npairs, MAX_2B_POLY);
+  auto h = Kokkos::create_mirror_view(d_dense2);
+  for (int p = 0; p < npairs; p++)
+    for (int q = 0; q < MAX_2B_POLY; q++) h(p,q) = 0.0;
+  for (int p = 0; p < npairs; p++)
+    for (size_t c = 0; c < chimes_2b_pows[p].size(); c++)
+      h(p, chimes_2b_pows[p][c] + 1) = chimes_2b_params[p][c];
+
+  Kokkos::deep_copy(d_dense2, h);
+  c_dense2 = d_dense2;
+  dense2_ok = true;
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+KOKKOS_FORCEINLINE_FUNCTION
+void chimesFFKokkos<DeviceType>::compute_2B_dense(const KK_FLOAT dx, const KK_FLOAT* dr,
+                                                  const int* typ_idxs, KK_FLOAT* force,
+                                                  KK_FLOAT* stress, KK_FLOAT & energy) const
+{
+  constexpr int NP = MAX_2B_POLY;
+
+  KK_FLOAT fcut;
+  KK_FLOAT fcutderiv;
+
+  KK_FLOAT Tn[NP];
+  KK_FLOAT Tnd[NP];
+
+  const int pair_idx = c_atom_int_pair_map(typ_idxs[0]*natmtyps + typ_idxs[1]);
+
+  if (dx >= c_chimes_2b_cutoff(pair_idx,1)) return;
+
+  // set_cheby_polys(Tn, Tnd, dx, morse, inner, outer, order), expression for
+  // expression, with the loops at full length and the order as a guard.
+  {
+    const int order = d_poly_orders[0];
+    const KK_FLOAT morse = c_morse_var[pair_idx];
+    const KK_FLOAT inner_cutoff = c_chimes_2b_cutoff(pair_idx,0);
+    const KK_FLOAT outer_cutoff = c_chimes_2b_cutoff(pair_idx,1);
+
+    const KK_FLOAT inv_morse = 1.0 / morse;
+
+    const KK_FLOAT x_min = exp(-inner_cutoff * inv_morse);
+    const KK_FLOAT x_max = exp(-outer_cutoff * inv_morse);
+
+    const KK_FLOAT x_avg   = 0.5 * (x_max + x_min);
+    KK_FLOAT x_diff  = 0.5 * (x_max - x_min);
+
+    x_diff *= -1.0; // Special for Morse style
+
+    const KK_FLOAT inv_x_diff = 1.0 / x_diff;
+
+    KK_FLOAT dxc = dx;
+    const bool out_of_range = (dxc < inner_cutoff);
+    if (out_of_range) dxc = inner_cutoff;
+
+    const KK_FLOAT exprlen = exp(-dxc * inv_morse);
+    const KK_FLOAT x = (exprlen - x_avg) * inv_x_diff;
+    const KK_FLOAT dx_dr = (-exprlen * inv_morse) * inv_x_diff;
+
+    Tn[0] = 1.0;
+    Tn[1] = x;
+    Tnd[0] = 1.0;
+    Tnd[1] = 2.0 * x;
+
+#pragma unroll
+    for (int i = 2; i < NP; i++) {
+      if (i <= order) {
+        Tn[i]  = 2.0 * x *  Tn[i-1] -  Tn[i-2];
+        Tnd[i] = 2.0 * x * Tnd[i-1] - Tnd[i-2];
+      } else {
+        Tn[i] = 0.0;
+        Tnd[i] = 0.0;
+      }
+    }
+
+#pragma unroll
+    for (int i = NP - 1; i >= 1; i--)
+      if (i <= order) Tnd[i] = i * dx_dr * Tnd[i-1];
+
+    Tnd[0] = 0.0;
+
+    if (out_of_range) {
+      // set_polys_out_of_range's damping, dx being the undamped distance
+      const KK_FLOAT damp_fac = exp((dx-inner_cutoff) / inner_smooth_distance);
+
+#pragma unroll
+      for (int i = 0; i < NP; i++) {
+        if (i <= order) {
+          Tn[i] += inner_smooth_distance * (damp_fac-1.0)  * Tnd[i];
+          Tnd[i] *= damp_fac;
+        }
+      }
+    }
+  }
+
+  get_fcut(dx, c_chimes_2b_cutoff(pair_idx,1), fcut, fcutderiv);
+
+  // poly_2B over the dense row: the same terms in the same order.
+  KK_FLOAT poly = 0.0, dpoly_dx = 0.0;
+#pragma unroll
+  for (int q = 1; q < NP; q++) {
+    const KK_FLOAT coeff_val = c_dense2(pair_idx,q);
+    poly += coeff_val * Tn[q];
+    dpoly_dx += coeff_val * Tnd[q];
+  }
+
+  // From here on, compute_2B verbatim.
+
+  if (eflag)
+    energy += poly * fcut;
+
+  KK_FLOAT force_scalar = (fcut * dpoly_dx + fcutderiv * poly) / dx;
+
+  force[0] += force_scalar * dr[0];
+  force[1] += force_scalar * dr[1];
+  force[2] += force_scalar * dr[2];
+
+  force[CHDIM+0] -= force_scalar * dr[0];
+  force[CHDIM+1] -= force_scalar * dr[1];
+  force[CHDIM+2] -= force_scalar * dr[2];
+
+  if (vflag) {
+    stress[0] -= force_scalar * dr[0] * dr[0]; // xx tensor component
+    stress[1] -= force_scalar * dr[0] * dr[1]; // xy tensor component
+    stress[2] -= force_scalar * dr[0] * dr[2]; // xz tensor component
+    stress[3] -= force_scalar * dr[1] * dr[1]; // yy tensor component
+    stress[4] -= force_scalar * dr[1] * dr[2]; // yz tensor component
+    stress[5] -= force_scalar * dr[2] * dr[2]; // zz tensor component
+  }
+
+  KK_FLOAT E_penalty = 0.0;
+  get_penalty(dx, pair_idx, E_penalty, force_scalar);
+
+  if (E_penalty > 0.0 )
+  {
+    if (eflag)
+      energy += E_penalty;
+
+    force_scalar /= dx;
+
+    force[0] += force_scalar * dr[0];
+    force[1] += force_scalar * dr[1];
+    force[2] += force_scalar * dr[2];
+
+    force[CHDIM+0] -= force_scalar * dr[0];
+    force[CHDIM+1] -= force_scalar * dr[1];
+    force[CHDIM+2] -= force_scalar * dr[2];
+
+    if (vflag) {
+      stress[0] -= force_scalar * dr[0] * dr[0]; // xx tensor component
+      stress[1] -= force_scalar * dr[0] * dr[1]; // xy tensor component
+      stress[2] -= force_scalar * dr[0] * dr[2]; // xz tensor component
+      stress[3] -= force_scalar * dr[1] * dr[1]; // yy tensor component
+      stress[4] -= force_scalar * dr[1] * dr[2]; // yz tensor component
+      stress[5] -= force_scalar * dr[2] * dr[2]; // zz tensor component
+    }
+  }
 }
 
 /* ---------------------------------------------------------------------- */

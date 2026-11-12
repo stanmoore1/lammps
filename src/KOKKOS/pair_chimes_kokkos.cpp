@@ -200,8 +200,10 @@ void PairCHIMESKokkos<DeviceType>::coeff(int narg, char **arg)
   chimes_calculatorKK.build_slot_tables();
   chimes_calculatorKK.check_slot_tables();
 
-  // Per-pair-type 3-body cutoffs for the owner-atom team path.
+  // Per-pair-type 3-body cutoffs for the owner-atom team path, and the dense
+  // 2-body rows its 2-body pairs use.
   chimes_calculatorKK.build_team3_tables();
+  chimes_calculatorKK.build_dense2_table();
 
   // Tables of the owner-team 4-body kernel; it is only used if they validate.
   if constexpr (!host_flag) chimes_calculatorKK.build_team4b_tables();
@@ -304,7 +306,9 @@ void PairCHIMESKokkos<DeviceType>::build_mb_neighlists()
 
   // try building 2-body list, resize if necessary
 
-  int resize = !seeds_only;
+  // (The team kernel takes the 2-body pairs only with the dense 2-body rows;
+  // without them Compute2Body runs and reads the 2-mer list.)
+  int resize = !seeds_only || !chimes_calculatorKK.dense2_ok;
   while (resize) {
     resize = 0;
 
@@ -2367,7 +2371,8 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   //Compute2Body, unless the team 3-body kernel evaluates it alongside
   t3_do2b = 0;
   if constexpr (!host_flag)
-    t3_do2b = (chimes_calculatorKK.poly_orders[1] > 0) && team3b_usable() ? 1 : 0;
+    t3_do2b = ((chimes_calculatorKK.poly_orders[1] > 0) && chimes_calculatorKK.dense2_ok &&
+               team3b_usable()) ? 1 : 0;
 
   if (t3_do2b) {
     ev_tmp = EV_FLOAT();
@@ -3062,7 +3067,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     KK_FLOAT stensor[6];
     for (int n = 0; n < 6; n++) stensor[n] = 0.0;
 
-    chimes_calculatorKK.compute_2B(dist, dr, typ_idxs_2b, force_2b, stensor, energy);
+    chimes_calculatorKK.compute_2B_dense(dist, dr, typ_idxs_2b, force_2b, stensor, energy);
 
     fi0 += force_2b[0];
     fi1 += force_2b[1];
