@@ -161,7 +161,7 @@ template<class Member>
 KOKKOS_INLINE_FUNCTION
 int pair_chimes_t4_scan(const Member &team, const int v, int *wsum, int &total)
 {
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(LMP_CHIMES_AMD_WAVE64)
   const int tr = team.team_rank();
   const int lane = tr & 63, wv = tr >> 6, nw = (team.team_size() + 63) >> 6;
   int x = v;
@@ -196,7 +196,7 @@ template<class Member>
 KOKKOS_INLINE_FUNCTION
 void pair_chimes_t4_scan64(const Member &team, int &a, int &b)
 {
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(LMP_CHIMES_AMD_WAVE64)
   // a and b become inclusive prefixes within wave 0
   if (team.team_rank() < 64) {
     const int lane = team.team_rank();
@@ -1132,7 +1132,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_select()
 
   if (team4b_mode < 0) {
     const char *s = getenv("CHIMES_TEAM4B");
-    team4b_mode = s ? atoi(s) : 0;
+    team4b_mode = s ? atoi(s) : 1;
     const char *d = getenv("CHIMES_TEAM4B_DEBUG");
     team4b_debug = d ? atoi(d) : 0;
 

@@ -2329,6 +2329,7 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
     }
   }
   ev += ev_tmp;
+  ev_tmp = EV_FLOAT();
 
   //Compute2Body
   {
@@ -2351,6 +2352,7 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
     }
   }
   ev += ev_tmp;
+  ev_tmp = EV_FLOAT();
 
   //Compute3Body
   bool team3b_done = false;
@@ -2415,6 +2417,7 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
     }
   }
   ev += ev_tmp;
+  ev_tmp = EV_FLOAT();
 
   //Compute4Body
   if ((chimes_calculatorKK.poly_orders[2] > 0) && t4_on) {
@@ -2463,6 +2466,7 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
     }
   }
   ev += ev_tmp;
+  ev_tmp = EV_FLOAT();
 
   if (need_dup)
     Kokkos::Experimental::contribute(f, dup_f);
@@ -2591,7 +2595,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESCompute2Body<NEIGHFL
   // Compute pressure, (in contrast to chimes_md) AFTER penalty has been added
 
   int atmidxlst[6][2];
-  if (EVFLAG && vflag_atom)
+  if (EVFLAG && (eflag_atom || vflag_atom))
   {
     atmidxlst[0][0] = i;
     atmidxlst[0][1] = j;
@@ -2628,7 +2632,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESCompute2Body<NEIGHFL
    with nothing to add pass key = -1.
 ------------------------------------------------------------------------- */
 
-#if defined(KOKKOS_ENABLE_HIP) && defined(__HIP_DEVICE_COMPILE__)
+#if defined(LMP_CHIMES_AMD_WAVE64)
 template<class AF>
 __device__ __forceinline__ void chimes_wave_seg_add(const AF &a_f, const int key,
                                                     double v0, double v1, double v2)
@@ -2711,7 +2715,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESCompute3Body<NEIGHFL
 
   chimes_calculatorKK.compute_3B(dist_3b, dr_3b, typ_idxs_3b, force_3b, stensor, energy);
 
-#if defined(KOKKOS_ENABLE_HIP) && defined(__HIP_DEVICE_COMPILE__)
+#if defined(LMP_CHIMES_AMD_WAVE64)
   if constexpr (NEIGHFLAG == HALFTHREAD) {
     // i and j repeat across adjacent lanes; k rarely does (1.8%), so it stays a
     // plain atomic -- reducing it as well measured no faster in the proxy.
@@ -2729,7 +2733,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESCompute3Body<NEIGHFL
 
   int atmidxlst[6][2];
 
-  if (EVFLAG && vflag_atom)
+  if (EVFLAG && (eflag_atom || vflag_atom))
   {
     atmidxlst[0][0] = i;
     atmidxlst[0][1] = j;
@@ -2811,7 +2815,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESCompute4Body<NEIGHFL
 
   int atmidxlst[6][2];
 
-  if (EVFLAG && vflag_atom) {
+  if (EVFLAG && (eflag_atom || vflag_atom)) {
     atmidxlst[0][0] = i;
     atmidxlst[0][1] = j;
     atmidxlst[1][0] = i;
@@ -2883,7 +2887,7 @@ KOKKOS_INLINE_FUNCTION
 int PairCHIMESKokkos<DeviceType>::team3b_flag_scan(const team3b_member &team, int *s_wsum,
                                                    const int flag, int &total)
 {
-#if defined(KOKKOS_ENABLE_HIP) && defined(__HIP_DEVICE_COMPILE__)
+#if defined(LMP_CHIMES_AMD_WAVE64)
   // Wave ballots: the HIP team is one block with one thread per team rank, so
   // rank r is lane r%64 of wave r/64.  One barrier.  The caller alternates
   // between two s_wsum buffers so consecutive scans need no second barrier.
@@ -3483,7 +3487,7 @@ void PairCHIMESKokkos<DeviceType>::eval_3body_global(const int i, const int j, c
 
   int atmidxlst[6][2];
 
-  if (EVFLAG && vflag_atom) {
+  if (EVFLAG && (eflag_atom || vflag_atom)) {
     atmidxlst[0][0] = i;
     atmidxlst[0][1] = j;
     atmidxlst[1][0] = i;
@@ -3497,6 +3501,13 @@ void PairCHIMESKokkos<DeviceType>::eval_3body_global(const int i, const int j, c
 }
 
 /* ---------------------------------------------------------------------- */
+
+#ifndef CHIMES_T3B_LB_T
+#define CHIMES_T3B_LB_T 256
+#endif
+#ifndef CHIMES_T3B_LB_B
+#define CHIMES_T3B_LB_B 2
+#endif
 
 template<class DeviceType>
 bool PairCHIMESKokkos<DeviceType>::team3b_usable() const
@@ -3514,7 +3525,24 @@ bool PairCHIMESKokkos<DeviceType>::team3b_usable() const
   if (ff.natmtyps > 255) return false;
   if (!masks_3b || (mask_words <= 0)) return false;
 
+  // The per-team scratch must hold the pair-type tables and at least one slot
+  // (team3b_launch_order lowers the slot capacity to what fits).
+  if (team3b_shmem(1, 1) > (size_t) Kokkos::TeamPolicy<DeviceType>::scratch_size_max(0))
+    return false;
+
   return true;
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+size_t PairCHIMESKokkos<DeviceType>::team3b_shmem(const int cap, const int vatom) const
+{
+  const int tsize = MIN(team3b_tsize, CHIMES_T3B_LB_T);
+  int ring = 1;
+  while (ring < 2*tsize) ring *= 2;
+  const Team3BLayout L(cap, ring, chimes_calculatorKK.natmtyps, (tsize + 63) / 64, vatom);
+  return L.total + 16;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -3537,13 +3565,6 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch(EV_FLOAT &ev_out)
 }
 
 /* ---------------------------------------------------------------------- */
-
-#ifndef CHIMES_T3B_LB_T
-#define CHIMES_T3B_LB_T 256
-#endif
-#ifndef CHIMES_T3B_LB_B
-#define CHIMES_T3B_LB_B 2
-#endif
 
 template<class DeviceType>
 template<int NEIGHFLAG, int EVFLAG, int ORDER>
@@ -3568,6 +3589,11 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
     t3_ring = 1;
     while (t3_ring < 2*tsize) t3_ring *= 2;
     t3_vatom = (EVFLAG && vflag_atom) ? 1 : 0;
+
+    // Stay within the scratch a team may request; owners with more slots than
+    // the lowered capacity go through the overflow pass.
+    const size_t shmem_max = Kokkos::TeamPolicy<DeviceType>::scratch_size_max(0);
+    while ((t3_cap > 1) && (team3b_shmem(t3_cap, t3_vatom) > shmem_max)) t3_cap /= 2;
 
     const bool may_overflow = (t3_cap < maxrow);
 

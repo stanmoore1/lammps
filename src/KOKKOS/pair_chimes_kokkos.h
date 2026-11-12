@@ -33,6 +33,18 @@ PairStyle(chimesFF/kk/host,PairCHIMESKokkos<LMPHostType>);
 #include <cstdint>
 #include <vector>
 
+// The AMD GPU fast paths (wave ballots and shuffles in the cluster reductions
+// and the team-kernel prefix sums) assume 64-lane waves.  Enable them only in
+// device code for a wave64 architecture; RDNA GPUs (wave32) and all other
+// backends take the portable Kokkos team-scan code.
+#if defined(KOKKOS_ENABLE_HIP) && defined(__HIP_DEVICE_COMPILE__) &&            \
+    (defined(KOKKOS_ARCH_AMD_GFX906) || defined(KOKKOS_ARCH_AMD_GFX908) ||       \
+     defined(KOKKOS_ARCH_AMD_GFX90A) || defined(KOKKOS_ARCH_AMD_GFX940) ||       \
+     defined(KOKKOS_ARCH_AMD_GFX942) || defined(KOKKOS_ARCH_AMD_GFX942_APU) ||   \
+     defined(KOKKOS_ARCH_AMD_GFX950))
+#define LMP_CHIMES_AMD_WAVE64 1
+#endif
+
 namespace LAMMPS_NS {
 
 struct PairCHIMEST4Layout;    // shared-memory layout of the 4-body owner-team kernel
@@ -331,6 +343,7 @@ class PairCHIMESKokkos : public PairCHIMES
   static int team3b_flag_scan(const team3b_member &team, int *s_wsum, const int flag, int &total);
 
   bool team3b_usable() const;
+  size_t team3b_shmem(int cap, int vatom) const;
   template<int NEIGHFLAG, int EVFLAG> void team3b_launch(EV_FLOAT &ev);
   template<int NEIGHFLAG, int EVFLAG, int ORDER> void team3b_launch_order(EV_FLOAT &ev);
 
