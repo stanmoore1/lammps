@@ -512,6 +512,39 @@ class chimesFFKokkos : public chimesFF
                                  const KK_FLOAT (&Tn_jk)[NARR],
                                  const KK_FLOAT (&Tnd_jk)[NARR]) const;
 
+  // Stage 2 of the team path: the cube contracted over the ij axis once per
+  // (owner, j, type_k) segment.  team3_build_G2 gives lane r of a 4-lane
+  // group rows r and r+4 of
+  //   G_bc  = sum_a Tn_ij[a]  C_abc,   Gd_bc = sum_a Tnd_ij[a] C_abc
+  // (zero for a row past ORDER), loading each coefficient row one a ahead and
+  // sharing the ij recurrence between the two rows.
+  template<int ORDER>
+  KOKKOS_INLINE_FUNCTION
+  void team3_build_G2(const int type_idx, const int r, const ChebyAxis &ax_ij,
+                      KK_FLOAT (&G0)[MAX_3B_POLY], KK_FLOAT (&Gd0)[MAX_3B_POLY],
+                      KK_FLOAT (&G1)[MAX_3B_POLY], KK_FLOAT (&Gd1)[MAX_3B_POLY]) const;
+
+  // Element r of the arrays fill_cheby_from_axis<ORDER> would build from the
+  // axis, by the same recurrence run r steps (zero for r > ORDER).
+  template<int ORDER>
+  KOKKOS_INLINE_FUNCTION
+  void team3_cheby_elem(const ChebyAxis &ax, const int r, KK_FLOAT &tn, KK_FLOAT &tnd) const;
+
+  // cheby_axis_step and init_cheby_axis, for the kernel's jk pairs.
+  KOKKOS_INLINE_FUNCTION
+  void team3_axis_step(const ChebyAxis &ax, const int i, ChebyState &st, KK_FLOAT &tn,
+                       KK_FLOAT &tnd) const
+  {
+    cheby_axis_step(ax, i, st, tn, tnd);
+  }
+
+  KOKKOS_INLINE_FUNCTION
+  ChebyAxis team3_jk_axis(const KK_FLOAT r_jk, const KK_FLOAT morse_jk, const KK_FLOAT in_jk,
+                          const KK_FLOAT out_jk) const
+  {
+    return init_cheby_axis(r_jk, morse_jk, in_jk, out_jk);
+  }
+
   template<int ORDER>
   KOKKOS_FORCEINLINE_FUNCTION
   void compute_3B_team_poly(const KK_FLOAT r_jk, const int type_idx,

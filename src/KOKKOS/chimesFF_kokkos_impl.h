@@ -1984,6 +1984,123 @@ void chimesFFKokkos<DeviceType>::poly_3B_dense_streamed_pf(KK_FLOAT &e, KK_FLOAT
 
 template<class DeviceType>
 template<int ORDER>
+KOKKOS_INLINE_FUNCTION
+void chimesFFKokkos<DeviceType>::team3_build_G2(const int type_idx, const int r,
+                                                const ChebyAxis &ax_ij,
+                                                KK_FLOAT (&G0)[MAX_3B_POLY],
+                                                KK_FLOAT (&Gd0)[MAX_3B_POLY],
+                                                KK_FLOAT (&G1)[MAX_3B_POLY],
+                                                KK_FLOAT (&Gd1)[MAX_3B_POLY]) const
+{
+  constexpr int DIM = ORDER + 1;
+  static_assert(DIM <= 8, "two rows per lane of a 4-lane group need DIM <= 8");
+
+#pragma unroll
+  for (int c = 0; c < DIM; c++) {
+    G0[c] = 0.0;
+    Gd0[c] = 0.0;
+    G1[c] = 0.0;
+    Gd1[c] = 0.0;
+  }
+
+  // Rows r and r+4; a row past the cube reads row r again and is not used.
+  const bool has1 = (r + 4 < DIM);
+  const int r1 = has1 ? r + 4 : r;
+  if (r >= DIM) return;
+
+  auto coeffs = Kokkos::subview(c_dense3_params, type_idx, Kokkos::ALL);
+
+  KK_FLOAT cur0[DIM], cur1[DIM], nxt0[DIM], nxt1[DIM];
+#pragma unroll
+  for (int c = 0; c < DIM; c++) {
+    cur0[c] = coeffs(r*DIM + c);
+    cur1[c] = coeffs(r1*DIM + c);
+  }
+
+  ChebyState st_ij;
+
+#pragma unroll 1
+  for (int a = 0; a < DIM; a++) {
+    KK_FLOAT t0, d0;
+    cheby_axis_step(ax_ij, a, st_ij, t0, d0);
+
+    const int na = (a + 1 < DIM) ? a + 1 : a;
+#pragma unroll
+    for (int c = 0; c < DIM; c++) {
+      nxt0[c] = coeffs((na*DIM + r)*DIM + c);
+      nxt1[c] = coeffs((na*DIM + r1)*DIM + c);
+    }
+
+#pragma unroll
+    for (int c = 0; c < DIM; c++) {
+      G0[c]  += t0 * cur0[c];
+      Gd0[c] += d0 * cur0[c];
+      G1[c]  += t0 * cur1[c];
+      Gd1[c] += d0 * cur1[c];
+    }
+
+#pragma unroll
+    for (int c = 0; c < DIM; c++) {
+      cur0[c] = nxt0[c];
+      cur1[c] = nxt1[c];
+    }
+  }
+
+  if (!has1) {
+#pragma unroll
+    for (int c = 0; c < DIM; c++) {
+      G1[c] = 0.0;
+      Gd1[c] = 0.0;
+    }
+  }
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int ORDER>
+KOKKOS_INLINE_FUNCTION
+void chimesFFKokkos<DeviceType>::team3_cheby_elem(const ChebyAxis &ax, const int r,
+                                                  KK_FLOAT &tn, KK_FLOAT &tnd) const
+{
+  constexpr int DIM = ORDER + 1;
+
+  if (r >= DIM) {
+    tn = 0.0;
+    tnd = 0.0;
+    return;
+  }
+
+  const KK_FLOAT x = ax.x;
+
+  // (tp, tc) = (Tn[i-1], Tn[i]) and (up, uc) = the second-kind values the
+  // derivative array holds before its conversion, after step i.
+  KK_FLOAT tp = 1.0, tc = x;
+  KK_FLOAT up = 1.0, uc = 2.0 * x;
+
+#pragma unroll
+  for (int i = 2; i < DIM; i++) {
+    if (i <= r) {
+      const KK_FLOAT tn_new = 2.0 * x * tc - tp;
+      const KK_FLOAT un_new = 2.0 * x * uc - up;
+      tp = tc;  tc = tn_new;
+      up = uc;  uc = un_new;
+    }
+  }
+
+  tn = (r == 0) ? 1.0 : tc;
+  tnd = (r == 0) ? 0.0 : r * ax.dx_dr * up;
+
+  if (ax.damp_fac != 1.0) {
+    tn += ax.damp_add * tnd;
+    tnd *= ax.damp_fac;
+  }
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int ORDER>
 KOKKOS_FORCEINLINE_FUNCTION
 void chimesFFKokkos<DeviceType>::compute_3B_team_poly(const KK_FLOAT r_jk, const int type_idx,
                                                       const ChebyAxis &ax_ij, const ChebyAxis &ax_ik,

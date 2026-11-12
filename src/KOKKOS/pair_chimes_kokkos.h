@@ -355,7 +355,8 @@ class PairCHIMESKokkos : public PairCHIMES
   // Team scratch layout, shared by the host (sizing) and the kernel (carving).
   // Byte offsets, each array 16-byte aligned.
   struct Team3BLayout {
-    size_t geo, ax, fc, F, E, V, tab, Fi, idx, info, tg, tmp, rmask, pre, tabi, cnt, wsum, total;
+    size_t geo, ax, fc, F, E, V, tab, Fi, idx, info, tg, tmp, rmask, pre, seg, tabi, cnt, wsum,
+      total;
 
     KOKKOS_INLINE_FUNCTION
     static size_t pad(size_t b) { return (b + 15) & ~((size_t) 15); }
@@ -386,6 +387,7 @@ class PairCHIMESKokkos : public PairCHIMES
       if (nmask + npre < ngather) npre = ngather - nmask;
       rmask = o; o += pad(sizeof(uint32_t) * nmask);                      // candidate k bits per j
       pre  = o; o += pad(sizeof(int) * npre);                             // triplet prefix per row segment
+      seg  = o; o += pad(sizeof(int) * ((size_t) cap * nt + 64));        // segments by size, buckets
       tabi = o; o += pad(sizeof(int) * nt * nt);
       cnt  = o; o += pad(sizeof(int) * 2 * nt);
       wsum = o; o += pad(sizeof(int) * 2 * nwave);

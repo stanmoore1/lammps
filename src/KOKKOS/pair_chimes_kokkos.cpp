@@ -2911,7 +2911,8 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESCompute4Body<NEIGHFL
    tag_i makes tag_k > tag_i, and each ordered slot pair (a,b) is tested as
    (j,k) = (a,b), which reproduces the tag order and its periodic-image ties.
 
-   Per triplet the arithmetic is compute_3B's: the ij and ik Chebyshev axes
+   Per triplet the arithmetic is compute_3B's (stage 2 re-associates the
+   polynomial sum, nothing else): the ij and ik Chebyshev axes
    and cutoff functions depend only on the pair (i,slot) once the 3-body
    cutoffs are per pair type (chimesFFKokkos::team3_ok), so they are formed
    once per slot by the same functions; the jk setup, the evaluator and the
@@ -2926,18 +2927,123 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESCompute4Body<NEIGHFL
         j slot -- no scan, no barrier;
      4. one prefix sum over the row segments (type_j, type_k, j), which puts
         the triplets in (type_j, type_k) block order;
-     5. each wave takes runs of 64 consecutive triplets, each lane locating
-        its triplet by binary search in that prefix; consecutive triplets
-        mostly share a cube, so a wave's coefficient loads mostly coincide.
+     5. evaluate.  For a cube of up to 8 powers per pair on a wave64 AMD GPU
+        (stage 2), 4-lane groups contract the cube over the ij axis once per
+        row segment and then evaluate the segment's k against that; see the
+        comment there.  Otherwise (stage 1) each wave takes runs of 64
+        consecutive triplets, each lane locating its triplet by binary search
+        in the prefix and evaluating it alone; consecutive triplets mostly
+        share a cube, so a wave's coefficient loads mostly coincide.
         No barrier until the force flush.
-   The evaluator is register bound (two waves per SIMD), so the geometry is
+   The kernel is register bound (two waves per SIMD), so the geometry is
    re-read from scratch after the polynomial rather than kept live, and the
-   polynomial loads each row of coefficients one row ahead.
+   coefficient rows are loaded one row ahead.
 
    An owner with more slots than the scratch holds is appended to d_t3_over
    and evaluated by TagPairCHIMESTeam3BOverflow instead.  The capacity follows
    the previous step's largest slot count (see team3b_launch_order).
 ------------------------------------------------------------------------- */
+
+#if defined(LMP_CHIMES_AMD_WAVE64)
+// DPP move of a double within quads (dpp_ctrl CTRL, a quad_perm pattern).
+template<int CTRL>
+__device__ __forceinline__ double team3b_dpp(const double v)
+{
+  const long long b = __double_as_longlong(v);
+  const int lo = __builtin_amdgcn_update_dpp((int) b, (int) b, CTRL, 0xf, 0xf, false);
+  const int hi = __builtin_amdgcn_update_dpp((int) (b >> 32), (int) (b >> 32), CTRL, 0xf, 0xf, false);
+  return __longlong_as_double(((long long) hi << 32) | (unsigned int) lo);
+}
+
+// One k of a stage-2 batch (see the team 3-body kernel), for a 4-lane group
+// whose lane r holds rows r and r+4 of G/Gd.  The group takes the k slot and
+// the jk Chebyshev axis from its lane kk (src = that lane's ds_bpermute
+// address), rebuilds the jk arrays from the axis, and each lane contracts its
+// rows with them and its own ik elements; the quad sums of the four terms
+// (DPP) land in lane kk's poly/dpoly_dx.  The arrays are passed by reference
+// so they stay in registers.
+__device__ __forceinline__ double team3b_bperm(const int src, const double v)
+{
+  const long long b = __double_as_longlong(v);
+  const int lo = __builtin_amdgcn_ds_bpermute(src, (int) b);
+  const int hi = __builtin_amdgcn_ds_bpermute(src, (int) (b >> 32));
+  return __longlong_as_double(((long long) hi << 32) | (unsigned int) lo);
+}
+
+template<int ORDER, class FF>
+__device__ __forceinline__ void team3b_s2_step(const FF &ff, const double *s_ax, const int kk,
+                                               const int src, const int sb, const int r,
+                                               const typename FF::ChebyAxis &axjk,
+                                               const double (&G0)[MAX_3B_POLY],
+                                               const double (&Gd0)[MAX_3B_POLY],
+                                               const double (&G1)[MAX_3B_POLY],
+                                               const double (&Gd1)[MAX_3B_POLY],
+                                               double &poly, double (&dpoly_dx)[3])
+{
+  constexpr int DIM = ORDER + 1;
+  constexpr int X1 = 0xB1;                 // quad_perm [1,0,3,2]
+  constexpr int X2 = 0x4E;                 // quad_perm [2,3,0,1]
+
+  {
+    const int sbk = __builtin_amdgcn_ds_bpermute(src, sb);
+
+    typename FF::ChebyAxis jk;
+    jk.x = team3b_bperm(src, axjk.x);
+    jk.x2 = 2.0 * jk.x;
+    jk.dx_dr = team3b_bperm(src, axjk.dx_dr);
+    jk.damp_fac = team3b_bperm(src, axjk.damp_fac);
+    jk.damp_add = team3b_bperm(src, axjk.damp_add);
+
+    typename FF::ChebyAxis ax;
+    ax.x = s_ax[4*sbk+0];
+    ax.x2 = 2.0 * ax.x;
+    ax.dx_dr = s_ax[4*sbk+1];
+    ax.damp_fac = s_ax[4*sbk+2];
+    ax.damp_add = s_ax[4*sbk+3];
+
+    double u0, ud0, u1, ud1;
+    ff.template team3_cheby_elem<ORDER>(ax, r, u0, ud0);
+    ff.template team3_cheby_elem<ORDER>(ax, r + 4, u1, ud1);
+
+    // The jk values are generated by the recurrence as they are used rather
+    // than stored (cheby_axis_step gives the same values as the arrays).
+    double w0 = 0.0, wd0 = 0.0, sg0 = 0.0, w1 = 0.0, wd1 = 0.0, sg1 = 0.0;
+    typename FF::ChebyState st;
+#pragma unroll
+    for (int c = 0; c < DIM; c++) {
+      double tj, tdj;
+      ff.team3_axis_step(jk, c, st, tj, tdj);
+      w0  += G0[c] * tj;
+      wd0 += G0[c] * tdj;
+      sg0 += Gd0[c] * tj;
+      w1  += G1[c] * tj;
+      wd1 += G1[c] * tdj;
+      sg1 += Gd1[c] * tj;
+    }
+
+    double e = u0 * w0 + u1 * w1;
+    double f0 = u0 * sg0 + u1 * sg1;
+    double f1 = ud0 * w0 + ud1 * w1;
+    double f2 = u0 * wd0 + u1 * wd1;
+
+    e  += team3b_dpp<X1>(e);
+    f0 += team3b_dpp<X1>(f0);
+    f1 += team3b_dpp<X1>(f1);
+    f2 += team3b_dpp<X1>(f2);
+    e  += team3b_dpp<X2>(e);
+    f0 += team3b_dpp<X2>(f0);
+    f1 += team3b_dpp<X2>(f1);
+    f2 += team3b_dpp<X2>(f2);
+
+    if (r == kk) {
+      poly = e;
+      dpoly_dx[0] = f0;
+      dpoly_dx[1] = f1;
+      dpoly_dx[2] = f2;
+    }
+  }
+}
+#endif
 
 template<class DeviceType>
 KOKKOS_INLINE_FUNCTION
@@ -3384,32 +3490,88 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
 
   const int ntrip = s_pre[nL];
 
-  // ---- 5. evaluate: each wave takes runs of 64 consecutive triplets ----
+  // ---- 5. evaluate ----
 
-  // Consecutive triplets mostly share a (type_j, type_k) block, so a wave's
-  // lanes mostly read the same cube.  No barrier until the force flush.
-  const int wave = rank >> 6;
-  const int lane = rank & 63;
-  const int nwave_team = (T + 63) >> 6;
+  // compute_3B's force formation for the triplet (i, slot sa, slot sb) from
+  // its polynomial value and derivatives, and its share of the per-slot,
+  // per-owner and EV accumulators.  The geometry is read again here rather
+  // than kept in registers across the polynomial, which is register bound;
+  // the barrier stops the compiler from reusing earlier loads.
+  auto finish_triplet = [&](const int sa, const int sb, const int et, const KK_FLOAT r_jk,
+                            const KK_FLOAT poly, const KK_FLOAT *dpoly_dx) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" ::: "memory");
+#endif
+    KK_FLOAT dist_3b[3], dr_3b[3*CHDIM];
+    const KK_FLOAT xa0 = s_geo[4*sa+0], xa1 = s_geo[4*sa+1], xa2 = s_geo[4*sa+2];
+    const KK_FLOAT xb0 = s_geo[4*sb+0], xb1 = s_geo[4*sb+1], xb2 = s_geo[4*sb+2];
+    dr_3b[0] = xa0 - xi0;
+    dr_3b[1] = xa1 - xi1;
+    dr_3b[2] = xa2 - xi2;
+    dr_3b[3] = xb0 - xi0;
+    dr_3b[4] = xb1 - xi1;
+    dr_3b[5] = xb2 - xi2;
+    dr_3b[6] = xb0 - xa0;
+    dr_3b[7] = xb1 - xa1;
+    dr_3b[8] = xb2 - xa2;
+    dist_3b[0] = s_geo[4*sa+3];
+    dist_3b[1] = s_geo[4*sb+3];
+    dist_3b[2] = r_jk;
 
-  for (int g0 = wave << 6; g0 < ntrip; g0 += nwave_team << 6) {
-    const int g = g0 + lane;
-    if (g >= ntrip) continue;
+    KK_FLOAT energy = 0.0;
+    KK_FLOAT force_3b[3*CHDIM];
+    for (int idx = 0; idx < 3*CHDIM; idx++) force_3b[idx] = 0.0;
+    KK_FLOAT stensor[6];
+    for (int n = 0; n < 6; n++) stensor[n] = 0.0;
 
-    // Segment holding triplet g: the last L with s_pre[L] <= g, which is
-    // never an empty one.
-    int lo = 0, hi = nL;
-    while (hi - lo > 1) {
-      const int mid = (lo + hi) >> 1;
-      if (s_pre[mid] <= g) lo = mid;
-      else hi = mid;
+    chimes_calculatorKK.compute_3B_team_force(
+        dist_3b, dr_3b, s_fc[2*sa+0], s_fc[2*sa+1], s_fc[2*sb+0], s_fc[2*sb+1],
+        s_tab[4*et+1], poly, dpoly_dx, force_3b, stensor, energy);
+
+    fi0 += force_3b[0];
+    fi1 += force_3b[1];
+    fi2 += force_3b[2];
+    Kokkos::atomic_add(&s_F[3*sa+0], force_3b[CHDIM+0]);
+    Kokkos::atomic_add(&s_F[3*sa+1], force_3b[CHDIM+1]);
+    Kokkos::atomic_add(&s_F[3*sa+2], force_3b[CHDIM+2]);
+    Kokkos::atomic_add(&s_F[3*sb+0], force_3b[2*CHDIM+0]);
+    Kokkos::atomic_add(&s_F[3*sb+1], force_3b[2*CHDIM+1]);
+    Kokkos::atomic_add(&s_F[3*sb+2], force_3b[2*CHDIM+2]);
+
+    if (EVFLAG) {
+      // ev_tally_mb(3, 3, ...), with the per-atom shares of j and k
+      // gathered per slot and i's per thread.
+      if (eflag_global) ev.evdwl += energy;
+      if (eflag_atom) {
+        const KK_FLOAT e3 = energy/3;
+        ei += e3;
+        Kokkos::atomic_add(&s_E[sa], e3);
+        Kokkos::atomic_add(&s_E[sb], e3);
+      }
+      if (vflag_either) {
+        if (vflag_global) {
+          ev.v[0] += stensor[0];
+          ev.v[1] += stensor[3];
+          ev.v[2] += stensor[5];
+          ev.v[3] += stensor[1];
+          ev.v[4] += stensor[2];
+          ev.v[5] += stensor[4];
+        }
+        if (vflag_atom) {
+          const KK_FLOAT v3[6] = {stensor[0]/3, stensor[3]/3, stensor[5]/3,
+                                  stensor[1]/3, stensor[2]/3, stensor[4]/3};
+          for (int n = 0; n < 6; n++) {
+            vi[n] += v3[n];
+            Kokkos::atomic_add(&s_V[6*sa+n], v3[n]);
+            Kokkos::atomic_add(&s_V[6*sb+n], v3[n]);
+          }
+        }
+      }
     }
+  };
 
-    int p, q, sa;
-    decode_L(lo, p, q, sa);
-    int rr = g - s_pre[lo];
-
-    // The rr-th k of type q in row sa.
+  // The rr-th k of type q in row sa.
+  auto select_k = [&](const int sa, const int q, int rr) {
     const int blo = s_start[q];
     const int bhi = blo + s_cnt[q] - 1;
     int sb = blo;
@@ -3423,114 +3585,173 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
       }
       rr -= pc;
     }
+    return sb;
+  };
 
-    {
-      {
-        const int ia = s_info[sa];
-        const int ib = s_info[sb];
-        const int et = p*nt + q;
+  auto load_axis = [&](const int s) {
+    ChebyAxis ax;
+    ax.x = s_ax[4*s+0];
+    ax.x2 = 2.0 * ax.x;
+    ax.dx_dr = s_ax[4*s+1];
+    ax.damp_fac = s_ax[4*s+2];
+    ax.damp_add = s_ax[4*s+3];
+    return ax;
+  };
 
-        // get_dist(j,k), the only geometry the polynomial needs.
-        const KK_FLOAT djk0 = s_geo[4*sb+0] - s_geo[4*sa+0];
-        const KK_FLOAT djk1 = s_geo[4*sb+1] - s_geo[4*sa+1];
-        const KK_FLOAT djk2 = s_geo[4*sb+2] - s_geo[4*sa+2];
-        const KK_FLOAT r_jk = sqrt(djk0*djk0 + djk1*djk1 + djk2*djk2);
+#if defined(LMP_CHIMES_AMD_WAVE64)
+  if constexpr (ORDER <= 7) {
 
-        // compute_3B's exact cutoff tests: outside any of them the triplet
-        // contributes nothing.
-        if ((ia & E3) && (ib & E3) && (r_jk < s_tab[4*et+1])) {
-          ChebyAxis ax_ij, ax_ik;
-          ax_ij.x = s_ax[4*sa+0];
-          ax_ij.x2 = 2.0 * ax_ij.x;
-          ax_ij.dx_dr = s_ax[4*sa+1];
-          ax_ij.damp_fac = s_ax[4*sa+2];
-          ax_ij.damp_add = s_ax[4*sa+3];
-          ax_ik.x = s_ax[4*sb+0];
-          ax_ik.x2 = 2.0 * ax_ik.x;
-          ax_ik.dx_dr = s_ax[4*sb+1];
-          ax_ik.damp_fac = s_ax[4*sb+2];
-          ax_ik.damp_add = s_ax[4*sb+3];
+    // Stage 2: the cube contracted over the ij axis once per row segment
+    // (j slot, k type), by a 4-lane group whose lane r holds rows r and r+4
+    // of G_bc and Gd_bc (chimesFFKokkos::team3_build_G2).  The segment's k are
+    // taken four at a time: lane r finds the r-th one and sets up its jk
+    // Chebyshev axis, then for each k the group receives the slot and the
+    // axis from that lane (ds_bpermute), every lane regenerates the jk values
+    // from the axis, forms its own ik elements, contracts its rows, and the
+    // quad sums them (DPP):
+    //   E      = sum_b Tn_ik[b]  sum_c G_bc  Tn_jk[c]
+    //   dE/dij = sum_b Tn_ik[b]  sum_c Gd_bc Tn_jk[c]
+    //   dE/dik = sum_b Tnd_ik[b] sum_c G_bc  Tn_jk[c]
+    //   dE/djk = sum_b Tn_ik[b]  sum_c G_bc  Tnd_jk[c]
+    // -- compute_3B's polynomial and derivatives, re-associated; every
+    // Chebyshev value, cutoff and force expression is unchanged.  The lane
+    // that set up a k then does that triplet's force formation.  Segments run
+    // largest first, so the groups of a wave have similar lengths.
 
-          KK_FLOAT poly, dpoly_dx[3];
-          chimes_calculatorKK.template compute_3B_team_poly<ORDER>(
-              r_jk, s_tabi[et], ax_ij, ax_ik, s_tab[4*et+3], s_tab[4*et+2], s_tab[4*et+1],
-              poly, dpoly_dx);
+    int *const s_seg = (int *) (base + L.seg);
+    int *const s_hist = s_seg + cap*nt;
+    int *const s_cur = s_hist + 32;
 
-          // The geometry for the force formation is read again here rather
-          // than kept in registers across the polynomial, which is register
-          // bound; the barrier stops the compiler from reusing the loads above.
-#if defined(__HIP_DEVICE_COMPILE__)
-          asm volatile("" ::: "memory");
-#endif
-          KK_FLOAT dist_3b[3], dr_3b[3*CHDIM];
-          const KK_FLOAT xa0 = s_geo[4*sa+0], xa1 = s_geo[4*sa+1], xa2 = s_geo[4*sa+2];
-          const KK_FLOAT xb0 = s_geo[4*sb+0], xb1 = s_geo[4*sb+1], xb2 = s_geo[4*sb+2];
-          dr_3b[0] = xa0 - xi0;
-          dr_3b[1] = xa1 - xi1;
-          dr_3b[2] = xa2 - xi2;
-          dr_3b[3] = xb0 - xi0;
-          dr_3b[4] = xb1 - xi1;
-          dr_3b[5] = xb2 - xi2;
-          dr_3b[6] = xb0 - xa0;
-          dr_3b[7] = xb1 - xa1;
-          dr_3b[8] = xb2 - xa2;
-          dist_3b[0] = s_geo[4*sa+3];
-          dist_3b[1] = s_geo[4*sb+3];
-          dist_3b[2] = r_jk;
+    const int per = (nL + T - 1) / T;
+    const int L0 = rank * per;
+    const int L1 = (L0 + per < nL) ? L0 + per : nL;
+    auto bucket = [](const int K) { return (K >= 32) ? 0 : 32 - K; };
 
-          KK_FLOAT energy = 0.0;
-          KK_FLOAT force_3b[3*CHDIM];
-          for (int idx = 0; idx < 3*CHDIM; idx++) force_3b[idx] = 0.0;
-          KK_FLOAT stensor[6];
-          for (int n = 0; n < 6; n++) stensor[n] = 0.0;
+    if (rank < 32) s_hist[rank] = 0;
+    team.team_barrier();
+    for (int Ls = L0; Ls < L1; Ls++) {
+      const int K = s_pre[Ls+1] - s_pre[Ls];
+      if (K > 0) Kokkos::atomic_add(&s_hist[bucket(K)], 1);
+    }
+    team.team_barrier();
+    if (rank == 0) {
+      int run = 0;
+      for (int b = 0; b < 32; b++) {
+        const int c = s_hist[b];
+        s_cur[b] = run;
+        run += c;
+      }
+      s_hist[0] = run;
+    }
+    team.team_barrier();
+    const int nseg = s_hist[0];
+    for (int Ls = L0; Ls < L1; Ls++) {
+      const int K = s_pre[Ls+1] - s_pre[Ls];
+      if (K > 0) s_seg[Kokkos::atomic_fetch_add(&s_cur[bucket(K)], 1)] = Ls;
+    }
+    team.team_barrier();
 
-          chimes_calculatorKK.compute_3B_team_force(
-              dist_3b, dr_3b, s_fc[2*sa+0], s_fc[2*sa+1], s_fc[2*sb+0], s_fc[2*sb+1],
-              s_tab[4*et+1], poly, dpoly_dx, force_3b, stensor, energy);
+    const int r = rank & 3;
+    const int ngrp = T >> 2;
 
-          fi0 += force_3b[0];
-          fi1 += force_3b[1];
-          fi2 += force_3b[2];
-          Kokkos::atomic_add(&s_F[3*sa+0], force_3b[CHDIM+0]);
-          Kokkos::atomic_add(&s_F[3*sa+1], force_3b[CHDIM+1]);
-          Kokkos::atomic_add(&s_F[3*sa+2], force_3b[CHDIM+2]);
-          Kokkos::atomic_add(&s_F[3*sb+0], force_3b[2*CHDIM+0]);
-          Kokkos::atomic_add(&s_F[3*sb+1], force_3b[2*CHDIM+1]);
-          Kokkos::atomic_add(&s_F[3*sb+2], force_3b[2*CHDIM+2]);
+    for (int nsg = rank >> 2; nsg < nseg; nsg += ngrp) {
+      const int Ls = s_seg[nsg];
+      int p, q, sa;
+      decode_L(Ls, p, q, sa);
+      const int K = s_pre[Ls+1] - s_pre[Ls];
+      const int et = p*nt + q;
+      const int ia = s_info[sa];
 
-          if (EVFLAG) {
-            // ev_tally_mb(3, 3, ...), with the per-atom shares of j and k
-            // gathered per slot and i's per thread.
-            if (eflag_global) ev.evdwl += energy;
-            if (eflag_atom) {
-              const KK_FLOAT e3 = energy/3;
-              ei += e3;
-              Kokkos::atomic_add(&s_E[sa], e3);
-              Kokkos::atomic_add(&s_E[sb], e3);
-            }
-            if (vflag_either) {
-              if (vflag_global) {
-                ev.v[0] += stensor[0];
-                ev.v[1] += stensor[3];
-                ev.v[2] += stensor[5];
-                ev.v[3] += stensor[1];
-                ev.v[4] += stensor[2];
-                ev.v[5] += stensor[4];
-              }
-              if (vflag_atom) {
-                const KK_FLOAT v3[6] = {stensor[0]/3, stensor[3]/3, stensor[5]/3,
-                                        stensor[1]/3, stensor[2]/3, stensor[4]/3};
-                for (int n = 0; n < 6; n++) {
-                  vi[n] += v3[n];
-                  Kokkos::atomic_add(&s_V[6*sa+n], v3[n]);
-                  Kokkos::atomic_add(&s_V[6*sb+n], v3[n]);
-                }
-              }
-            }
-          }
+      KK_FLOAT G0[MAX_3B_POLY], Gd0[MAX_3B_POLY], G1[MAX_3B_POLY], Gd1[MAX_3B_POLY];
+      chimes_calculatorKK.template team3_build_G2<ORDER>(s_tabi[et], r, load_axis(sa),
+                                                         G0, Gd0, G1, Gd1);
+
+      for (int bt = 0; bt < K; bt += 4) {
+        const int kidx = bt + r;
+        int sb = 0;
+        bool valid = false;
+        KK_FLOAT r_jk = 1.0;
+        ChebyAxis axjk;
+        axjk.x = axjk.x2 = axjk.dx_dr = 0.0;
+        axjk.damp_fac = 1.0;
+        axjk.damp_add = 0.0;
+
+        if (kidx < K) {
+          sb = select_k(sa, q, kidx);
+          // get_dist(j,k)
+          const KK_FLOAT djk0 = s_geo[4*sb+0] - s_geo[4*sa+0];
+          const KK_FLOAT djk1 = s_geo[4*sb+1] - s_geo[4*sa+1];
+          const KK_FLOAT djk2 = s_geo[4*sb+2] - s_geo[4*sa+2];
+          r_jk = sqrt(djk0*djk0 + djk1*djk1 + djk2*djk2);
+          // compute_3B's exact cutoff tests
+          valid = (ia & E3) && (s_info[sb] & E3) && (r_jk < s_tab[4*et+1]);
+          if (valid)
+            axjk = chimes_calculatorKK.team3_jk_axis(r_jk, s_tab[4*et+3], s_tab[4*et+2],
+                                                     s_tab[4*et+1]);
         }
+
+        const int nk = (K - bt < 4) ? K - bt : 4;
+        KK_FLOAT dpoly_dx[3] = {0.0, 0.0, 0.0};
+        KK_FLOAT poly = 0.0;
+
+        // ds_bpermute addresses of the group's lanes
+        const int gbase = (rank & 0x3c) << 2;
+#pragma unroll 1
+        for (int kk = 0; kk < nk; kk++)
+          team3b_s2_step<ORDER>(chimes_calculatorKK, s_ax, kk, gbase + (kk << 2), sb, r, axjk,
+                                G0, Gd0, G1, Gd1, poly, dpoly_dx);
+
+        if ((kidx < K) && valid) finish_triplet(sa, sb, et, r_jk, poly, dpoly_dx);
+      }
+    }
+
+  } else
+#endif
+  {
+    // Stage 1: one triplet per lane.  Each wave takes runs of 64 consecutive
+    // triplets; consecutive triplets mostly share a (type_j, type_k) block,
+    // so a wave's lanes mostly read the same cube.  No barrier until the
+    // force flush.
+    const int wave = rank >> 6;
+    const int lane = rank & 63;
+    const int nwave_team = (T + 63) >> 6;
+
+    for (int g0 = wave << 6; g0 < ntrip; g0 += nwave_team << 6) {
+      const int g = g0 + lane;
+      if (g >= ntrip) continue;
+
+      // Segment holding triplet g: the last L with s_pre[L] <= g, which is
+      // never an empty one.
+      int lo = 0, hi = nL;
+      while (hi - lo > 1) {
+        const int mid = (lo + hi) >> 1;
+        if (s_pre[mid] <= g) lo = mid;
+        else hi = mid;
       }
 
+      int p, q, sa;
+      decode_L(lo, p, q, sa);
+      const int sb = select_k(sa, q, g - s_pre[lo]);
+
+      const int ia = s_info[sa];
+      const int ib = s_info[sb];
+      const int et = p*nt + q;
+
+      // get_dist(j,k), the only geometry the polynomial needs.
+      const KK_FLOAT djk0 = s_geo[4*sb+0] - s_geo[4*sa+0];
+      const KK_FLOAT djk1 = s_geo[4*sb+1] - s_geo[4*sa+1];
+      const KK_FLOAT djk2 = s_geo[4*sb+2] - s_geo[4*sa+2];
+      const KK_FLOAT r_jk = sqrt(djk0*djk0 + djk1*djk1 + djk2*djk2);
+
+      // compute_3B's exact cutoff tests: outside any of them the triplet
+      // contributes nothing.
+      if ((ia & E3) && (ib & E3) && (r_jk < s_tab[4*et+1])) {
+        KK_FLOAT poly, dpoly_dx[3];
+        chimes_calculatorKK.template compute_3B_team_poly<ORDER>(
+            r_jk, s_tabi[et], load_axis(sa), load_axis(sb), s_tab[4*et+3], s_tab[4*et+2],
+            s_tab[4*et+1], poly, dpoly_dx);
+        finish_triplet(sa, sb, et, r_jk, poly, dpoly_dx);
+      }
     }
   }
 
