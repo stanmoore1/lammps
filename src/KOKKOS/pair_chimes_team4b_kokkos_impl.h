@@ -729,12 +729,43 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
     const int qn = mi[T4_MI_QN];
     const int macc = mi[T4_MI_M];
 
-    for (int q = tr; q < qn; q += ts) {
+    // Lanes per unit: when the chunk holds fewer units than threads, a unit's
+    // coefficient groups are spread over nl adjacent lanes of one wave (every
+    // nl-th group each), their partial sums combined by shuffles, and the
+    // unit's quadruplets finished by different lanes.  Light owners otherwise
+    // leave half of their team idle here.
+    // When the chunk fits one pass of the team, the spare lanes go to the
+    // units at the front of the queue (the types with the most coefficients):
+    // first n4 units get four lanes, the next n2 two, the rest one.
+    int n4 = 0, n2 = 0;
+#if defined(LMP_CHIMES_AMD_WAVE64)
+    if (t4_hoist && (t4_lanes > 1) && (qn <= ts)) {
+      const int spare = ts - qn;
+      if ((spare >= qn) && (t4_lanes > 2)) {
+        n4 = MIN(qn, (spare - qn) / 2);
+        n2 = qn - n4;
+      } else {
+        n2 = MIN(qn, spare);
+      }
+    }
+#endif
+    const int nw = (n4 || n2) ? ts : qn;
+
+    for (int w = tr; w < nw; w += ts) {
+      int q, sub, nl;
+      if (w < 4 * n4) {
+        q = w >> 2; sub = w & 3; nl = 4;
+      } else if (w < 4 * n4 + 2 * n2) {
+        q = n4 + ((w - 4 * n4) >> 1); sub = (w - 4 * n4) & 1; nl = 2;
+      } else {
+        q = n4 + n2 + (w - 4 * n4 - 2 * n2); sub = 0; nl = 1;
+      }
+      if (q >= qn) continue;
       const unsigned int en = queue[q];
       const int sa = (int) (en & 63u);
       const int sb = (int) ((en >> 6) & 63u);
       const int g = (int) ((en >> 12) & 3u) + 1;
-      if (team4b_debug) Kokkos::atomic_add(&d_t4_stat(T4_ST_NU + T4_UMAX * TIER + g - 1), 1);
+      if (team4b_debug && (sub == 0)) Kokkos::atomic_add(&d_t4_stat(T4_ST_NU + T4_UMAX * TIER + g - 1), 1);
 
       // Entry of the slot pair (u,v), u != v.
       auto pair_entry = [&](const int s1, const int s2) {
@@ -787,13 +818,15 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
         // Groups are three records (header, two inner); the next group's records
         // are loaded before this group's (T,T') reads are issued, and all reads
         // before the arithmetic, as in the flat loop below.
-        if (c0 < c1) {
-          typename CF::Team4BRec hd = cf.d_t4_hrec(c0);
-          typename CF::Team4BRec e1 = cf.d_t4_hrec(c0 + 1);
-          typename CF::Team4BRec e2 = cf.d_t4_hrec(c0 + 2);
+        const int gstride = 3 * nl;
+        const int rb = c0 + 3 * sub;
+        if (rb < c1) {
+          typename CF::Team4BRec hd = cf.d_t4_hrec(rb);
+          typename CF::Team4BRec e1 = cf.d_t4_hrec(rb + 1);
+          typename CF::Team4BRec e2 = cf.d_t4_hrec(rb + 2);
 
-          for (int r = c0; r < c1; r += 3) {
-            const int rn = (r + 3 < c1) ? r + 3 : r;
+          for (int r = rb; r < c1; r += gstride) {
+            const int rn = (r + gstride < c1) ? r + gstride : r;
             const typename CF::Team4BRec nh = cf.d_t4_hrec(rn);
             const typename CF::Team4BRec n1 = cf.d_t4_hrec(rn + 1);
             const typename CF::Team4BRec n2 = cf.d_t4_hrec(rn + 2);
@@ -857,6 +890,16 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
             e2 = n2;
           }
         }
+
+#if defined(LMP_CHIMES_AMD_WAVE64)
+        // combine the unit's lanes; every lane ends with the full sums
+        for (int o = 1; o < nl; o <<= 1)
+          for (int j = 0; j < T4_UMAX; j++) {
+            if ((j > 0) && (j >= g)) continue;
+            Eq[j] += __shfl_xor(Eq[j], o, 64);
+            for (int p = 0; p < 6; p++) Fq[j][p] += __shfl_xor(Fq[j][p], o, 64);
+          }
+#endif
       } else {
         // poly_4B_permuted, with each basis value read from shared memory at the
         // coefficient's power instead of selected from a register array.  Two
@@ -919,7 +962,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
 
       // compute_4B from here on, per quadruplet of the unit.
       for (int j = 0; j < T4_UMAX; j++) {
-        if (j >= g) continue;
+        if ((j >= g) || ((j & (nl - 1)) != sub)) continue;
 
         const int sc = scq[j];
         const KK_FLOAT *const b2 = ent + sc * ES;
@@ -1295,6 +1338,8 @@ void PairCHIMESKokkos<DeviceType>::team4b_select()
     t4_hoist = ((e = getenv("CHIMES_T4_HOIST"))) ? atoi(e) : 1;
     t4_unit = ((e = getenv("CHIMES_T4_UNIT"))) ? atoi(e) : T4_UMAX;
     t4_unit = MAX(1, MIN(t4_unit, T4_UMAX));
+    t4_lanes = ((e = getenv("CHIMES_T4_LANES"))) ? atoi(e) : 4;
+    t4_lanes = (t4_lanes >= 4) ? 4 : ((t4_lanes >= 2) ? 2 : 1);
     if (t4_tsize[0] < 64) t4_tsize[0] = 64;
     if (t4_tsize[0] > 256) t4_tsize[0] = 256;
     t4_tsize[0] = (t4_tsize[0] / 64) * 64;
