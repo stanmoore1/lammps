@@ -17,7 +17,9 @@
 
 #ifdef PAIR_CLASS
 
-PairStyle(chimesFF, PairCHIMES);    // PairStyle(key, class)
+// clang-format off
+PairStyle(chimesFF,PairCHIMES);
+// clang-format on
 
 #else
 
