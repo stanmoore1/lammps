@@ -79,7 +79,8 @@ int chimesFF::get_proper_pair(string ty1, string ty2)
 }
 
 chimesFF::chimesFF(const chimesFF &o, LeanCopy) :
-    rank(o.rank), natmtyps(o.natmtyps), poly_orders(o.poly_orders),
+    rank(o.rank), echo(o.echo), close_pairs(o.close_pairs), natmtyps(o.natmtyps),
+    poly_orders(o.poly_orders),
     mono_max_growth(o.mono_max_growth), dense_coeffs(o.dense_coeffs), fcut_type(o.fcut_type),
     fcut_var(o.fcut_var), inner_smooth_distance(o.inner_smooth_distance),
     n_pair_maps(o.n_pair_maps), n_trip_maps(o.n_trip_maps), n_quad_maps(o.n_quad_maps),
@@ -120,7 +121,7 @@ void chimesFF::init(int mpi_rank)
 
 void chimesFF::print_pretty_stuff()
 {
-  if (rank == 0) {
+  if (echo_on()) {
     cout << "chimesFF: " << endl;
     cout << "chimesFF: "
          << "01000011011010001001001010011010100010101010011 "
@@ -215,7 +216,7 @@ void chimesFF::read_parameters(string paramfile)
   ifstream param_file;
   param_file.open(paramfile.data());
 
-  if (rank == 0) cout << "chimesFF: " << "Reading parameters from file: " << paramfile << endl;
+  if (echo_on()) cout << "chimesFF: " << "Reading parameters from file: " << paramfile << endl;
 
   if (!param_file.is_open()) throw chimesFFError("Cannot open parameter file " + paramfile);
 
@@ -255,7 +256,7 @@ void chimesFF::read_parameters(string paramfile)
 
       while (poly_orders.size() < 3) poly_orders.push_back(0);
 
-      if (rank == 0) {
+      if (echo_on()) {
         cout << "chimesFF: " << "Using respective 2, 3, and 4-body orders of: " << poly_orders[0]
              << " " << poly_orders[1] << " " << poly_orders[2] << endl;
 
@@ -282,7 +283,7 @@ void chimesFF::read_parameters(string paramfile)
 
       natmtyps = stoi(tmp_str_items[2]);
 
-      if (rank == 0) cout << "chimesFF: " << "Will consider " << natmtyps << " atom types:" << endl;
+      if (echo_on()) cout << "chimesFF: " << "Will consider " << natmtyps << " atom types:" << endl;
 
       energy_offsets.resize(natmtyps);
 
@@ -298,7 +299,7 @@ void chimesFF::read_parameters(string paramfile)
         atmtyps[i] = tmp_str_items[1];
         masses[i] = stod(tmp_str_items[3]);
 
-        if (rank == 0) cout << "chimesFF: " << "\t" << i << " " << atmtyps[i] << endl;
+        if (echo_on()) cout << "chimesFF: " << "\t" << i << " " << atmtyps[i] << endl;
       }
     }
 
@@ -307,7 +308,7 @@ void chimesFF::read_parameters(string paramfile)
 
       no_pairs = stoi(tmp_str_items[2]);
 
-      if (rank == 0)
+      if (echo_on())
         cout << "chimesFF: " << "Will consider " << no_pairs << " atom pair types" << endl;
     }
 
@@ -334,11 +335,11 @@ void chimesFF::read_parameters(string paramfile)
         int pair_input_version = 0;
 
         if (tmp_no_items == 8) {
-          if (rank == 0 && i == 0)
+          if (echo_on() && (i == 0))
             cout << "chimesFF: Detected version 1 pair specification (with S_DELTA)\n";
           pair_input_version = 1;
         } else if (tmp_no_items == 7) {
-          if (rank == 0 && i == 0)
+          if (echo_on() && (i == 0))
             cout << "chimesFF: Detected version 2 pair specification (no S_DELTA)\n";
           pair_input_version = 2;
         } else {
@@ -350,7 +351,7 @@ void chimesFF::read_parameters(string paramfile)
         pair_params_atm_chem_1[i] = tmp_str_items[1];
         pair_params_atm_chem_2[i] = tmp_str_items[2];
 
-        if (rank == 0)
+        if (echo_on())
           cout << "chimesFF: " << "\t" << i << " " << pair_params_atm_chem_1[i] << " "
                << pair_params_atm_chem_2[i] << endl;
 
@@ -389,18 +390,18 @@ void chimesFF::read_parameters(string paramfile)
 
       xform_style = tmp_xform_style;
 
-      if (rank == 0) cout << "chimesFF: " << "Read the following pair type information:" << endl;
+      if (echo_on()) cout << "chimesFF: " << "Read the following pair type information:" << endl;
 
       for (int i = 0; i < no_pairs; i++) {
-        if (rank == 0)
+        if (echo_on())
           cout << "chimesFF: " << "\t" << pair_params_atm_chem_1[i] << " "
                << pair_params_atm_chem_2[i] << " r_cut_in: " << fixed << right << setprecision(5)
                << chimes_2b_cutoff[i][0] << " r_cut_out: " << chimes_2b_cutoff[i][1] << " "
                << xform_style;
 
         if (xform_style == "MORSE") {
-          if (rank == 0) cout << " " << morse_var[i] << endl;
-        } else if (rank == 0)
+          if (echo_on()) cout << " " << morse_var[i] << endl;
+        } else if (echo_on())
           cout << endl;
       }
     }
@@ -416,13 +417,13 @@ void chimesFF::read_parameters(string paramfile)
         throw chimesFFError("Unknown FCUT TYPE " + tmp_str_items[2] +
                             " in the parameter file; it must be CUBIC or TERSOFF");
 
-      if (rank == 0) cout << "chimesFF: " << "Will use cutoff style " << tmp_str_items[2] << endl;
+      if (echo_on()) cout << "chimesFF: " << "Will use cutoff style " << tmp_str_items[2] << endl;
 
       if (fcut_type == fcutType::TERSOFF) {
         fcut_var = stod(tmp_str_items[3]);
 
-        if (rank == 0) cout << " " << fcut_var << endl;
-      } else if (rank == 0)
+        if (echo_on()) cout << " " << fcut_var << endl;
+      } else if (echo_on())
         cout << endl;
     }
 
@@ -431,7 +432,7 @@ void chimesFF::read_parameters(string paramfile)
 
       penalty_params[0] = stod(tmp_str_items[4]);
 
-      if (rank == 0)
+      if (echo_on())
         cout << "chimesFF: " << "Will use penalty distance: " << penalty_params[0] << endl;
     }
 
@@ -440,7 +441,7 @@ void chimesFF::read_parameters(string paramfile)
 
       penalty_params[1] = stod(tmp_str_items[4]);
 
-      if (rank == 0)
+      if (echo_on())
         cout << "chimesFF: " << "Will use penalty scaling: " << penalty_params[1] << endl;
     }
 
@@ -453,7 +454,7 @@ void chimesFF::read_parameters(string paramfile)
 
       // Expects atom offsets in the same order as atom types were provided originally
 
-      if (rank == 0) cout << "chimesFF: " << "Will use single atom energy offsets: " << endl;
+      if (echo_on()) cout << "chimesFF: " << "Will use single atom energy offsets: " << endl;
 
       int tmp_idx;
 
@@ -464,7 +465,7 @@ void chimesFF::read_parameters(string paramfile)
 
         energy_offsets[tmp_idx - 1] = stod(tmp_str_items[3]);
 
-        if (rank == 0)
+        if (echo_on())
           cout << "chimesFF: " << "\t" << tmp_idx << " " << atmtyps[tmp_idx - 1] << " "
                << energy_offsets[tmp_idx - 1] << endl;
       }
@@ -487,7 +488,7 @@ void chimesFF::read_parameters(string paramfile)
 
       tmp_int = stoi(tmp_str_items[2]);
 
-      if (rank == 0)
+      if (echo_on())
         cout << "chimesFF: " << "Read 2B parameters for pair: " << tmp_int << " "
              << tmp_str_items[3] << " " << tmp_str_items[4] << endl;
 
@@ -504,7 +505,7 @@ void chimesFF::read_parameters(string paramfile)
         chimes_2b_pows[tmp_int].push_back(stoi(tmp_str_items[0]));
         chimes_2b_params[tmp_int].push_back(stod(tmp_str_items[1]));
 
-        if (rank == 0)
+        if (echo_on())
           cout << "chimesFF: " << "\t" << chimes_2b_pows[tmp_int][i] << " "
                << chimes_2b_params[tmp_int][i] << endl;
       }
@@ -522,7 +523,7 @@ void chimesFF::read_parameters(string paramfile)
 
       atom_int_prpr_map.resize(n_pair_maps);
 
-      if (rank == 0)
+      if (echo_on())
         cout << "chimesFF: " << "Built the following 2-body pair \"slow\" map:" << endl;
 
       for (int i = 0; i < n_pair_maps; i++) {
@@ -532,12 +533,12 @@ void chimesFF::read_parameters(string paramfile)
         atom_idx_pair_map[i] = stoi(tmp_str_items[0]);
         atom_typ_pair_map[i] = tmp_str_items[1];
 
-        if (rank == 0)
+        if (echo_on())
           cout << "chimesFF: " << "\t" << atom_idx_pair_map[i] << " " << atom_typ_pair_map[i]
                << "(i: " << i << ")" << endl;
       }
 
-      if (rank == 0)
+      if (echo_on())
         cout << "chimesFF: " << "Built the following 2-body pair \"fast\" map:" << endl;
 
       atom_int_pair_map.resize((natmtyps - 1) * natmtyps + (natmtyps - 1) +
@@ -558,7 +559,7 @@ void chimesFF::read_parameters(string paramfile)
           atom_int_prpr_map[i * natmtyps + j] =
               pair_params_atm_chem_1[tmp_int] + pair_params_atm_chem_2[tmp_int];
 
-          if (rank == 0)
+          if (echo_on())
             cout << "chimesFF: " << "\t" << tmp_str << ": " << i * natmtyps + j << " "
                  << atom_int_pair_map[i * natmtyps + j] << endl;
         }
@@ -610,7 +611,7 @@ void chimesFF::read_parameters(string paramfile)
         trip_params_atm_chems[tmp_int].push_back(tmp_str_items[4]);
         trip_params_atm_chems[tmp_int].push_back(tmp_str_items[5]);
 
-        if (rank == 0)
+        if (echo_on())
           cout << "chimesFF: " << "Read 3B parameters for triplet: " << tmp_int << " "
                << trip_params_atm_chems[tmp_int][0] << " " << trip_params_atm_chems[tmp_int][1]
                << " " << trip_params_atm_chems[tmp_int][2] << endl;
@@ -639,7 +640,7 @@ void chimesFF::read_parameters(string paramfile)
           chimes_3b_powers[tmp_int].push_back(tmp_int_vec);
           chimes_3b_params[tmp_int].push_back(stod(tmp_str_items[6]));
 
-          if (rank == 0)
+          if (echo_on())
             cout << "chimesFF: " << "\t" << chimes_3b_powers[tmp_int][i][0] << " "
                  << chimes_3b_powers[tmp_int][i][1] << " " << chimes_3b_powers[tmp_int][i][2] << " "
                  << chimes_3b_params[tmp_int][i] << endl;
@@ -657,7 +658,7 @@ void chimesFF::read_parameters(string paramfile)
         atom_idx_trip_map.resize(n_trip_maps);
         atom_typ_trip_map.resize(n_trip_maps);
 
-        if (rank == 0)
+        if (echo_on())
           cout << "chimesFF: " << "Built the following 3-body pair \"slow\" map:" << endl;
 
         for (int i = 0; i < n_trip_maps; i++) {
@@ -667,12 +668,12 @@ void chimesFF::read_parameters(string paramfile)
           atom_idx_trip_map[i] = stoi(tmp_str_items[0]);
           atom_typ_trip_map[i] = tmp_str_items[1];
 
-          if (rank == 0)
+          if (echo_on())
             cout << "chimesFF: " << "\t" << atom_idx_trip_map[i] << " " << atom_typ_trip_map[i]
                  << endl;
         }
 
-        if (rank == 0)
+        if (echo_on())
           cout << "chimesFF: " << "Built the following 3-body pair \"fast\" map:" << endl;
 
         atom_int_trip_map.resize(natmtyps * natmtyps * natmtyps);
@@ -699,7 +700,7 @@ void chimesFF::read_parameters(string paramfile)
 
               atom_int_trip_map[tmp_idx] = atom_idx_trip_map[tmp_int];
 
-              if (rank == 0)
+              if (echo_on())
                 cout << "chimesFF: " << "\t" << tmp_idx << " " << atom_int_trip_map[tmp_idx]
                      << endl;
             }
@@ -757,7 +758,7 @@ void chimesFF::read_parameters(string paramfile)
       if (line.find("SPECIAL 3B S_MAXIM:") != string::npos) {
         split_line(line, tmp_str_items);
 
-        if (rank == 0)
+        if (echo_on())
           cout << "chimesFF: " << "Set the following special 3-body outer cutoffs: " << endl;
 
         if (tmp_str_items[3] == "ALL") {
@@ -803,7 +804,7 @@ void chimesFF::read_parameters(string paramfile)
         }
 
         for (int i = 0; i < ntrips; i++)
-          if (rank == 0)
+          if (echo_on())
             cout << "chimesFF: " << "\t" << i << " " << chimes_3b_cutoff[i][1][0] << " "
                  << chimes_3b_cutoff[i][1][1] << " " << chimes_3b_cutoff[i][1][2] << endl;
       }
@@ -811,7 +812,7 @@ void chimesFF::read_parameters(string paramfile)
       if (line.find("SPECIAL 3B S_MINIM:") != string::npos) {
         split_line(line, tmp_str_items);
 
-        if (rank == 0)
+        if (echo_on())
           cout << "chimesFF: " << "Set the following special 3-body inner cutoffs: " << endl;
 
         if (tmp_str_items[3] == "ALL") {
@@ -857,7 +858,7 @@ void chimesFF::read_parameters(string paramfile)
         }
 
         for (int i = 0; i < ntrips; i++)
-          if (rank == 0)
+          if (echo_on())
             cout << "chimesFF: " << "\t" << i << " " << chimes_3b_cutoff[i][0][0] << " "
                  << chimes_3b_cutoff[i][0][1] << " " << chimes_3b_cutoff[i][0][2] << endl;
       }
@@ -907,7 +908,7 @@ void chimesFF::read_parameters(string paramfile)
         quad_params_atm_chems[tmp_int].push_back(tmp_str_items[5]);
         quad_params_atm_chems[tmp_int].push_back(tmp_str_items[6]);
 
-        if (rank == 0)
+        if (echo_on())
           cout << "chimesFF: " << "Read 4B parameters for quadruplets: " << tmp_int << " "
                << quad_params_atm_chems[tmp_int][0] << " " << quad_params_atm_chems[tmp_int][1]
                << " " << quad_params_atm_chems[tmp_int][2] << " "
@@ -946,7 +947,7 @@ void chimesFF::read_parameters(string paramfile)
 
           chimes_4b_params[tmp_int].push_back(stod(tmp_str_items[9]));
 
-          if (rank == 0)
+          if (echo_on())
             cout << "chimesFF: " << "\t" << chimes_4b_powers[tmp_int][i][0] << " "
                  << chimes_4b_powers[tmp_int][i][1] << " " << chimes_4b_powers[tmp_int][i][2] << " "
                  << chimes_4b_powers[tmp_int][i][3] << " " << chimes_4b_powers[tmp_int][i][4] << " "
@@ -965,7 +966,7 @@ void chimesFF::read_parameters(string paramfile)
         atom_idx_quad_map.resize(n_quad_maps);
         atom_typ_quad_map.resize(n_quad_maps);
 
-        if (rank == 0)
+        if (echo_on())
           cout << "chimesFF: " << "Built the following 4-body pair \"slow\" map:" << endl;
 
         for (int i = 0; i < n_quad_maps; i++) {
@@ -975,12 +976,12 @@ void chimesFF::read_parameters(string paramfile)
           atom_idx_quad_map[i] = stoi(tmp_str_items[0]);
           atom_typ_quad_map[i] = tmp_str_items[1];
 
-          if (rank == 0)
+          if (echo_on())
             cout << "chimesFF: " << "\t" << atom_idx_quad_map[i] << " " << atom_typ_quad_map[i]
                  << endl;
         }
 
-        if (rank == 0)
+        if (echo_on())
           cout << "chimesFF: " << "Built the following 4-body pair \"fast\" map:" << endl;
 
         atom_int_quad_map.resize(natmtyps * natmtyps * natmtyps * natmtyps);
@@ -1018,7 +1019,7 @@ void chimesFF::read_parameters(string paramfile)
 
                 atom_int_quad_map[tmp_idx] = atom_idx_quad_map[tmp_int];
 
-                if (rank == 0)
+                if (echo_on())
                   cout << "chimesFF: " << "\t" << tmp_idx << " " << atom_int_quad_map[tmp_idx]
                        << endl;
               }
@@ -1088,7 +1089,7 @@ void chimesFF::read_parameters(string paramfile)
       if (line.find("SPECIAL 4B S_MAXIM:") != string::npos) {
         split_line(line, tmp_str_items);
 
-        if (rank == 0)
+        if (echo_on())
           cout << "chimesFF: " << "Set the following special 4-body outer cutoffs: " << endl;
 
         if (tmp_str_items[3] == "ALL") {
@@ -1149,7 +1150,7 @@ void chimesFF::read_parameters(string paramfile)
         }
 
         for (int i = 0; i < nquads; i++) {
-          if (rank == 0)
+          if (echo_on())
             cout << "chimesFF: " << "\t" << i << " " << chimes_4b_cutoff[i][1][0] << " "
                  << chimes_4b_cutoff[i][1][1] << " " << chimes_4b_cutoff[i][1][2] << " "
                  << chimes_4b_cutoff[i][1][3] << " " << chimes_4b_cutoff[i][1][4] << " "
@@ -1160,7 +1161,7 @@ void chimesFF::read_parameters(string paramfile)
       if (line.find("SPECIAL 4B S_MINIM:") != string::npos) {
         split_line(line, tmp_str_items);
 
-        if (rank == 0)
+        if (echo_on())
           cout << "chimesFF: " << "Set the following special 4-body inner cutoffs: " << endl;
 
         if (tmp_str_items[3] == "ALL") {
@@ -1230,7 +1231,7 @@ void chimesFF::read_parameters(string paramfile)
         }
 
         for (int i = 0; i < nquads; i++) {
-          if (rank == 0)
+          if (echo_on())
             cout << "chimesFF: " << "\t" << i << " " << chimes_4b_cutoff[i][1][0] << " "
                  << chimes_4b_cutoff[i][1][1] << " " << chimes_4b_cutoff[i][1][2] << " "
                  << chimes_4b_cutoff[i][1][3] << " " << chimes_4b_cutoff[i][1][4] << " "
@@ -1952,7 +1953,7 @@ double chimesFF::max_cutoff_2B(bool silent)
   for (int i = 0; i < chimes_2b_cutoff.size(); i++)
     if (chimes_2b_cutoff[i][1] > max) max = chimes_2b_cutoff[i][1];
 
-  if ((rank == 0) && (!silent))
+  if (echo_on() && (!silent))
     cout << "chimesFF: " << "\t" << "Setting 2-body max cutoff to: " << max << endl;
 
   return max;
@@ -1965,7 +1966,7 @@ double chimesFF::max_cutoff_3B(bool silent)
 
   double max = max_cutoff(chimes_3b_cutoff.size(), chimes_3b_cutoff);
 
-  if ((rank == 0) && (!silent))
+  if (echo_on() && (!silent))
     cout << "chimesFF: " << "\t" << "Setting 3-body max cutoff to: " << max << endl;
 
   return max;
@@ -1977,10 +1978,35 @@ double chimesFF::max_cutoff_4B(bool silent)
 
   double max = max_cutoff(chimes_4b_cutoff.size(), chimes_4b_cutoff);
 
-  if ((rank == 0) && (!silent))
+  if (echo_on() && (!silent))
     cout << "chimesFF: " << "\t" << "Setting 4-body max cutoff to: " << max << endl;
 
   return max;
+}
+
+int chimesFF::num_types(int nbody) const
+{
+  if (nbody == 2) return (int) ncoeffs_2b.size();
+  if ((nbody == 3) && (poly_orders[1] > 0)) return (int) ncoeffs_3b.size();
+  if ((nbody == 4) && (poly_orders[2] > 0)) return (int) ncoeffs_4b.size();
+
+  return 0;
+}
+
+int64_t chimesFF::num_coeffs(int nbody) const
+{
+  const vector<int> *nc = nullptr;
+
+  if (nbody == 2) nc = &ncoeffs_2b;
+  if ((nbody == 3) && (poly_orders[1] > 0)) nc = &ncoeffs_3b;
+  if ((nbody == 4) && (poly_orders[2] > 0)) nc = &ncoeffs_4b;
+
+  int64_t n = 0;
+
+  if (nc)
+    for (const int c : *nc) n += c;
+
+  return n;
 }
 
 void chimesFF::set_atomtypes(vector<string> &type_list)
@@ -4038,7 +4064,7 @@ void chimesFF::densify_3B(int &ncoeffs3, vector<vector<int>> &powers_3b, vector<
     }
   }
 
-  if (rank == 0) cout << "chimesFF: Maximum 3-B power found = " << max_pow3b << endl;
+  if (echo_on()) cout << "chimesFF: Maximum 3-B power found = " << max_pow3b << endl;
 
   int dim1 = max_pow3b + 1;
   int dim = dim1 * dim1 * dim1;
@@ -4083,7 +4109,7 @@ void chimesFF::densify_4B(int &ncoeffs4, vector<vector<int>> &powers_4b, vector<
     }
   }
 
-  if (rank == 0) cout << "chimesFF: Maximum 4-B power found = " << max_pow4b << endl;
+  if (echo_on()) cout << "chimesFF: Maximum 4-B power found = " << max_pow4b << endl;
 
   int dim1 = max_pow4b + 1;
   int dim = dim1 * dim1 * dim1 * dim1 * dim1 * dim1;

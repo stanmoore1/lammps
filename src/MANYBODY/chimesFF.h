@@ -8,11 +8,14 @@
 #define _chimesFF_h
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -333,6 +336,37 @@ struct chimesGroupedPoly {
   vector<int> mono_start;
 };
 
+// Tallies the pair distances that were shorter than the model allows: inside
+// the penalty region (r < r_in + penalty distance) of a 2-body term, and below
+// the inner cutoff r_in of a 2-body term or of a pair of a 3- or 4-body
+// cluster.  Every evaluation counts, so a pair that stays close counts once
+// per step, and in many-body terms once per cluster.  The counters are atomic
+// because several threads may share one calculator.
+
+struct chimesCloseCount {
+  std::atomic<int64_t> n_penalty{0};
+  std::atomic<int64_t> n_inner_2b{0};
+  std::atomic<int64_t> n_inner_mb{0};
+  std::atomic<double> r_min{std::numeric_limits<double>::max()};
+
+  void add(std::atomic<int64_t> &n, const double r)
+  {
+    n.fetch_add(1, std::memory_order_relaxed);
+
+    double cur = r_min.load(std::memory_order_relaxed);
+
+    while ((r < cur) && !r_min.compare_exchange_weak(cur, r, std::memory_order_relaxed)) {}
+  }
+
+  void clear()
+  {
+    n_penalty = 0;
+    n_inner_2b = 0;
+    n_inner_mb = 0;
+    r_min = std::numeric_limits<double>::max();
+  }
+};
+
 class chimesFF {
  public:
   ////////////////////////
@@ -340,6 +374,16 @@ class chimesFF {
   ////////////////////////
 
   int rank;        // Used to prevent multiple cout statements when accessed from MPI
+
+  // By default the calculator prints, from rank 0, what it reads from the
+  // parameter file, and a line for every pair closer than the model allows.
+  // A program may turn the first off (echo) and collect the second in a
+  // tally instead (close_pairs), to report both its own way.
+
+  bool echo = true;
+  chimesCloseCount *close_pairs = nullptr;
+
+  bool echo_on() const { return echo && (rank == 0); }
   int natmtyps;    // How many atom types are defined for this force field?
 
   vector<int>
@@ -421,6 +465,13 @@ class chimesFF {
   double max_cutoff_2B(bool silent = false);    // Returns the largest 2B cutoff
   double max_cutoff_3B(bool silent = false);    // Returns the largest 3B cutoff
   double max_cutoff_4B(bool silent = false);    // Returns the largest 4B cutoff
+
+  // The size of the model, for a summary of what was read: the number of
+  // pair (nbody = 2), triplet (3), or quadruplet (4) types and the total
+  // number of their coefficients.
+
+  int num_types(int nbody) const;
+  int64_t num_coeffs(int nbody) const;
 
   void set_atomtypes(vector<string> &type_list);
 
@@ -976,10 +1027,14 @@ inline void chimesFF::get_penalty(const double dx, const int &pair_idx, const do
 
     force_scalar = -3.0 * r_penalty * r_penalty * penalty_params[1];
 
-    cout << "chimesFF: " << "Warning: Adding penalty in 2B Cheby calc, r < rmin+penalty_dist "
-         << fixed << dx << " " << inner_cutoff + penalty_params[0] << " pair type: " << pair_idx
-         << endl;
-    cout << "chimesFF: " << "\t...Penalty potential = " << E_penalty << endl;
+    if (close_pairs)
+      close_pairs->add(close_pairs->n_penalty, dx);
+    else {
+      cout << "chimesFF: " << "Warning: Adding penalty in 2B Cheby calc, r < rmin+penalty_dist "
+           << fixed << dx << " " << inner_cutoff + penalty_params[0] << " pair type: " << pair_idx
+           << endl;
+      cout << "chimesFF: " << "\t...Penalty potential = " << E_penalty << endl;
+    }
   }
 }
 
@@ -1158,9 +1213,14 @@ inline void chimesFF::set_cheby_polys(vector<double> &Tn, vector<double> &Tnd, d
     tnd[0] = 0.0;
   } else    // out_of_range == true
   {
-    cout << "Warning: An intermolecular distance less than the inner cutoff = " << sc.inner
-         << " was found\n ";
-    cout << "         Distance = " << dx_orig << endl;
+    if (close_pairs)
+      close_pairs->add((bodiedness_idx == 0) ? close_pairs->n_inner_2b : close_pairs->n_inner_mb,
+                       dx_orig);
+    else {
+      cout << "Warning: An intermolecular distance less than the inner cutoff = " << sc.inner
+           << " was found\n ";
+      cout << "         Distance = " << dx_orig << endl;
+    }
 
     set_polys_out_of_range(Tn, Tnd, dx_orig, x, poly_orders[bodiedness_idx], sc.inner, exprlen,
                            dx_dr);

@@ -35,7 +35,6 @@
 #include "string.h"
 #include "update.h"
 
-#include <iostream>
 #include <vector>
 
 using namespace LAMMPS_NS;
@@ -66,7 +65,15 @@ PairCHIMES::PairCHIMES(LAMMPS *lmp) : Pair(lmp)
 
   const int me = comm->me;
 
+  // chimesFF on its own prints everything it reads from the parameter file
+  // and a line for every pair closer than the model allows, from every
+  // processor.  Here coeff() prints a summary of the model instead, and the
+  // close pairs are tallied and reported once per run, by finish().
+
+  close_count = new chimesCloseCount;
+
   chimes_calculator = new chimesFF();
+  chimes_calculator->echo = false;
 
   chimes_calculator->init(me);
 
@@ -88,17 +95,6 @@ PairCHIMES::PairCHIMES(LAMMPS *lmp) : Pair(lmp)
 
   n_3mers = 0;
   n_4mers = 0;
-
-  if (chimes_calculator->rank == 0) {
-    std::cout << std::endl;
-    std::cout << "************************* WARNING (pair_style chimesFF) ************************"
-              << std::endl;
-    std::cout << "Assuming n-body interactions have longer cutoffs than all (n+1)-body interactions"
-              << std::endl;
-    std::cout << "************************* WARNING (pair_style chimesFF) ************************"
-              << std::endl;
-    std::cout << std::endl;
-  }
 }
 
 PairCHIMES::~PairCHIMES()
@@ -111,6 +107,7 @@ PairCHIMES::~PairCHIMES()
   }
 
   delete chimes_calculator;
+  delete close_count;
 }
 
 void PairCHIMES::settings(int narg, char **arg)
@@ -161,17 +158,22 @@ void PairCHIMES::coeff(int narg, char **arg)
 
   if (filepath.empty()) error->all(FLERR, "Cannot open ChIMES parameter file {}", arg[2]);
 
-  if (comm->me == 0) {
-    const std::string date = utils::get_potential_date(filepath, "ChIMES");
-    const std::string units = utils::get_potential_units(filepath, "ChIMES");
+  std::string date;
 
-    if (!date.empty())
-      utils::logmesg(lmp, "Reading ChIMES parameter file {} with DATE: {}\n", arg[2], date);
+  if (comm->me == 0) {
+    date = utils::get_potential_date(filepath, "ChIMES");
+    const std::string units = utils::get_potential_units(filepath, "ChIMES");
 
     if (!units.empty() && (units != update->unit_style))
       error->one(FLERR, "ChIMES parameter file {} requires {} units but {} units are in use",
                  arg[2], units, update->unit_style);
   }
+
+  // Set again here rather than only in the constructor: an accelerated
+  // variant replaces the calculator after that.
+
+  chimes_calculator->echo = false;
+  chimes_calculator->close_pairs = close_count;
 
   // chimesFF reports a parameter file it cannot use by throwing chimesFFError
   // with a message for the user.  std::stoi and std::stod, which it reads the
@@ -224,6 +226,51 @@ void PairCHIMES::coeff(int narg, char **arg)
   maxcut_2b = chimes_calculator->max_cutoff_2B();
   maxcut_3b = chimes_calculator->max_cutoff_3B();
   maxcut_4b = chimes_calculator->max_cutoff_4B();
+
+  if (comm->me == 0) {
+    const std::vector<int> &order = chimes_calculator->poly_orders;
+    std::string elements;
+
+    for (const auto &e : chimes_calculator->atmtyps) elements += " " + e;
+
+    std::string mesg = fmt::format("Reading ChIMES parameter file {}", arg[2]);
+
+    if (!date.empty()) mesg += fmt::format(" with DATE: {}", date);
+
+    mesg += fmt::format("\n  elements:{}\n  2-body: order {}, {} pair types, {} coefficients, "
+                        "largest cutoff {}\n",
+                        elements, order[0], chimes_calculator->num_types(2),
+                        chimes_calculator->num_coeffs(2), maxcut_2b);
+
+    if (order[1] > 0)
+      mesg += fmt::format("  3-body: order {}, {} triplet types, {} coefficients, largest "
+                          "cutoff {}\n",
+                          order[1], chimes_calculator->num_types(3),
+                          chimes_calculator->num_coeffs(3), maxcut_3b);
+
+    if (order[2] > 0)
+      mesg += fmt::format("  4-body: order {}, {} quadruplet types, {} coefficients, largest "
+                          "cutoff {}\n",
+                          order[2], chimes_calculator->num_types(4),
+                          chimes_calculator->num_coeffs(4), maxcut_4b);
+
+    utils::logmesg(lmp, mesg);
+
+    // The neighbor list of a pair of atom types reaches as far as the 2-body
+    // cutoff of that pair (see init_one), and the clusters are found in it.
+
+    double mincut_2b = maxcut_2b;
+
+    for (const auto &c : cutoff_2b) mincut_2b = MIN(mincut_2b, c[1]);
+
+    const double maxcut_mb = MAX((order[1] > 0) ? maxcut_3b : 0.0, (order[2] > 0) ? maxcut_4b : 0.0);
+
+    if (maxcut_mb > mincut_2b)
+      error->warning(FLERR, "The largest 3- or 4-body cutoff {} of ChIMES parameter file {} is "
+                     "larger than its smallest 2-body cutoff {}; clusters with a pair distance "
+                     "beyond the 2-body cutoff of that pair are missed", maxcut_mb, arg[2],
+                     mincut_2b);
+  }
 }
 
 void PairCHIMES::allocate()
@@ -1105,6 +1152,38 @@ void PairCHIMES::set_chimes_type()
                  "parameter file:{}", atom->mass[i], i, elements);
     }
   }
+}
+
+/* ----------------------------------------------------------------------
+   Report the pair distances that came closer than the model allows once at
+   the end of a run, summed over all processors, instead of the line per pair
+   and step that chimesFF would print on every processor.
+------------------------------------------------------------------------- */
+
+void PairCHIMES::finish()
+{
+  bigint local[3], total[3];
+  double rmin;
+
+  local[0] = close_count->n_penalty;
+  local[1] = close_count->n_inner_2b;
+  local[2] = close_count->n_inner_mb;
+
+  MPI_Allreduce(local, total, 3, MPI_LMP_BIGINT, MPI_SUM, world);
+
+  const double rmin_local = close_count->r_min;
+
+  MPI_Allreduce(&rmin_local, &rmin, 1, MPI_DOUBLE, MPI_MIN, world);
+
+  close_count->clear();
+
+  if ((comm->me != 0) || ((total[0] == 0) && (total[1] == 0) && (total[2] == 0))) return;
+
+  error->warning(FLERR, "Pair style chimesFF: during this run atoms came closer than the ChIMES "
+                 "model allows: {} 2-body pair distances inside the penalty region, {} below the "
+                 "2-body inner cutoff, and {} below the inner cutoff of a 3- or 4-body cluster "
+                 "(summed over all steps; shortest distance {:.4} Angstrom)",
+                 total[0], total[1], total[2], rmin);
 }
 
 /* ----------------------------------------------------------------------

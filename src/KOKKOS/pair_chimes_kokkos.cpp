@@ -69,6 +69,7 @@ PairCHIMESKokkos<DeviceType>::PairCHIMESKokkos(LAMMPS *lmp) : PairCHIMES(lmp)
  error->all(FLERR,"Cannot (yet) use fingerprint with pair_style chimes/kk");
 #endif
 
+  chimes_calculatorKK.echo = false;     // see PairCHIMES::PairCHIMES()
   chimes_calculatorKK.init(comm->me);   // chimesFF instance
 
   delete chimes_calculator;

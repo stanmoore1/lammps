@@ -57,6 +57,12 @@ class PairCHIMES : public Pair {
 
   chimesFF *chimes_calculator;    // chimesFF instance
 
+  // Pairs closer than the model allows, counted between finish() calls.
+  // Held by pointer since the counters are atomic, which a KOKKOS variant,
+  // copied for every kernel launch, could not copy.
+
+  chimesCloseCount *close_count;
+
   char *chimesFF_paramfile;    // ChIMES parameter file
 
   std::vector<int>
@@ -178,6 +184,7 @@ class PairCHIMES : public Pair {
   virtual void allocate();
   double init_one(int i, int j) override;
   void compute(int eflag, int vflag) override;
+  void finish() override;
   virtual void build_mb_neighlists();
   // Counting sort of a cluster list by packed atom-type index, so the compute
   // loops see runs of one type and can batch them.  The width is a template

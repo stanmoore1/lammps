@@ -126,11 +126,13 @@ training data:
 
 For pair distances below :math:`r_\mathrm{in}` the Chebyshev
 polynomials are continued smoothly beyond the end of their range.  The
-*chimesFF* style prints a warning whenever a pair distance falls below
+*chimesFF* style counts the pair distances that fall below
 :math:`r_\mathrm{in} + d_p` or below :math:`r_\mathrm{in}`, since the
 simulation then samples configurations that are outside of the range
-of distances the model was fitted to.  The *chimesFF/kk* style applies
-the same penalty but does not print these warnings.
+of distances the model was fitted to.  At the end of a run it prints a
+single warning with these counts, summed over all steps, and the
+shortest such distance.  The *chimesFF/kk* style applies the same
+penalty but does not count these distances when running on GPUs.
 
 Only a single pair_coeff command is used with the *chimesFF* style.  It
 must use "\* \*" for the atom types and is followed by the name of the
@@ -253,10 +255,11 @@ their first line, as the files in the potentials folder do.
 
 The neighbor list cutoff is set by the 2-body outer cutoffs.  The 3-body
 cutoffs therefore must not be larger than the 2-body cutoffs, and the
-4-body cutoffs must not be larger than the 3-body cutoffs; LAMMPS prints
-a warning to remind of this.  When running on GPUs, the *chimesFF/kk*
-style stops with an error if the largest 3-body cutoff is larger than
-the largest 2-body cutoff.
+4-body cutoffs must not be larger than the 3-body cutoffs.  LAMMPS prints
+a warning if the largest 3- or 4-body cutoff of the parameter file is
+larger than its smallest 2-body cutoff.  When running on GPUs, the
+*chimesFF/kk* style stops with an error if the largest 3-body cutoff is
+larger than the largest 2-body cutoff.
 
 The interaction of an atom with its own periodic images is not
 included, so the periodic box must be longer than the largest 2-body
