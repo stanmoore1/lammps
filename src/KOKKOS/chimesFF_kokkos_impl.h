@@ -3633,10 +3633,30 @@ void chimesFFKokkos<DeviceType>::build_team4b_tables()
   copy_int(d_t4_vmask, vmask, "chimes:t4_vmask");
   copy_int(d_t4_bkt, bkt, "chimes:t4_bkt");
 
-  LAMMPS_NS::MemKK::realloc_kokkos(d_t4_pair, "chimes:t4_pair", (int) pair4.size());
+  // The transform constants are evaluated by the device, so they carry the
+  // bits that set_cheby_polys computes inline in the kernels.
+  LAMMPS_NS::MemKK::realloc_kokkos(d_t4_pair, "chimes:t4_pair", n * n * (int) T4P_N);
   auto h_pair = Kokkos::create_mirror_view(d_t4_pair);
-  for (int m = 0; m < (int) pair4.size(); m++) h_pair[m] = pair4[m];
+  for (int m = 0; m < n * n; m++)
+    for (int f = 0; f < (int) T4P_N; f++)
+      h_pair[m * T4P_N + f] = (f < 4) ? pair4[(size_t) m * 4 + f] : 0.0;
   Kokkos::deep_copy(d_t4_pair, h_pair);
+  auto d_pair = d_t4_pair;
+  Kokkos::parallel_for("chimes:t4_axis", Kokkos::RangePolicy<DeviceType>(0, n * n),
+    KOKKOS_LAMBDA(const int m) {
+      const int o = m * T4P_N;
+      const KK_FLOAT outer = d_pair(o + T4P_OUTER);
+      d_pair(o + T4P_OUT2) = outer * outer;
+      if (outer > 0.0) {
+        KK_FLOAT inv_morse, x_avg, inv_x_diff;
+        team4b_axis(d_pair(o + T4P_MORSE), d_pair(o + T4P_INNER), outer, inv_morse, x_avg,
+                    inv_x_diff);
+        d_pair(o + T4P_INVM) = inv_morse;
+        d_pair(o + T4P_XAVG) = x_avg;
+        d_pair(o + T4P_INVXD) = inv_x_diff;
+      }
+    });
+  Kokkos::fence();
 
   Kokkos::deep_copy(d_t4_rec, h_rec);
 

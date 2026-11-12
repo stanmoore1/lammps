@@ -628,8 +628,12 @@ class chimesFFKokkos : public chimesFF
     unsigned int off_b;
   };
 
-  // Per type pair (t_a*natmtyps + t_b), 4 values: Morse lambda, 4-body inner and
-  // outer cutoff (outer 0 if no 4-body type uses the pair), 2-body outer cutoff.
+  // Per type pair (t_a*natmtyps + t_b), T4P_N values: Morse lambda, 4-body inner
+  // and outer cutoff (outer 0 if no 4-body type uses the pair), 2-body outer
+  // cutoff, set_cheby_polys's three transform constants (see team4b_axis) and
+  // the squared outer cutoff.
+  enum { T4P_MORSE = 0, T4P_INNER, T4P_OUTER, T4P_CUT2, T4P_INVM, T4P_XAVG, T4P_INVXD,
+         T4P_OUT2, T4P_N };
   typename AT::t_kkfloat_1d d_t4_pair;
   // Per (t_i,t_j,t_k): bit t set iff the quadruplet type (t_i,t_j,t_k,t) is not excluded.
   typename AT::t_int_1d d_t4_vmask;
@@ -651,14 +655,73 @@ class chimesFFKokkos : public chimesFF
   void build_team4b_tables();
 
   // The 4-body Chebyshev basis and cutoff of one pair, by the same expressions
-  // compute_4B evaluates (set_cheby_polys, get_fcut), for powers 0..NB-1.
+  // compute_4B evaluates (set_cheby_polys, get_fcut), for powers 0..NB-1, in two
+  // parts: team4b_axis is set_cheby_polys's configuration-independent prologue
+  // for one pair type (two of its three exp and both divisions), and
+  // team4b_basis_axis the rest from those constants on.  None of the prologue's
+  // expressions can be contracted into an FMA, so the constants evaluated once
+  // per pair type on the device have the bits set_cheby_polys computes inline.
+  static KOKKOS_INLINE_FUNCTION
+  void team4b_axis(const KK_FLOAT morse, const KK_FLOAT inner, const KK_FLOAT outer,
+                   KK_FLOAT &inv_morse, KK_FLOAT &x_avg, KK_FLOAT &inv_x_diff)
+  {
+    inv_morse = 1.0 / morse;
+    const KK_FLOAT x_min = exp(-inner * inv_morse);
+    const KK_FLOAT x_max = exp(-outer * inv_morse);
+    x_avg = 0.5 * (x_max + x_min);
+    const KK_FLOAT x_diff = -0.5 * (x_max - x_min);   // negated: special for Morse style
+    inv_x_diff = 1.0 / x_diff;
+  }
+
   template<int NB>
   KOKKOS_INLINE_FUNCTION
-  void team4b_basis(const KK_FLOAT r, const KK_FLOAT morse, const KK_FLOAT inner,
-                    const KK_FLOAT outer, KK_FLOAT (&Tn)[NB], KK_FLOAT (&Tnd)[NB],
-                    KK_FLOAT &fc, KK_FLOAT &fcd) const
+  void team4b_basis_axis(const KK_FLOAT r, const KK_FLOAT inv_morse, const KK_FLOAT x_avg,
+                         const KK_FLOAT inv_x_diff, const KK_FLOAT inner, const KK_FLOAT outer,
+                         KK_FLOAT (&Tn)[NB], KK_FLOAT (&Tnd)[NB], KK_FLOAT &fc, KK_FLOAT &fcd) const
   {
-    set_cheby_polys<NB-1, NB>(Tn, Tnd, r, morse, inner, outer);
+    constexpr int ORDER = NB - 1;
+
+    KK_FLOAT dx = r;
+    const KK_FLOAT dx_orig = dx;
+    const bool out_of_range = (dx < inner);
+    if (out_of_range) dx = inner;
+
+    const KK_FLOAT exprlen = exp(-dx * inv_morse);
+    const KK_FLOAT x = (exprlen - x_avg) * inv_x_diff;
+    const KK_FLOAT dx_dr = (-exprlen * inv_morse) * inv_x_diff;
+
+    Tn[0] = 1.0;
+    Tnd[0] = 1.0;
+
+    if constexpr (ORDER >= 1) {
+      Tn[1] = x;
+      Tnd[1] = 2.0 * x;
+    }
+
+    if constexpr (ORDER >= 2) {
+#pragma unroll
+      for (int i = 2; i <= ORDER; i++) {
+        Tn[i]  = 2.0 * x *  Tn[i-1] -  Tn[i-2];
+        Tnd[i] = 2.0 * x * Tnd[i-1] - Tnd[i-2];
+      }
+    }
+
+#pragma unroll
+    for (int i = ORDER; i >= 1; i--)
+      Tnd[i] = i * dx_dr * Tnd[i-1];
+
+    Tnd[0] = 0.0;
+
+    if (out_of_range) {
+      const KK_FLOAT damp_fac = exp((dx_orig - inner) / inner_smooth_distance);
+
+#pragma unroll
+      for (int i = 0; i <= ORDER; i++) {
+        Tn[i] += inner_smooth_distance * (damp_fac - 1.0) * Tnd[i];
+        Tnd[i] *= damp_fac;
+      }
+    }
+
     get_fcut(r, outer, fc, fcd);
   }
 
