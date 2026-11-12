@@ -1,4 +1,4 @@
-LAMMPS (4 Jul 2026 - Development - stable_17Nov2016-39644-ga9bd365914-modified)
+LAMMPS (4 Jul 2026 - Development - stable_17Nov2016-39663-gcc740c4a3b)
 KOKKOS mode with Kokkos version 5.1.99 is enabled
   using double precision
   using view layout = legacy
@@ -24,6 +24,11 @@ Reading data file ...
 
 pair_style      chimesFF
 pair_coeff      * * CHNO_TATB.chimes
+Reading ChIMES parameter file CHNO_TATB.chimes with DATE: 2026-11-12
+  elements: C H N O
+  2-body: order 12, 10 pair types, 120 coefficients, largest cutoff 6
+  3-body: order 8, 20 triplet types, 3985 coefficients, largest cutoff 5
+  4-body: order 3, 35 quadruplet types, 1043 coefficients, largest cutoff 4
 
 neighbor        0.5 bin
 neigh_modify    delay 0 every 1 check yes
@@ -54,7 +59,6 @@ Your simulation uses code contributions which should be cited:
 
 CITE-CITE-CITE-CITE-CITE-CITE-CITE-CITE-CITE-CITE-CITE-CITE-CITE
 
-Generated 0 of 6 mixed pair_coeff terms from geometric mixing rule
 Neighbor list info ...
   update: every = 1 steps, delay = 0 steps, check = yes
   max neighbors/atom: 2000, page size: 100000
@@ -67,7 +71,6 @@ Neighbor list info ...
       pair build: full/bin/kk/device
       stencil: full/bin/3d
       bin: kk/device
-ChIMES/kk: 4-body owner-team kernel on (entries 261 / 645 / 2080, queue 512, team sizes 256 / 512 / 256)
 Per MPI rank memory allocation (min/avg/max) = 3.376 | 3.376 | 3.376 Mbytes
    Step          Temp          PotEng         TotEng         Press     
          0   3000           1986.3371      5411.2878      376331.97    
@@ -81,20 +84,20 @@ Per MPI rank memory allocation (min/avg/max) = 3.376 | 3.376 | 3.376 Mbytes
         80   3509.2982      1025.1401      5031.5312      535894.66    
         90   3435.4437      1044.8694      4966.9447      543706.52    
        100   3411.8445      1018.0133      4913.1465      552226.07    
-Loop time of 0.0967058 on 1 procs for 100 steps with 384 atoms
+Loop time of 0.0876161 on 1 procs for 100 steps with 384 atoms
 
-Performance: 8.934 ns/day, 2.686 hours/ns, 1034.065 timesteps/s, 397.081 katom-step/s
-107.4% CPU use with 1 MPI tasks x 1 OpenMP threads
+Performance: 9.861 ns/day, 2.434 hours/ns, 1141.342 timesteps/s, 438.275 katom-step/s
+101.9% CPU use with 1 MPI tasks x 1 OpenMP threads
 
 MPI task timing breakdown:
 Section |  min time  |  avg time  |  max time  |%varavg| %total
 ---------------------------------------------------------------
-Pair    | 0.056657   | 0.056657   | 0.056657   |   0.0 | 58.59
-Neigh   | 0.0039917  | 0.0039917  | 0.0039917  |   0.0 |  4.13
-Comm    | 0.011416   | 0.011416   | 0.011416   |   0.0 | 11.80
-Output  | 0.00056902 | 0.00056902 | 0.00056902 |   0.0 |  0.59
-Modify  | 0.018412   | 0.018412   | 0.018412   |   0.0 | 19.04
-Other   |            | 0.00566    |            |       |  5.85
+Pair    | 0.052908   | 0.052908   | 0.052908   |   0.0 | 60.39
+Neigh   | 0.0037931  | 0.0037931  | 0.0037931  |   0.0 |  4.33
+Comm    | 0.0092769  | 0.0092769  | 0.0092769  |   0.0 | 10.59
+Output  | 0.00057514 | 0.00057514 | 0.00057514 |   0.0 |  0.66
+Modify  | 0.015933   | 0.015933   | 0.015933   |   0.0 | 18.18
+Other   |            | 0.00513    |            |       |  5.86
 
 Nlocal:            384 ave         384 max         384 min
 Histogram: 1 0 0 0 0 0 0 0 0 0

@@ -1,4 +1,4 @@
-LAMMPS (4 Jul 2026 - Development - stable_17Nov2016-39644-ga9bd365914-modified)
+LAMMPS (4 Jul 2026 - Development - stable_17Nov2016-39663-gcc740c4a3b)
 # ChIMES many-body potential for TATB (C6H6N6O6): 16 molecules
 # compressed to about 2.96 g/cm^3, heated to 3000 K and run with NVT
 
@@ -13,10 +13,15 @@ Reading data file ...
   1 by 1 by 1 MPI processor grid
   reading atoms ...
   384 atoms
-  read_data CPU = 0.002 seconds
+  read_data CPU = 0.001 seconds
 
 pair_style      chimesFF
 pair_coeff      * * CHNO_TATB.chimes
+Reading ChIMES parameter file CHNO_TATB.chimes with DATE: 2026-11-12
+  elements: C H N O
+  2-body: order 12, 10 pair types, 120 coefficients, largest cutoff 6
+  3-body: order 8, 20 triplet types, 3985 coefficients, largest cutoff 5
+  4-body: order 3, 35 quadruplet types, 1043 coefficients, largest cutoff 4
 
 neighbor        0.5 bin
 neigh_modify    delay 0 every 1 check yes
@@ -29,7 +34,6 @@ thermo_style    custom step temp pe etotal press
 thermo          10
 
 run             100
-Generated 0 of 6 mixed pair_coeff terms from geometric mixing rule
 Neighbor list info ...
   update: every = 1 steps, delay = 0 steps, check = yes
   max neighbors/atom: 2000, page size: 100000
@@ -55,20 +59,20 @@ Per MPI rank memory allocation (min/avg/max) = 3.185 | 3.185 | 3.185 Mbytes
         80   3509.2982      1025.1401      5031.5312      535894.66    
         90   3435.4437      1044.8694      4966.9447      543706.52    
        100   3411.8445      1018.0133      4913.1465      552226.07    
-Loop time of 4.81257 on 1 procs for 100 steps with 384 atoms
+Loop time of 4.87056 on 1 procs for 100 steps with 384 atoms
 
-Performance: 0.180 ns/day, 133.683 hours/ns, 20.779 timesteps/s, 7.979 katom-step/s
+Performance: 0.177 ns/day, 135.293 hours/ns, 20.532 timesteps/s, 7.884 katom-step/s
 100.0% CPU use with 1 MPI tasks x no OpenMP threads
 
 MPI task timing breakdown:
 Section |  min time  |  avg time  |  max time  |%varavg| %total
 ---------------------------------------------------------------
-Pair    | 4.7997     | 4.7997     | 4.7997     |   0.0 | 99.73
-Neigh   | 0.01086    | 0.01086    | 0.01086    |   0.0 |  0.23
-Comm    | 0.00096751 | 0.00096751 | 0.00096751 |   0.0 |  0.02
-Output  | 0.00011126 | 0.00011126 | 0.00011126 |   0.0 |  0.00
-Modify  | 0.00058954 | 0.00058954 | 0.00058954 |   0.0 |  0.01
-Other   |            | 0.0003912  |            |       |  0.01
+Pair    | 4.8576     | 4.8576     | 4.8576     |   0.0 | 99.73
+Neigh   | 0.010717   | 0.010717   | 0.010717   |   0.0 |  0.22
+Comm    | 0.0011161  | 0.0011161  | 0.0011161  |   0.0 |  0.02
+Output  | 0.00027219 | 0.00027219 | 0.00027219 |   0.0 |  0.01
+Modify  | 0.00061375 | 0.00061375 | 0.00061375 |   0.0 |  0.01
+Other   |            | 0.0002638  |            |       |  0.01
 
 Nlocal:            384 ave         384 max         384 min
 Histogram: 1 0 0 0 0 0 0 0 0 0
