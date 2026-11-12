@@ -95,6 +95,8 @@ PairCHIMES::PairCHIMES(LAMMPS *lmp) : Pair(lmp)
 
   n_3mers = 0;
   n_4mers = 0;
+
+  chunksize = 0;
 }
 
 PairCHIMES::~PairCHIMES()
@@ -112,12 +114,15 @@ PairCHIMES::~PairCHIMES()
 
 void PairCHIMES::settings(int narg, char **arg)
 {
-  // pair_style chimesFF [exact yes/no]
+  // pair_style chimesFF [exact yes/no] [chunksize N/auto]
   //
   // "exact yes" gives up a few percent of speed to keep the reported energies
   // and pressures bit-for-bit equal to the unoptimized code, by declining to
   // rewrite the Chebyshev series as plain polynomials in x.  See
   // chimesFF::mono_max_growth for what the rewrite trades away.
+  //
+  // "chunksize" is the number of owned atoms whose cluster lists the KOKKOS
+  // variant builds and evaluates at a time (0 = auto); this style ignores it.
 
   int iarg = 0;
 
@@ -132,6 +137,21 @@ void PairCHIMES::settings(int narg, char **arg)
         chimes_calculator->mono_max_growth = 1.0e5;
       else
         error->all(FLERR, "Illegal pair_style chimesFF command: \"exact\" needs yes or no");
+
+      iarg += 2;
+
+    } else if (strcmp(arg[iarg], "chunksize") == 0) {
+      if (iarg + 2 > narg)
+        error->all(FLERR, "Illegal pair_style chimesFF command: \"chunksize\" needs a value");
+
+      if (strcmp(arg[iarg + 1], "auto") == 0)
+        chunksize = 0;
+      else {
+        chunksize = utils::inumeric(FLERR, arg[iarg + 1], false, lmp);
+        if (chunksize <= 0)
+          error->all(FLERR, "Illegal pair_style chimesFF command: \"chunksize\" must be "
+                     "a positive number of atoms or auto");
+      }
 
       iarg += 2;
 

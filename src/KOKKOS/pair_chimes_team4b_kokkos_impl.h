@@ -1660,7 +1660,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
       utils::logmesg(lmp, "ChIMES/kk team4b step {}: quadruplets {} (flat build {}); owners by tier "
                      "(0 / middle / 1 / 2) {} / {} / {} / {}, direct {}; listed {} / {}+{} / {}, "
                      "fetched {} / {} / {}; max slots {}, max pairs {}; {} CUs\n",
-                     update->ntimestep, h_nquad(), size_4mers, h_stat(T4_ST_NT0),
+                     update->ntimestep, h_nquad(), tot_4mers, h_stat(T4_ST_NT0),
                      h_stat(T4_ST_NT0+T4_TMID), h_stat(T4_ST_NT0+1), h_stat(T4_ST_NT0+2),
                      h_stat(T4_ST_N3), h_stat(T4_ST_NM), h_stat(T4_ST_N1F), h_stat(T4_ST_N1B),
                      h_stat(T4_ST_N2), h_stat(T4_ST_FM), h_stat(T4_ST_F1), h_stat(T4_ST_F2),

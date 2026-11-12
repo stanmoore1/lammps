@@ -75,6 +75,8 @@ class PairCHIMES : public Pair {
   int n_3mers;    // number of neighborlist_Xmers entries
   int n_4mers;
 
+  int chunksize;    // owned atoms per cluster-list chunk in the KOKKOS variant, 0 = auto
+
   // Custom many-body neighbor lists, stored flat: cluster c occupies
   // neighborlist_3mers[3*c .. 3*c+2] and neighborlist_4mers[4*c .. 4*c+3].
   // Flat storage keeps the capacity across rebuilds, so the steady state does

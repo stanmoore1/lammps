@@ -13,14 +13,17 @@ Syntax
 
    pair_style chimesFF keyword value
 
-* zero or one keyword/value pair may be appended
+* zero or more keyword/value pairs may be appended
 
   .. parsed-literal::
 
-     keyword = *exact*
+     keyword = *exact* or *chunksize*
        *exact* value = *yes* or *no*
          *yes* = always evaluate the polynomials in their Chebyshev form
          *no* = allow a faster, mathematically equivalent form of the polynomials
+       *chunksize* value = *auto* or *N*
+         *auto* = choose the chunk size from the memory the cluster lists take
+         *N* = number of atoms per chunk of the cluster lists (positive integer)
 
 Examples
 """"""""
@@ -31,6 +34,9 @@ Examples
    pair_coeff * * CHNO_TATB.chimes
 
    pair_style chimesFF exact yes
+   pair_coeff * * CHNO_TATB.chimes
+
+   pair_style chimesFF chunksize 100000
    pair_coeff * * CHNO_TATB.chimes
 
 Description
@@ -200,6 +206,21 @@ energies and pressures computed by the *chimesFF* style then agree with
 those of the original ChIMES implementation in all digits printed by
 the :doc:`thermo <thermo>` output.
 
+.. versionadded:: TBD
+
+The *chunksize* keyword limits the memory used by the *chimesFF/kk*
+style on GPUs; the *chimesFF* style accepts and ignores it.  Where the
+*chimesFF/kk* style does not use its fastest algorithms for the 3- and
+4-body terms (see below), it stores lists of the pairs, triplets, and
+quadruplets of atoms it evaluates.  These take tens of kilobytes per
+atom, so the lists are built and evaluated for a chunk of at most *N* of
+the atoms owned by a processor at a time.  With the default,
+*chunksize auto*, the size of a chunk is chosen so that its lists take
+at most about 8 GB of GPU memory, or a quarter of the GPU memory that is
+free at the first step if that is less.  A smaller chunk size uses less
+memory for these lists but can be slower.  The chunk size only changes the order in which the forces are summed, so results
+for different chunk sizes agree to within round-off.
+
 ----------
 
 Mixing, shift, table, tail correction, restart, rRESPA info
@@ -234,7 +255,11 @@ and Newton's third law enabled for pair interactions, i.e. with the
 command-line switch "-pk kokkos neigh half newton on" or the equivalent
 :doc:`package kokkos <package>` command, since the KOKKOS package
 defaults on GPUs are a full neighbor list and newton off.  It picks its
-algorithms for the 3- and 4-body terms automatically.
+algorithms for the 3- and 4-body terms automatically.  On GPUs, the
+fastest of them need no lists of triplets and quadruplets; they are not
+available for all parameter files, nor for periodic boxes that are not
+wider than the largest 3- or 4-body cutoff.  The other algorithms use
+the cluster lists described for the *chunksize* keyword.
 
 ----------
 
@@ -281,7 +306,7 @@ Related commands
 Default
 """""""
 
-exact = no
+exact = no, chunksize = auto
 
 ----------
 

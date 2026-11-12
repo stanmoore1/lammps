@@ -57,6 +57,12 @@ template<class DeviceType>
 class PairCHIMESKokkos : public PairCHIMES
 {
  public:
+  // Counters of the cluster-list builds (d_mer_cnt), and the 3-mer builds:
+  // the 3-mers with the 4-body seeds among them, the seeds alone, and both
+  // with pair style chimesFF's selection.
+  enum { MB_CNT_3 = 0, MB_CNT_SEED, MB_CNT_4, MB_CNT_N };
+  enum { MB_3B_NONE = 0, MB_3B_FULL, MB_3B_SEEDS, MB_3B_EXACT };
+
   struct TagPairCHIMESZero{};
 
   struct TagPairCHIMESComputeNeigh3Body{};
@@ -163,6 +169,17 @@ class PairCHIMESKokkos : public PairCHIMES
   void compute(int eflag, int vflag) override;
   void build_mb_neighlists() override;
   void setup_neighlist_ptrs() override;
+
+  // Device cluster-list path, chunked over the owned atoms (see compute()):
+  // mb_setup() decides once per step which lists are needed and builds the
+  // neighbor masks, mb_build_chunk() builds the lists of one chunk of owned
+  // atoms, and compute_chunk() evaluates them.
+
+  void mb_setup();
+  int mb_build_chunk(int ilo, int n);
+  int mb_chunk_atoms() const;
+  int mb_chunk_limit(int n, bigint n2, bigint n3, bigint ns, bigint n4);
+  void compute_chunk(EV_FLOAT &ev, bool last);
 
   // Host path: the batched chimesFF evaluators, driven over chunks of the
   // type-sorted cluster lists so the work threads.
@@ -427,7 +444,7 @@ class PairCHIMESKokkos : public PairCHIMES
 
  private:
   int neighflag;
-  int inum, maxneigh, chunk_size, chunk_offset;
+  int inum, maxneigh;
   int max_2mers, max_3mers, max_4mers;
   int size_2mers, size_3mers, size_4mers;
   int size_3mers_4b;          // 3-mers that are also within the 4-body cutoffs
@@ -556,8 +573,30 @@ class PairCHIMESKokkos : public PairCHIMES
   int dsort_chunk = 0;
   int dsort_nmers = 0;
 
-  typename AT::t_int_scalar d_size_4mers;
-  typename AT::t_int_scalar d_size_3mers, d_size_3mers_4b;
+  // Cluster counters of the list builds (MB_CNT_*), 64-bit so that a chunk
+  // whose lists would exceed 32-bit indices is caught instead of wrapping, and
+  // their host copy.
+  Kokkos::View<unsigned long long*,DeviceType> d_mer_cnt;
+  typename Kokkos::View<unsigned long long*,DeviceType>::host_mirror_type h_mer_cnt;
+
+  // Chunking of the cluster-list path (see compute()).  The 2/3/4-mer lists
+  // are built and evaluated for chunk_inum owned atoms at a time, from ilist
+  // position chunk_offset on.  With chunksize 0 (auto) the chunk is sized to
+  // keep the lists within chunk_budget bytes, from the cluster counts per atom
+  // of the chunk before (chunk_auto); chunk_cap lowers a chunk that the
+  // 32-bit list indices cannot hold.  mb_rate lets a list grow ahead of a
+  // larger chunk rather than after a build that overflowed it.  The tot_*
+  // counts sum the chunks of a step, for the debug output of the team
+  // kernels.
+  int chunk_offset = 0, chunk_inum = 0;
+  int chunk_auto = 0, chunk_cap = 0, chunk_logged = 0, chunk_debug = 0;
+  double chunk_budget = 0.0;
+  double mb_rate[4] = {0.0, 0.0, 0.0, 0.0};   // 2-mers, 3-mers, seeds, 4-mers per atom, last chunk
+  bigint tot_3mers = 0, tot_3mers_4b = 0, tot_4mers = 0;
+
+  // Which lists the step builds (mb_setup()): the 2-mer list, which 3-mer
+  // build (MB_3B_*), and the 4-mer list.
+  int mb_2mers = 0, mb_3b = 0, mb_4mers = 0;
 
   // Team path state (see TagPairCHIMESTeam4B).  t4_on is decided once per step
   // by team4b_select, before the cluster build.  Per tier: t4_ecap slot+pair
@@ -591,6 +630,7 @@ class PairCHIMESKokkos : public PairCHIMES
   int team3b_check = 0;         // count triplets and compare with size_3mers
   int t3_cap = 0, t3_nwave = 0, t3_eatom = 0, t3_vatom = 0, t3_parity = 0;
   int t3_do2b = 0;              // the team kernel also evaluates the 2-body term
+  int t3_team = 0;              // this step evaluates the 3-body term with the team kernel
   bool t3_clean[2];
   typename AT::t_int_1d d_t3_over;              // owners that did not fit
   Kokkos::View<unsigned long long,DeviceType> d_t3_ntrip;
