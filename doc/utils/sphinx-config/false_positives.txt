@@ -278,6 +278,7 @@ basename
 Bashford
 bashrc
 Baskes
+Bastea
 Batatia
 batoms
 Batra
@@ -540,6 +541,7 @@ charmmfsh
 charmmfsw
 charptr
 Chaudhuri
+Chebyshev
 checkbox
 checkmark
 checkqeq
@@ -551,6 +553,8 @@ Chemnitz
 Chen
 Cheng
 Chenoweth
+ChIMES
+chimesFF
 chiral
 chiralIDs
 ChiralIDs

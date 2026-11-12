@@ -58,6 +58,7 @@ parenthesis: g = GPU, i = INTEL, k = KOKKOS, o = OPENMP, t = OPT.
    * :doc:`buck/mdf (ko) <pair_mdf>`
    * :doc:`buck6d/coul/gauss/dsf (ko) <pair_buck6d_coul_gauss>`
    * :doc:`buck6d/coul/gauss/long (ko) <pair_buck6d_coul_gauss>`
+   * :doc:`chimesFF (k) <pair_chimes>`
    * :doc:`colloid (gko) <pair_colloid>`
    * :doc:`comb (o) <pair_comb>`
    * :doc:`comb3 <pair_comb>`

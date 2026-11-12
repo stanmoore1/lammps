@@ -1618,7 +1618,7 @@ MANYBODY package
 **Contents:**
 
 A variety of many-body and bond-order potentials.  These include
-(AI)REBO, BOP, EAM, EIM, Stillinger-Weber, and Tersoff potentials.
+(AI)REBO, BOP, ChIMES, EAM, EIM, Stillinger-Weber, and Tersoff potentials.
 
 **Supporting info:**
 
@@ -1627,6 +1627,7 @@ A variety of many-body and bond-order potentials.  These include
 * ``examples/comb``
 * ``examples/eim``
 * ``examples/nb3d``
+* ``examples/PACKAGES/chimes``
 * ``examples/shear``
 * ``examples/streitz``
 * ``examples/vashishta``
