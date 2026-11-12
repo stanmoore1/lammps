@@ -530,6 +530,7 @@ class PairCHIMESKokkos : public PairCHIMES
   int t4_tsize[3] = {0, 0, 0};
   int t4_qcap = 0, t4_split = 0, t4_nlist = 0, t4_nsdirect = 64;
   int t4_ecap0_ev = 0;                          // tier 0 entries, energy/virial variant
+  int t4_hoist = 1, t4_unit = 3;                // seed-hoisted evaluation, quads per unit
   Kokkos::View<int*,DeviceType> d_t4_list;
   Kokkos::View<int*,DeviceType> d_t4_stat;
   Kokkos::View<unsigned long long*,DeviceType> d_t4_clk;

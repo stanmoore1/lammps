@@ -131,6 +131,9 @@ chimesFFKokkos<DeviceType>::chimesFFKokkos(const chimesFFKokkos &o) :
   d_t4_vmask(o.d_t4_vmask),
   d_t4_bkt(o.d_t4_bkt),
   d_t4_rec(o.d_t4_rec),
+  d_t4_hrec(o.d_t4_hrec),
+  d_t4_hbeg(o.d_t4_hbeg),
+  d_t4_hend(o.d_t4_hend),
   team4b_ok(o.team4b_ok),
   d_g4_l0_beg(o.d_g4_l0_beg),
   d_g4_l0_end(o.d_g4_l0_end),
@@ -3338,6 +3341,68 @@ void chimesFFKokkos<DeviceType>::build_team4b_tables()
   Kokkos::deep_copy(d_t4_pair, h_pair);
 
   Kokkos::deep_copy(d_t4_rec, h_rec);
+
+  // The seed-hoisted layout: per type, the coefficients grouped by their l-part
+  // powers (il, jl, kl), groups in order of first appearance, coefficients in
+  // their original order within a group.
+  {
+    std::vector<Team4BRec> hr;
+    std::vector<int> hbeg(ntypes4, 0), hend(ntypes4, 0);
+
+    for (int t = 0; t < ntypes4; t++) {
+      hbeg[t] = (int) hr.size();
+      if (h_beg(t) >= 0) {
+        std::vector<int> key, cnt;
+        std::vector<std::vector<int>> mem;
+        for (int c = h_beg(t); c < h_end(t); c++) {
+          const int k = (h_pow(c, 2) * T4_NB + h_pow(c, 4)) * T4_NB + h_pow(c, 5);
+          int g = 0;
+          while ((g < (int) key.size()) && (key[g] != k)) g++;
+          if (g == (int) key.size()) {
+            key.push_back(k);
+            mem.emplace_back();
+          }
+          mem[g].push_back(c);
+        }
+        // Fixed stride: every group is a header and exactly two inner records, so
+        // the evaluator knows where the next group starts before it has read
+        // this one.  Longer groups are split (the header repeats), a single
+        // coefficient is padded with a zero one, which adds exact zeros.
+        for (int g = 0; g < (int) key.size(); g++) {
+          const int c0 = mem[g][0];
+          for (int m = 0; m < (int) mem[g].size(); m += 2) {
+            Team4BRec h;
+            h.c = 0.0;
+            h.off_a = (h_pow(c0, 2) * qbytes) | ((h_pow(c0, 4) * qbytes) << 8) |
+                      ((h_pow(c0, 5) * qbytes) << 16);
+            h.off_b = 0;
+            hr.push_back(h);
+            for (int k = m; k < m + 2; k++) {
+              Team4BRec e;
+              e.c = 0.0;
+              e.off_a = 0;
+              e.off_b = 0;
+              if (k < (int) mem[g].size()) {
+                const int c = mem[g][k];
+                e.c = h_c(c);
+                e.off_a = (h_pow(c, 0) * qbytes) | ((h_pow(c, 1) * qbytes) << 8) |
+                          ((h_pow(c, 3) * qbytes) << 16);
+              }
+              hr.push_back(e);
+            }
+          }
+        }
+      }
+      hend[t] = (int) hr.size();
+    }
+
+    LAMMPS_NS::MemKK::realloc_kokkos(d_t4_hrec, "chimes:t4_hrec", std::max((int) hr.size(), 1));
+    auto h_hr = Kokkos::create_mirror_view(d_t4_hrec);
+    for (int m = 0; m < (int) hr.size(); m++) h_hr(m) = hr[m];
+    Kokkos::deep_copy(d_t4_hrec, h_hr);
+    copy_int(d_t4_hbeg, hbeg, "chimes:t4_hbeg");
+    copy_int(d_t4_hend, hend, "chimes:t4_hend");
+  }
 
   team4b_ok = true;
 }

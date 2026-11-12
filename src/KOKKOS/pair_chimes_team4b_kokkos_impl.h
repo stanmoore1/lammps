@@ -56,6 +56,7 @@
 namespace LAMMPS_NS {
 
 static constexpr int T4_SCAP = 64;    // slots per owner: one 64-bit adjacency word each
+static constexpr int T4_UMAX = 3;     // most quadruplets per queued unit (2-bit count)
 static constexpr int T4_ESTR = 10;    // doubles per entry: (T,T') x 3, fc, fcd, r, A
 static constexpr int T4_NMI = 16;     // shared integer counters
 static constexpr int T4_NDIRECT = 240 * 256;    // Direct kernel threads
@@ -64,13 +65,14 @@ static constexpr int T4_GCAP = T4_SCAP + T4_SCAP * (T4_SCAP - 1) / 2;   // tier 
 enum { T4_MI_NS = 0, T4_MI_NP, T4_MI_NC, T4_MI_M, T4_MI_QN, T4_MI_NB, T4_MI_FETCH };
 enum { T4_MU_LIVE = 0, T4_MU_J };
 enum { T4_ST_N1F = 0, T4_ST_N1B, T4_ST_N2, T4_ST_N3, T4_ST_F1, T4_ST_F2, T4_ST_NQUAD,
-       T4_ST_MAXNS, T4_ST_MAXNP, T4_ST_NT0, T4_ST_N = T4_ST_NT0 + 3 };
+       T4_ST_MAXNS, T4_ST_MAXNP, T4_ST_NT0, T4_ST_NU = T4_ST_NT0 + 3,
+       T4_ST_N = T4_ST_NU + 2 * T4_UMAX };
 
 // Shared-memory layout of one team, byte offsets.  Every region starts on a
 // 16-byte boundary so that a (T,T') pair is one 128-bit read.
 struct PairCHIMEST4Layout {
   int ent, sx, sr2, adjb, adjl, ge, sidx, styp, stag, pbase, cbase, tmask, tpair, c3sq,
-      vm3, qbkt, qbeg, qend, hist, wsum, work, seedab, mi, mu, total;
+      vm3, qbkt, qbeg, qend, hist, wsum, work, mi, mu, total;
 };
 
 KOKKOS_INLINE_FUNCTION
@@ -102,12 +104,12 @@ PairCHIMEST4Layout pair_chimes_t4_layout(const int ecap, const int qcap, const i
   L.qend = take(nt3 * 4);
   L.hist = take((nbkt + 1) * 4);
   L.wsum = take(16 * 4);
-  // queue and seed staging; the flush reuses the region for slot vectors
-  const int qbytes = (qcap * 2 + 15) & ~15;
-  const int wbytes = qbytes + ts * 4;
+  // the queue (one 32-bit entry per queued unit); the flush reuses the region
+  // for slot vectors
+  (void) ts;
+  const int qbytes = qcap * 4;
   const int vbytes = (T4_SCAP * 3 + 4) * nd;
-  L.work = take(wbytes > vbytes ? wbytes : vbytes);
-  L.seedab = L.work + qbytes;
+  L.work = take(qbytes > vbytes ? qbytes : vbytes);
   L.mi = take(T4_NMI * 4);
   L.mu = take(4 * 8);
   L.total = o;
@@ -133,6 +135,15 @@ int pair_chimes_t4_select(uint64_t m, int k)
   if (k >= c) pos += 1;
   return pos;
 }
+
+// Keeps the compiler's scheduler from moving instructions across this point
+// (AMD GPUs only); the seed-hoisted loop uses it to hold its loads ahead of the
+// arithmetic they feed.
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+#define T4_SCHED_BARRIER() __builtin_amdgcn_sched_barrier(0)
+#else
+#define T4_SCHED_BARRIER() do {} while (0)
+#endif
 
 // Bits strictly above position u.
 KOKKOS_INLINE_FUNCTION
@@ -333,8 +344,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
   int *const qend = (int *) (shm + lay.qend);
   int *const hist = (int *) (shm + lay.hist);
   int *const wsum = (int *) (shm + lay.wsum);
-  unsigned short *const queue = (unsigned short *) (shm + lay.work);
-  unsigned int *const seedab = (unsigned int *) (shm + lay.seedab);
+  unsigned int *const queue = (unsigned int *) (shm + lay.work);
   KK_FLOAT *const vv = (KK_FLOAT *) (shm + lay.work);    // flush only
   int *const mi = (int *) (shm + lay.mi);
   uint64_t *const mu = (uint64_t *) (shm + lay.mu);
@@ -404,8 +414,8 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
   for (int m = tr; m < nt3; m += ts) {
     const int idx4 = ti * nt3 + m;
     qbkt[m] = cf.d_t4_bkt(idx4);
-    qbeg[m] = cf.c_perm4_beg(idx4);
-    qend[m] = cf.c_perm4_end(idx4);
+    qbeg[m] = t4_hoist ? cf.d_t4_hbeg(idx4) : cf.c_perm4_beg(idx4);
+    qend[m] = t4_hoist ? cf.d_t4_hend(idx4) : cf.c_perm4_end(idx4);
   }
 
   {
@@ -621,6 +631,12 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
   const uint64_t live = mu[T4_MU_LIVE];
   int nbuilt = 0;
 
+  // Queue entries are units: a seed (a,b), a fourth-atom type and up to ug of
+  // its fourth atoms l, packed a | b<<6 | (g-1)<<12 | l_0<<14 | l_1<<20 | l_2<<26.
+  // The seed-hoisted evaluation shares the seed part across a unit's quads; the
+  // flat one takes one quadruplet per entry.
+  const int ug = t4_hoist ? t4_unit : 1;
+
   for (int cb0 = 0; cb0 < nc; ) {
     const int cand = cb0 + tr;
     int a = 0, b = 0, k3 = 0, ecnt = 0;
@@ -650,7 +666,12 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
 
           if (((live >> a) & (live >> b) & (adjl[a] >> b)) & 1ull)
             lv = lmask & adjl[a] & adjl[b] & live;
-          ecnt = __builtin_popcountll(lv);
+          if (ug == 1) {
+            ecnt = __builtin_popcountll(lv);
+          } else {
+            for (int t = 0; t < nt; t++)
+              ecnt += (__builtin_popcountll(lv & tmask[t]) + ug - 1) / ug;
+          }
         }
       }
     }
@@ -663,10 +684,9 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
       Kokkos::atomic_add(&mi[T4_MI_M], 1);
       nbuilt += __builtin_popcountll(lmask);
       if (ecnt) {
-        seedab[tr] = (unsigned int) (a | (b << 8));
         for (int t = 0; t < nt; t++) {
           const int c = __builtin_popcountll(lv & tmask[t]);
-          if (c) Kokkos::atomic_add(&hist[qbkt[k3 * nt + t]], c);
+          if (c) Kokkos::atomic_add(&hist[qbkt[k3 * nt + t]], (c + ug - 1) / ug);
         }
       }
     }
@@ -688,11 +708,17 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
         uint64_t m = lv & tmask[t];
         const int c = __builtin_popcountll(m);
         if (!c) continue;
-        int pos = Kokkos::atomic_fetch_add(&hist[qbkt[k3 * nt + t]], c);
+        int pos = Kokkos::atomic_fetch_add(&hist[qbkt[k3 * nt + t]], (c + ug - 1) / ug);
         while (m) {
-          const int l = __builtin_ctzll(m);
-          m &= m - 1;
-          queue[pos++] = (unsigned short) ((tr << 6) | l);
+          unsigned int en = (unsigned int) (a | (b << 6));
+          int g = 0;
+          while (m && (g < ug)) {
+            const int l = __builtin_ctzll(m);
+            m &= m - 1;
+            en |= ((unsigned int) l) << (14 + 6 * g);
+            g++;
+          }
+          queue[pos++] = en | ((unsigned int) (g - 1) << 12);
         }
       }
     }
@@ -704,160 +730,272 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
     const int macc = mi[T4_MI_M];
 
     for (int q = tr; q < qn; q += ts) {
-      const int en = queue[q];
-      const unsigned int ab = seedab[en >> 6];
-      const int sa = (int) (ab & 255u);
-      const int sb = (int) (ab >> 8);
-      const int sc = en & 63;
+      const unsigned int en = queue[q];
+      const int sa = (int) (en & 63u);
+      const int sb = (int) ((en >> 6) & 63u);
+      const int g = (int) ((en >> 12) & 3u) + 1;
+      if (team4b_debug) Kokkos::atomic_add(&d_t4_stat(T4_ST_NU + T4_UMAX * TIER + g - 1), 1);
 
-      const int q3 = (styp[sa] * nt + styp[sb]) * nt + styp[sc];
+      // Entry of the slot pair (u,v), u != v.
+      auto pair_entry = [&](const int s1, const int s2) {
+        const int u = (s1 < s2) ? s1 : s2, v = (s1 < s2) ? s2 : s1;
+        return ns + pbase[u] + __builtin_popcountll(adjb[u] & pair_chimes_t4_above(u) & ((1ull << v) - 1ull));
+      };
 
-      // Entries of the six pairs in compute_4B's order ij, ik, il, jk, jl, kl.
-      int ep3, ep4, ep5;
-      {
-        const int u3 = (sa < sb) ? sa : sb, v3 = (sa < sb) ? sb : sa;
-        const int u4 = (sa < sc) ? sa : sc, v4 = (sa < sc) ? sc : sa;
-        const int u5 = (sb < sc) ? sb : sc, v5 = (sb < sc) ? sc : sb;
-        ep3 = ns + pbase[u3] + __builtin_popcountll(adjb[u3] & pair_chimes_t4_above(u3) & ((1ull << v3) - 1ull));
-        ep4 = ns + pbase[u4] + __builtin_popcountll(adjb[u4] & pair_chimes_t4_above(u4) & ((1ull << v4) - 1ull));
-        ep5 = ns + pbase[u5] + __builtin_popcountll(adjb[u5] & pair_chimes_t4_above(u5) & ((1ull << v5) - 1ull));
+      // Entries of the six pairs in compute_4B's order ij, ik, il, jk, jl, kl;
+      // il, jl and kl per quadruplet of the unit.
+      const int ep3 = pair_entry(sa, sb);
+      int scq[T4_UMAX], ep4q[T4_UMAX], ep5q[T4_UMAX];
+      for (int j = 0; j < T4_UMAX; j++) {
+        const int sc = (j < g) ? (int) ((en >> (14 + 6 * j)) & 63u) : (int) ((en >> 14) & 63u);
+        scq[j] = sc;
+        ep4q[j] = pair_entry(sa, sc);
+        ep5q[j] = pair_entry(sb, sc);
       }
 
       const KK_FLOAT *const b0 = ent + sa * ES;
       const KK_FLOAT *const b1 = ent + sb * ES;
-      const KK_FLOAT *const b2 = ent + sc * ES;
       const KK_FLOAT *const b3 = ent + ep3 * ES;
-      const KK_FLOAT *const b4 = ent + ep4 * ES;
-      const KK_FLOAT *const b5 = ent + ep5 * ES;
 
-      // poly_4B_permuted, with each basis value read from shared memory at the
-      // coefficient's power instead of selected from a register array.  Two
-      // coefficients per iteration, so their loads overlap; the sums still run
-      // in coefficient order.
-      KK_FLOAT E = 0.0, F0 = 0.0, F1 = 0.0, F2 = 0.0, F3 = 0.0, F4 = 0.0, F5 = 0.0;
+      // poly and its six pair derivatives per quadruplet of the unit
+      KK_FLOAT Eq[T4_UMAX], Fq[T4_UMAX][6];
+      for (int j = 0; j < T4_UMAX; j++) {
+        Eq[j] = 0.0;
+        for (int p = 0; p < 6; p++) Fq[j][p] = 0.0;
+      }
 
-      const char *const e0p = (const char *) b0;
-      const char *const e1p = (const char *) b1;
-      const char *const e2p = (const char *) b2;
-      const char *const e3p = (const char *) b3;
-      const char *const e4p = (const char *) b4;
-      const char *const e5p = (const char *) b5;
-
-      auto term = [&](const KK_FLOAT coeff, const unsigned int wa, const unsigned int wb) {
-        const KK_FLOAT *const q0 = (const KK_FLOAT *) (e0p + (wa & 255u));
-        const KK_FLOAT *const q1 = (const KK_FLOAT *) (e1p + ((wa >> 8) & 255u));
-        const KK_FLOAT *const q2 = (const KK_FLOAT *) (e2p + ((wa >> 16) & 255u));
-        const KK_FLOAT *const qq3 = (const KK_FLOAT *) (e3p + (wa >> 24));
-        const KK_FLOAT *const qq4 = (const KK_FLOAT *) (e4p + (wb & 255u));
-        const KK_FLOAT *const qq5 = (const KK_FLOAT *) (e5p + ((wb >> 8) & 255u));
-
-        const KK_FLOAT t0 = q0[0], d0 = q0[1];
-        const KK_FLOAT t1 = q1[0], d1 = q1[1];
-        const KK_FLOAT t2 = q2[0], d2 = q2[1];
-        const KK_FLOAT t3 = qq3[0], d3 = qq3[1];
-        const KK_FLOAT t4 = qq4[0], d4 = qq4[1];
-        const KK_FLOAT t5 = qq5[0], d5 = qq5[1];
-
-        const KK_FLOAT t012 = t0 * t1 * t2;
-        const KK_FLOAT t34 = t3 * t4;
-        const KK_FLOAT t345 = t34 * t5;
-        const KK_FLOAT ct345 = coeff * t345;
-
-        E  += t012 * ct345;
-        F0 += d0 * t1 * t2 * ct345;
-        F1 += d1 * t0 * t2 * ct345;
-        F2 += d2 * t0 * t1 * ct345;
-        F3 += coeff * t012 * d3 * t4 * t5;
-        F4 += coeff * t012 * t3 * d4 * t5;
-        F5 += coeff * t012 * t34 * d5;
-      };
-
+      const int q3 = (styp[sa] * nt + styp[sb]) * nt + styp[scq[0]];
       const int c0 = qbeg[q3];
       const int c1 = qend[q3];
 
-      int cc = c0;
-      for (; cc + 1 < c1; cc += 2) {
-        const typename CF::Team4BRec ra = cf.d_t4_rec(cc);
-        const typename CF::Team4BRec rb = cf.d_t4_rec(cc + 1);
-        term(ra.c, ra.off_a, ra.off_b);
-        term(rb.c, rb.off_a, rb.off_b);
-      }
-      if (cc < c1) {
-        const typename CF::Team4BRec ra = cf.d_t4_rec(cc);
-        term(ra.c, ra.off_a, ra.off_b);
-      }
-
-      const KK_FLOAT poly = E;
-      KK_FLOAT dpoly_dx[6];
-      dpoly_dx[0] = F0; dpoly_dx[1] = F1; dpoly_dx[2] = F2;
-      dpoly_dx[3] = F3; dpoly_dx[4] = F4; dpoly_dx[5] = F5;
-
-      // compute_4B from here on.
-      KK_FLOAT fcut[6], fcutderiv[6], dx[6];
-      fcut[0] = b0[EO_FC]; fcutderiv[0] = b0[EO_FC+1]; dx[0] = b0[EO_R];
-      fcut[1] = b1[EO_FC]; fcutderiv[1] = b1[EO_FC+1]; dx[1] = b1[EO_R];
-      fcut[2] = b2[EO_FC]; fcutderiv[2] = b2[EO_FC+1]; dx[2] = b2[EO_R];
-      fcut[3] = b3[EO_FC]; fcutderiv[3] = b3[EO_FC+1]; dx[3] = b3[EO_R];
-      fcut[4] = b4[EO_FC]; fcutderiv[4] = b4[EO_FC+1]; dx[4] = b4[EO_R];
-      fcut[5] = b5[EO_FC]; fcutderiv[5] = b5[EO_FC+1]; dx[5] = b5[EO_R];
-
-      const KK_FLOAT fcut_all = fcut[0] * fcut[1] * fcut[2] * fcut[3] * fcut[4] * fcut[5];
-
-      KK_FLOAT fcut_5[6];
-      fcut_5[0] = fcut[1] * fcut[2] * fcut[3] * fcut[4] * fcut[5];
-      fcut_5[1] = fcut[0] * fcut[2] * fcut[3] * fcut[4] * fcut[5];
-      fcut_5[2] = fcut[0] * fcut[1] * fcut[3] * fcut[4] * fcut[5];
-      fcut_5[3] = fcut[0] * fcut[1] * fcut[2] * fcut[4] * fcut[5];
-      fcut_5[4] = fcut[0] * fcut[1] * fcut[2] * fcut[3] * fcut[5];
-      fcut_5[5] = fcut[0] * fcut[1] * fcut[2] * fcut[3] * fcut[4];
-
-      KK_FLOAT force_scalar[6];
-      for (int p = 0; p < 6; p++)
-        force_scalar[p] = (fcut_all * dpoly_dx[p] + fcutderiv[p] * fcut_5[p] * poly) / dx[p];
-
-      Kokkos::atomic_add(const_cast<KK_FLOAT *>(b0 + EO_A), force_scalar[0]);
-      Kokkos::atomic_add(const_cast<KK_FLOAT *>(b1 + EO_A), force_scalar[1]);
-      Kokkos::atomic_add(const_cast<KK_FLOAT *>(b2 + EO_A), force_scalar[2]);
-      Kokkos::atomic_add(const_cast<KK_FLOAT *>(b3 + EO_A), force_scalar[3]);
-      Kokkos::atomic_add(const_cast<KK_FLOAT *>(b4 + EO_A), force_scalar[4]);
-      Kokkos::atomic_add(const_cast<KK_FLOAT *>(b5 + EO_A), force_scalar[5]);
-
-      if (EVFLAG) {
-        KK_FLOAT energy = 0.0;
-        if (cf.eflag) energy += poly * fcut_all;
-
-        KK_FLOAT stensor[6];
-        for (int n = 0; n < 6; n++) stensor[n] = 0.0;
-
-        if (vflag_either) {
-          // The six pair vectors as compute_4B receives them.
-          const KK_FLOAT xa[4][3] = {{xi0, xi1, xi2},
-                                     {sx[3*sa+0], sx[3*sa+1], sx[3*sa+2]},
-                                     {sx[3*sb+0], sx[3*sb+1], sx[3*sb+2]},
-                                     {sx[3*sc+0], sx[3*sc+1], sx[3*sc+2]}};
-          const int pa[6] = {0, 0, 0, 1, 1, 2};
-          const int pb[6] = {1, 2, 3, 2, 3, 3};
-          for (int p = 0; p < 6; p++) {
-            KK_FLOAT dr[3];
-            for (int d = 0; d < 3; d++) dr[d] = xa[pb[p]][d] - xa[pa[p]][d];
-            stensor[0] -= force_scalar[p] * dr[0] * dr[0];
-            stensor[1] -= force_scalar[p] * dr[0] * dr[1];
-            stensor[2] -= force_scalar[p] * dr[0] * dr[2];
-            stensor[3] -= force_scalar[p] * dr[1] * dr[1];
-            stensor[4] -= force_scalar[p] * dr[1] * dr[2];
-            stensor[5] -= force_scalar[p] * dr[2] * dr[2];
-          }
+      if (t4_hoist) {
+        // Seed-hoisted: per group of coefficients sharing their l-part powers
+        // u = (il, jl, kl), the seed part S_u = sum_c C_c T_ij T_ik T_jk and its
+        // ij, ik, jk derivatives are formed once for the unit; each quadruplet
+        // then adds L_u * S_u and its derivatives, L_u = T_il T_jl T_kl.  The
+        // same terms as poly_4B_permuted, summed in a different order.
+        const char *const pA = (const char *) b0;
+        const char *const pB = (const char *) b1;
+        const char *const pAB = (const char *) b3;
+        const char *pC[T4_UMAX], *pAC[T4_UMAX], *pBC[T4_UMAX];
+        for (int j = 0; j < T4_UMAX; j++) {
+          pC[j] = (const char *) (ent + scq[j] * ES);
+          pAC[j] = (const char *) (ent + ep4q[j] * ES);
+          pBC[j] = (const char *) (ent + ep5q[j] * ES);
         }
 
-        int atmidxlst[6][2];
-        atmidxlst[0][0] = i;
-        atmidxlst[0][1] = sidx[sa];
-        atmidxlst[1][0] = i;
-        atmidxlst[1][1] = sidx[sb];
-        atmidxlst[2][0] = i;
-        atmidxlst[2][1] = sidx[sc];
+        // Groups are three records (header, two inner); the next group's records
+        // are loaded before this group's (T,T') reads are issued, and all reads
+        // before the arithmetic, as in the flat loop below.
+        if (c0 < c1) {
+          typename CF::Team4BRec hd = cf.d_t4_hrec(c0);
+          typename CF::Team4BRec e1 = cf.d_t4_hrec(c0 + 1);
+          typename CF::Team4BRec e2 = cf.d_t4_hrec(c0 + 2);
 
-        ev_tally_mb<NEIGHFLAG>(4, 6, atmidxlst, energy, stensor, ev);
+          for (int r = c0; r < c1; r += 3) {
+            const int rn = (r + 3 < c1) ? r + 3 : r;
+            const typename CF::Team4BRec nh = cf.d_t4_hrec(rn);
+            const typename CF::Team4BRec n1 = cf.d_t4_hrec(rn + 1);
+            const typename CF::Team4BRec n2 = cf.d_t4_hrec(rn + 2);
+            T4_SCHED_BARRIER();
+
+            KK_FLOAT ts[2][3], ds[2][3];
+            auto seed_read = [&](const unsigned int w, KK_FLOAT (&t)[3], KK_FLOAT (&d)[3]) {
+              const KK_FLOAT *const q0 = (const KK_FLOAT *) (pA + (w & 255u));
+              const KK_FLOAT *const q1 = (const KK_FLOAT *) (pB + ((w >> 8) & 255u));
+              const KK_FLOAT *const qq3 = (const KK_FLOAT *) (pAB + ((w >> 16) & 255u));
+              t[0] = q0[0]; d[0] = q0[1];
+              t[1] = q1[0]; d[1] = q1[1];
+              t[2] = qq3[0]; d[2] = qq3[1];
+            };
+            seed_read(e1.off_a, ts[0], ds[0]);
+            seed_read(e2.off_a, ts[1], ds[1]);
+
+            const unsigned int wl = hd.off_a;
+            KK_FLOAT tl[T4_UMAX][3], dl[T4_UMAX][3];
+            for (int j = 0; j < T4_UMAX; j++) {
+              for (int p = 0; p < 3; p++) tl[j][p] = dl[j][p] = 0.0;
+              if ((j > 0) && (j >= g)) continue;
+              const KK_FLOAT *const q2 = (const KK_FLOAT *) (pC[j] + (wl & 255u));
+              const KK_FLOAT *const q4 = (const KK_FLOAT *) (pAC[j] + ((wl >> 8) & 255u));
+              const KK_FLOAT *const q5 = (const KK_FLOAT *) (pBC[j] + ((wl >> 16) & 255u));
+              tl[j][0] = q2[0]; dl[j][0] = q2[1];
+              tl[j][1] = q4[0]; dl[j][1] = q4[1];
+              tl[j][2] = q5[0]; dl[j][2] = q5[1];
+            }
+            T4_SCHED_BARRIER();
+
+            KK_FLOAT S = 0.0, Sij = 0.0, Sik = 0.0, Sjk = 0.0;
+            const KK_FLOAT ce[2] = {e1.c, e2.c};
+            for (int m = 0; m < 2; m++) {
+              const KK_FLOAT t0 = ts[m][0], d0 = ds[m][0];
+              const KK_FLOAT t1 = ts[m][1], d1 = ds[m][1];
+              const KK_FLOAT t3 = ts[m][2], d3 = ds[m][2];
+              const KK_FLOAT t01 = t0 * t1;
+              const KK_FLOAT ct3 = ce[m] * t3;
+              S   += t01 * ct3;
+              Sij += d0 * t1 * ct3;
+              Sik += t0 * d1 * ct3;
+              Sjk += ce[m] * t01 * d3;
+            }
+
+            for (int j = 0; j < T4_UMAX; j++) {
+              if ((j > 0) && (j >= g)) continue;
+              const KK_FLOAT t45 = tl[j][1] * tl[j][2];
+              const KK_FLOAT L = tl[j][0] * t45;
+              Eq[j]    += L * S;
+              Fq[j][0] += L * Sij;
+              Fq[j][1] += L * Sik;
+              Fq[j][3] += L * Sjk;
+              Fq[j][2] += dl[j][0] * t45 * S;
+              Fq[j][4] += tl[j][0] * dl[j][1] * tl[j][2] * S;
+              Fq[j][5] += tl[j][0] * tl[j][1] * dl[j][2] * S;
+            }
+
+            hd = nh;
+            e1 = n1;
+            e2 = n2;
+          }
+        }
+      } else {
+        // poly_4B_permuted, with each basis value read from shared memory at the
+        // coefficient's power instead of selected from a register array.  Two
+        // coefficients per iteration, so their loads overlap; the sums still run
+        // in coefficient order.  One quadruplet per entry here.
+        KK_FLOAT E = 0.0, F0 = 0.0, F1 = 0.0, F2 = 0.0, F3 = 0.0, F4 = 0.0, F5 = 0.0;
+
+        const char *const e0p = (const char *) b0;
+        const char *const e1p = (const char *) b1;
+        const char *const e2p = (const char *) (ent + scq[0] * ES);
+        const char *const e3p = (const char *) b3;
+        const char *const e4p = (const char *) (ent + ep4q[0] * ES);
+        const char *const e5p = (const char *) (ent + ep5q[0] * ES);
+
+        auto term = [&](const KK_FLOAT coeff, const unsigned int wa, const unsigned int wb) {
+          const KK_FLOAT *const q0 = (const KK_FLOAT *) (e0p + (wa & 255u));
+          const KK_FLOAT *const q1 = (const KK_FLOAT *) (e1p + ((wa >> 8) & 255u));
+          const KK_FLOAT *const q2 = (const KK_FLOAT *) (e2p + ((wa >> 16) & 255u));
+          const KK_FLOAT *const qq3 = (const KK_FLOAT *) (e3p + (wa >> 24));
+          const KK_FLOAT *const qq4 = (const KK_FLOAT *) (e4p + (wb & 255u));
+          const KK_FLOAT *const qq5 = (const KK_FLOAT *) (e5p + ((wb >> 8) & 255u));
+
+          const KK_FLOAT t0 = q0[0], d0 = q0[1];
+          const KK_FLOAT t1 = q1[0], d1 = q1[1];
+          const KK_FLOAT t2 = q2[0], d2 = q2[1];
+          const KK_FLOAT t3 = qq3[0], d3 = qq3[1];
+          const KK_FLOAT t4 = qq4[0], d4 = qq4[1];
+          const KK_FLOAT t5 = qq5[0], d5 = qq5[1];
+
+          const KK_FLOAT t012 = t0 * t1 * t2;
+          const KK_FLOAT t34 = t3 * t4;
+          const KK_FLOAT t345 = t34 * t5;
+          const KK_FLOAT ct345 = coeff * t345;
+
+          E  += t012 * ct345;
+          F0 += d0 * t1 * t2 * ct345;
+          F1 += d1 * t0 * t2 * ct345;
+          F2 += d2 * t0 * t1 * ct345;
+          F3 += coeff * t012 * d3 * t4 * t5;
+          F4 += coeff * t012 * t3 * d4 * t5;
+          F5 += coeff * t012 * t34 * d5;
+        };
+
+        int cc = c0;
+        for (; cc + 1 < c1; cc += 2) {
+          const typename CF::Team4BRec ra = cf.d_t4_rec(cc);
+          const typename CF::Team4BRec rb = cf.d_t4_rec(cc + 1);
+          term(ra.c, ra.off_a, ra.off_b);
+          term(rb.c, rb.off_a, rb.off_b);
+        }
+        if (cc < c1) {
+          const typename CF::Team4BRec ra = cf.d_t4_rec(cc);
+          term(ra.c, ra.off_a, ra.off_b);
+        }
+
+        Eq[0] = E;
+        Fq[0][0] = F0; Fq[0][1] = F1; Fq[0][2] = F2;
+        Fq[0][3] = F3; Fq[0][4] = F4; Fq[0][5] = F5;
+      }
+
+      // compute_4B from here on, per quadruplet of the unit.
+      for (int j = 0; j < T4_UMAX; j++) {
+        if (j >= g) continue;
+
+        const int sc = scq[j];
+        const KK_FLOAT *const b2 = ent + sc * ES;
+        const KK_FLOAT *const b4 = ent + ep4q[j] * ES;
+        const KK_FLOAT *const b5 = ent + ep5q[j] * ES;
+
+        const KK_FLOAT poly = Eq[j];
+        KK_FLOAT dpoly_dx[6];
+        for (int p = 0; p < 6; p++) dpoly_dx[p] = Fq[j][p];
+
+        KK_FLOAT fcut[6], fcutderiv[6], dx[6];
+        fcut[0] = b0[EO_FC]; fcutderiv[0] = b0[EO_FC+1]; dx[0] = b0[EO_R];
+        fcut[1] = b1[EO_FC]; fcutderiv[1] = b1[EO_FC+1]; dx[1] = b1[EO_R];
+        fcut[2] = b2[EO_FC]; fcutderiv[2] = b2[EO_FC+1]; dx[2] = b2[EO_R];
+        fcut[3] = b3[EO_FC]; fcutderiv[3] = b3[EO_FC+1]; dx[3] = b3[EO_R];
+        fcut[4] = b4[EO_FC]; fcutderiv[4] = b4[EO_FC+1]; dx[4] = b4[EO_R];
+        fcut[5] = b5[EO_FC]; fcutderiv[5] = b5[EO_FC+1]; dx[5] = b5[EO_R];
+
+        const KK_FLOAT fcut_all = fcut[0] * fcut[1] * fcut[2] * fcut[3] * fcut[4] * fcut[5];
+
+        KK_FLOAT fcut_5[6];
+        fcut_5[0] = fcut[1] * fcut[2] * fcut[3] * fcut[4] * fcut[5];
+        fcut_5[1] = fcut[0] * fcut[2] * fcut[3] * fcut[4] * fcut[5];
+        fcut_5[2] = fcut[0] * fcut[1] * fcut[3] * fcut[4] * fcut[5];
+        fcut_5[3] = fcut[0] * fcut[1] * fcut[2] * fcut[4] * fcut[5];
+        fcut_5[4] = fcut[0] * fcut[1] * fcut[2] * fcut[3] * fcut[5];
+        fcut_5[5] = fcut[0] * fcut[1] * fcut[2] * fcut[3] * fcut[4];
+
+        KK_FLOAT force_scalar[6];
+        for (int p = 0; p < 6; p++)
+          force_scalar[p] = (fcut_all * dpoly_dx[p] + fcutderiv[p] * fcut_5[p] * poly) / dx[p];
+
+        Kokkos::atomic_add(const_cast<KK_FLOAT *>(b0 + EO_A), force_scalar[0]);
+        Kokkos::atomic_add(const_cast<KK_FLOAT *>(b1 + EO_A), force_scalar[1]);
+        Kokkos::atomic_add(const_cast<KK_FLOAT *>(b2 + EO_A), force_scalar[2]);
+        Kokkos::atomic_add(const_cast<KK_FLOAT *>(b3 + EO_A), force_scalar[3]);
+        Kokkos::atomic_add(const_cast<KK_FLOAT *>(b4 + EO_A), force_scalar[4]);
+        Kokkos::atomic_add(const_cast<KK_FLOAT *>(b5 + EO_A), force_scalar[5]);
+
+        if (EVFLAG) {
+          KK_FLOAT energy = 0.0;
+          if (cf.eflag) energy += poly * fcut_all;
+
+          KK_FLOAT stensor[6];
+          for (int n = 0; n < 6; n++) stensor[n] = 0.0;
+
+          if (vflag_either) {
+            // The six pair vectors as compute_4B receives them.
+            const KK_FLOAT xa[4][3] = {{xi0, xi1, xi2},
+                                       {sx[3*sa+0], sx[3*sa+1], sx[3*sa+2]},
+                                       {sx[3*sb+0], sx[3*sb+1], sx[3*sb+2]},
+                                       {sx[3*sc+0], sx[3*sc+1], sx[3*sc+2]}};
+            const int pa[6] = {0, 0, 0, 1, 1, 2};
+            const int pb[6] = {1, 2, 3, 2, 3, 3};
+            for (int p = 0; p < 6; p++) {
+              KK_FLOAT dr[3];
+              for (int d = 0; d < 3; d++) dr[d] = xa[pb[p]][d] - xa[pa[p]][d];
+              stensor[0] -= force_scalar[p] * dr[0] * dr[0];
+              stensor[1] -= force_scalar[p] * dr[0] * dr[1];
+              stensor[2] -= force_scalar[p] * dr[0] * dr[2];
+              stensor[3] -= force_scalar[p] * dr[1] * dr[1];
+              stensor[4] -= force_scalar[p] * dr[1] * dr[2];
+              stensor[5] -= force_scalar[p] * dr[2] * dr[2];
+            }
+          }
+
+          int atmidxlst[6][2];
+          atmidxlst[0][0] = i;
+          atmidxlst[0][1] = sidx[sa];
+          atmidxlst[1][0] = i;
+          atmidxlst[1][1] = sidx[sb];
+          atmidxlst[2][0] = i;
+          atmidxlst[2][1] = sidx[sc];
+
+          ev_tally_mb<NEIGHFLAG>(4, 6, atmidxlst, energy, stensor, ev);
+        }
       }
     }
 
@@ -1154,6 +1292,9 @@ void PairCHIMESKokkos<DeviceType>::team4b_select()
     t4_tsize[1] = 512;
     t4_tsize[2] = 256;
     t4_qcap = ((e = getenv("CHIMES_T4_QCAP"))) ? atoi(e) : 512;
+    t4_hoist = ((e = getenv("CHIMES_T4_HOIST"))) ? atoi(e) : 1;
+    t4_unit = ((e = getenv("CHIMES_T4_UNIT"))) ? atoi(e) : T4_UMAX;
+    t4_unit = MAX(1, MIN(t4_unit, T4_UMAX));
     if (t4_tsize[0] < 64) t4_tsize[0] = 64;
     if (t4_tsize[0] > 256) t4_tsize[0] = 256;
     t4_tsize[0] = (t4_tsize[0] / 64) * 64;
@@ -1306,6 +1447,12 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
                      h_stat(T4_ST_NT0+1), h_stat(T4_ST_NT0+2), h_stat(T4_ST_N3), h_stat(T4_ST_N1F),
                      h_stat(T4_ST_N1B), h_stat(T4_ST_N2), h_stat(T4_ST_F1), h_stat(T4_ST_F2),
                      h_stat(T4_ST_MAXNS), h_stat(T4_ST_MAXNP), ncu);
+    if (comm->me == 0) {
+      std::string u = "ChIMES/kk team4b queued units by size (1..3), tier 0 / tier 1:";
+      for (int t = 0; t < 2; t++)
+        for (int g = 0; g < T4_UMAX; g++) u += fmt::format(" {}", h_stat(T4_ST_NU + T4_UMAX * t + g));
+      utils::logmesg(lmp, u + "\n");
+    }
     if (team4b_debug > 1) {
       auto h_clk = Kokkos::create_mirror_view_and_copy(LMPHostType(), d_t4_clk);
       std::string line = "ChIMES/kk team4b tier 0 cycles per owner (init A C D E Fq Feval G):";

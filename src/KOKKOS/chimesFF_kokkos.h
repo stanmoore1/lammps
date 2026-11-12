@@ -576,6 +576,14 @@ class chimesFFKokkos : public chimesFF
   typename AT::t_int_1d d_t4_bkt;
   // Coefficient records, laid out like d_perm4_c (same c_perm4_beg/end ranges).
   Kokkos::View<Team4BRec*, DeviceType> d_t4_rec;
+
+  // The same coefficients grouped by their l-part powers (il, jl, kl), for the
+  // seed-hoisted evaluation: per type, a run [d_t4_hbeg, d_t4_hend) of groups of
+  // three records, a header (off_a: il, jl, kl offsets) and two inner records
+  // (c; off_a: ij, ik, jk offsets), the second zero when the group has one
+  // coefficient.  Offsets are 16 * power, as in d_t4_rec.
+  Kokkos::View<Team4BRec*, DeviceType> d_t4_hrec;
+  typename AT::t_int_1d d_t4_hbeg, d_t4_hend;
   bool team4b_ok = false;
 
   void build_team4b_tables();
