@@ -35,6 +35,8 @@ PairStyle(chimesFF/kk/host,PairCHIMESKokkos<LMPHostType>);
 
 namespace LAMMPS_NS {
 
+struct PairCHIMEST4Layout;    // shared-memory layout of the 4-body owner-team kernel
+
 template<class DeviceType>
 class PairCHIMESKokkos : public PairCHIMES
 {
@@ -88,6 +90,19 @@ class PairCHIMESKokkos : public PairCHIMES
 
   template<int NEIGHFLAG, int EVFLAG>
   struct TagPairCHIMESCompute4Body{};
+
+  // Owner-atom team kernel for the 4-body term: one team per owned atom builds
+  // that atom's quadruplets itself from the neighbor masks, keeps every pair
+  // basis it needs in shared memory, accumulates forces there and flushes once.
+  // Replaces ComputeNeigh4Body, the 4-mer sort and Compute4Body.  Owners that do
+  // not fit the shared-memory layout are flagged and evaluated by the Direct
+  // kernel, which walks the same predicates as the flat build and calls
+  // compute_4B.  CHIMES_TEAM4B=0 selects the flat path.
+  template<int NEIGHFLAG, int EVFLAG, int TIER>
+  struct TagPairCHIMESTeam4B{};
+
+  template<int NEIGHFLAG, int EVFLAG>
+  struct TagPairCHIMESTeam4BDirect{};
 
   typedef DeviceType device_type;
   typedef ArrayTypes<DeviceType> AT;
@@ -224,6 +239,44 @@ class PairCHIMESKokkos : public PairCHIMES
   KOKKOS_INLINE_FUNCTION
   void operator() (TagPairCHIMESCompute4Body<NEIGHFLAG,EVFLAG>,const int& ii, EV_FLOAT&) const;
 
+  typedef typename Kokkos::TeamPolicy<DeviceType>::member_type t4_member_type;
+
+  template<int NEIGHFLAG, int EVFLAG, int TIER>
+  KOKKOS_INLINE_FUNCTION
+  void operator() (TagPairCHIMESTeam4B<NEIGHFLAG,EVFLAG,TIER>, const t4_member_type &team) const;
+
+  template<int NEIGHFLAG, int EVFLAG, int TIER>
+  KOKKOS_INLINE_FUNCTION
+  void operator() (TagPairCHIMESTeam4B<NEIGHFLAG,EVFLAG,TIER>, const t4_member_type &team,
+                   EV_FLOAT &ev) const;
+
+  template<int NEIGHFLAG, int EVFLAG>
+  KOKKOS_INLINE_FUNCTION
+  void operator() (TagPairCHIMESTeam4BDirect<NEIGHFLAG,EVFLAG>, const int &ii) const;
+
+  template<int NEIGHFLAG, int EVFLAG>
+  KOKKOS_INLINE_FUNCTION
+  void operator() (TagPairCHIMESTeam4BDirect<NEIGHFLAG,EVFLAG>, const int &ii,
+                   EV_FLOAT &ev) const;
+
+  template<int NEIGHFLAG, int EVFLAG, int TIER>
+  KOKKOS_INLINE_FUNCTION
+  void team4b_run(const t4_member_type &team, EV_FLOAT &ev) const;
+
+  template<int NEIGHFLAG, int EVFLAG, int TIER>
+  KOKKOS_INLINE_FUNCTION
+  void team4b_owner(const t4_member_type &team, EV_FLOAT &ev, const int i, char *const shm,
+                    const PairCHIMEST4Layout &lay) const;
+
+  template<int NEIGHFLAG, int EVFLAG>
+  KOKKOS_INLINE_FUNCTION
+  void team4b_quad(const int i, const int j, const int k, const int l, EV_FLOAT &ev) const;
+
+  // Host side of the team path: per-step switch, layout and launches.
+  void team4b_select();
+  template<int NEIGHFLAG>
+  void team4b_compute(EV_FLOAT &ev);
+
   KOKKOS_INLINE_FUNCTION
   KK_FLOAT get_dist(int i, int j, KK_FLOAT* dr) const;
 
@@ -346,6 +399,22 @@ class PairCHIMESKokkos : public PairCHIMES
 
   typename AT::t_int_scalar d_size_4mers;
   typename AT::t_int_scalar d_size_3mers, d_size_3mers_4b;
+
+  // Team path state (see TagPairCHIMESTeam4B).  t4_on is decided once per step
+  // by team4b_select, before the cluster build.  Per tier: t4_ecap slot+pair
+  // entries and t4_tsize threads per team; t4_qcap queued quadruplets.
+  // d_t4_list holds three lists of t4_nlist owners (tier 1, tier 2, Direct),
+  // d_t4_stat their counters, d_t4_gent tier 2's tables in global memory.
+  int team4b_mode = -1;
+  int team4b_debug = 0;
+  bool t4_on = false;
+  int t4_ecap[3] = {0, 0, 0};
+  int t4_tsize[3] = {0, 0, 0};
+  int t4_qcap = 0, t4_split = 0, t4_nlist = 0;
+  Kokkos::View<int*,DeviceType> d_t4_list;
+  Kokkos::View<int*,DeviceType> d_t4_stat;
+  Kokkos::View<unsigned long long*,DeviceType> d_t4_clk;
+  Kokkos::View<KK_FLOAT*,DeviceType> d_t4_gent;
 
   chimesFFKokkos<DeviceType> chimes_calculatorKK; // chimesFF instance
 

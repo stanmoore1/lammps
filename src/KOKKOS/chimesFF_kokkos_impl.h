@@ -124,6 +124,11 @@ chimesFFKokkos<DeviceType>::chimesFFKokkos(const chimesFFKokkos &o) :
   d_perm4_c(o.d_perm4_c),
   c_perm4_c(o.c_perm4_c),
   perm4_built(o.perm4_built),
+  d_t4_pair(o.d_t4_pair),
+  d_t4_vmask(o.d_t4_vmask),
+  d_t4_bkt(o.d_t4_bkt),
+  d_t4_rec(o.d_t4_rec),
+  team4b_ok(o.team4b_ok),
   d_g4_l0_beg(o.d_g4_l0_beg),
   d_g4_l0_end(o.d_g4_l0_end),
   c_g4_l0_beg(o.c_g4_l0_beg),
@@ -2894,4 +2899,142 @@ void chimesFFKokkos<DeviceType>::poly_4B_dense_loop2(
       }
     }
   }
+}
+
+/* ----------------------------------------------------------------------
+   Tables for the owner-atom team kernel of the 4-body term.  See the
+   declarations in chimesFF_kokkos.h; team4b_ok records whether the kernel can
+   evaluate this parameter set exactly as compute_4B does.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+void chimesFFKokkos<DeviceType>::build_team4b_tables()
+{
+  team4b_ok = false;
+
+  const int n = natmtyps;
+  if ((poly_orders[2] <= 0) || !perm4_built || (n < 1) || (n > T4_NTYPE)) return;
+
+  const int npt = (int) morse_var.size();
+
+  // The kernel caches one basis per unordered pair of slots, so the pair type
+  // must not depend on the order of its two atoms.
+  for (int a = 0; a < n; a++)
+    for (int b = 0; b < n; b++)
+      if (atom_int_pair_map[a * n + b] != atom_int_pair_map[b * n + a]) return;
+
+  // One (inner, outer) 4-body cutoff per pair type, collected exactly as
+  // compute_4B looks them up: chimes_4b_cutoff(quadidx, pair_int_quad_map(idx,p), *).
+  std::vector<double> inner(npt, -1.0), outer(npt, -1.0);
+
+  for (int i = 0; i < n; i++)
+    for (int j = 0; j < n; j++)
+      for (int k = 0; k < n; k++)
+        for (int l = 0; l < n; l++) {
+          const int idx = ((i * n + j) * n + k) * n + l;
+          const int quadidx = atom_int_quad_map[idx];
+          if (quadidx < 0) continue;
+
+          const std::vector<int> &map = pair_int_quad_map[idx];
+          const int pidx[6] = {atom_int_pair_map[i * n + j], atom_int_pair_map[i * n + k],
+                               atom_int_pair_map[i * n + l], atom_int_pair_map[j * n + k],
+                               atom_int_pair_map[j * n + l], atom_int_pair_map[k * n + l]};
+
+          for (int p = 0; p < 6; p++) {
+            const int pt = pidx[p];
+            if ((pt < 0) || (pt >= npt)) return;
+            const double in = chimes_4b_cutoff[quadidx][0][map[p]];
+            const double out = chimes_4b_cutoff[quadidx][1][map[p]];
+            if (inner[pt] < 0.0) {
+              inner[pt] = in;
+              outer[pt] = out;
+            } else if ((inner[pt] != in) || (outer[pt] != out))
+              return;
+          }
+        }
+
+  // Coefficients: the permutation-baked table, with the powers packed.
+  auto h_beg = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_perm4_beg);
+  auto h_end = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_perm4_end);
+  auto h_pow = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_perm4_pow);
+  auto h_c = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), d_perm4_c);
+
+  const int nrec = (int) h_c.extent(0);
+  LAMMPS_NS::MemKK::realloc_kokkos(d_t4_rec, "chimes:t4_rec", nrec);
+  auto h_rec = Kokkos::create_mirror_view(d_t4_rec);
+
+  const int ntypes4 = n * n * n * n;
+  std::vector<int> used(nrec, 0);
+
+  for (int t = 0; t < ntypes4; t++) {
+    if (h_beg(t) < 0) continue;
+    for (int c = h_beg(t); c < h_end(t); c++) used[c] = 1;
+  }
+
+  for (int c = 0; c < nrec; c++) {
+    unsigned int pw = 0;
+    if (used[c])
+      for (int p = 0; p < 6; p++) {
+        const int q = h_pow(c, p);
+        if ((q < 0) || (q >= T4_NB)) return;
+        pw |= ((unsigned int) q) << (2 * p);
+      }
+    h_rec(c).c = used[c] ? h_c(c) : 0.0;
+    h_rec(c).pw = pw;
+    h_rec(c).pad = 0;
+  }
+
+  // Per type pair: Morse lambda and cutoffs, the same doubles the flat path reads.
+  std::vector<double> pair4((size_t) n * n * 4, 0.0);
+
+  for (int a = 0; a < n; a++)
+    for (int b = 0; b < n; b++) {
+      const int pt = atom_int_pair_map[a * n + b];
+      double *row = &pair4[(size_t) (a * n + b) * 4];
+      if ((pt < 0) || (pt >= npt)) continue;
+      row[0] = morse_var[pt];
+      row[1] = (inner[pt] < 0.0) ? 0.0 : inner[pt];
+      row[2] = (outer[pt] < 0.0) ? 0.0 : outer[pt];    // 0: never inside, no 4-body type uses it
+      row[3] = chimes_2b_cutoff[pt][1];
+    }
+
+  // Valid fourth-atom types per leading triplet, and the ordering buckets: per
+  // owner type, the n^3 trailing type triplets ranked by coefficient count.
+  std::vector<int> vmask((size_t) n * n * n, 0), bkt(ntypes4, 0);
+
+  for (int ti = 0; ti < n; ti++) {
+    std::vector<std::pair<int,int>> rank;   // (-ncoeff, idx)
+    for (int j = 0; j < n; j++)
+      for (int k = 0; k < n; k++)
+        for (int l = 0; l < n; l++) {
+          const int idx = ((ti * n + j) * n + k) * n + l;
+          if (atom_int_quad_map[idx] < 0) continue;
+          vmask[(ti * n + j) * n + k] |= (1 << l);
+          const int nc = (h_beg(idx) < 0) ? 0 : (h_end(idx) - h_beg(idx));
+          rank.emplace_back(-nc, idx);
+        }
+    std::sort(rank.begin(), rank.end());
+    const int nr = (int) rank.size();
+    for (int r = 0; r < nr; r++)
+      bkt[rank[r].second] = (int) (((long) r * T4_NBUCKET) / nr);
+  }
+
+  auto copy_int = [&](typename AT::t_int_1d &d, const std::vector<int> &h, const char *name) {
+    LAMMPS_NS::MemKK::realloc_kokkos(d, name, std::max((int) h.size(), 1));
+    auto hv = Kokkos::create_mirror_view(d);
+    for (int m = 0; m < (int) h.size(); m++) hv[m] = h[m];
+    Kokkos::deep_copy(d, hv);
+  };
+
+  copy_int(d_t4_vmask, vmask, "chimes:t4_vmask");
+  copy_int(d_t4_bkt, bkt, "chimes:t4_bkt");
+
+  LAMMPS_NS::MemKK::realloc_kokkos(d_t4_pair, "chimes:t4_pair", (int) pair4.size());
+  auto h_pair = Kokkos::create_mirror_view(d_t4_pair);
+  for (int m = 0; m < (int) pair4.size(); m++) h_pair[m] = pair4[m];
+  Kokkos::deep_copy(d_t4_pair, h_pair);
+
+  Kokkos::deep_copy(d_t4_rec, h_rec);
+
+  team4b_ok = true;
 }

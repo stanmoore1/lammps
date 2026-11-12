@@ -178,6 +178,9 @@ void PairCHIMESKokkos<DeviceType>::coeff(int narg, char **arg)
   // re-derive on every interaction.  Same prerequisites as above.
   chimes_calculatorKK.build_slot_tables();
   chimes_calculatorKK.check_slot_tables();
+
+  // Tables of the owner-team 4-body kernel; it is only used if they validate.
+  if constexpr (!host_flag) chimes_calculatorKK.build_team4b_tables();
 }
 
 /* ---------------------------------------------------------------------- */
@@ -320,9 +323,11 @@ void PairCHIMESKokkos<DeviceType>::build_mb_neighlists()
     sort_mers_by_type<3>(size_3mers);
   }
 
-  // try building 4-body list, resize if necessary
+  // try building 4-body list, resize if necessary.  The owner-team kernel
+  // builds its quadruplets itself (the list is still built in debug mode, to
+  // compare the counts).
 
-  if (chimes_calculatorKK.poly_orders[2] > 0) {
+  if ((chimes_calculatorKK.poly_orders[2] > 0) && (!t4_on || team4b_debug)) {
     resize = 1;
     while (resize) {
       resize = 0;
@@ -2130,6 +2135,8 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   if (0 && chimes_calculatorKK.rank == 0)
     std::cout << "Updating chimesFF neighbor lists..." << std::endl;
 
+  team4b_select();
+
   build_mb_neighlists();
 
   if (0 && chimes_calculatorKK.rank == 0) {
@@ -2228,7 +2235,10 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   ev += ev_tmp;
 
   //Compute4Body
-  if (chimes_calculatorKK.poly_orders[2] > 0)
+  if ((chimes_calculatorKK.poly_orders[2] > 0) && t4_on) {
+    if (neighflag == HALF) team4b_compute<HALF>(ev_tmp);
+    else if (neighflag == HALFTHREAD) team4b_compute<HALFTHREAD>(ev_tmp);
+  } else if (chimes_calculatorKK.poly_orders[2] > 0)
   {
     if (evflag) {
       // See the 3-body energy/virial dispatch above: these reduce variants need
@@ -2722,6 +2732,10 @@ void PairCHIMESKokkos<DeviceType>::ev_tally_mb(int ninteractionatoms, int npairs
     }
   }
 }
+
+/* ---------------------------------------------------------------------- */
+
+#include "pair_chimes_team4b_kokkos_impl.h"
 
 /* ---------------------------------------------------------------------- */
 
