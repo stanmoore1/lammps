@@ -37,6 +37,21 @@ using namespace std;
 
 
 #define CHDIM 3 // The number of spatial dimensions.
+
+// The coefficients of get_fcut's Tersoff ramp series, a[k] and b[k] interleaved
+// (the same values), for team4b_fcut, which reads them from this table one pair
+// per step of a rolled loop instead of holding all twenty in registers.
+constexpr KK_FLOAT CHIMES_FCUT_AB[20] = {
+  3.14159265359000006157e+00,  3.14159265359000006157e+00,
+  -5.16771278005099077291e+00, -1.55031383401529723187e+01,
+  2.55016403987818485177e+00,  1.27508201993909242589e+01,
+  -5.99264529321068328827e-01, -4.19485170524747807974e+00,
+  8.21458866111769159257e-02,  7.39312979500592271087e-01,
+  -7.37043094571968905593e-03, -8.10747404029165813499e-02,
+  4.66302805768011756956e-04,  6.06193647498415311148e-03,
+  -2.19153534478518640662e-05, -3.28730301717777937277e-04,
+  7.95205400148441492740e-07,  1.35184918025235052707e-05,
+  -2.29484289972985861299e-08, -4.36020150948673113306e-07};
 #define USE_DISTANCE_TENSOR 0 // Use tensor of distances in computing stresses.
 
 template<class DeviceType>
@@ -722,7 +737,51 @@ class chimesFFKokkos : public chimesFF
       }
     }
 
-    get_fcut(r, outer, fc, fcd);
+    team4b_fcut(r, outer, fc, fcd);
+  }
+
+  // get_fcut, operation for operation, with the Tersoff series evaluated in a
+  // rolled loop over CHIMES_FCUT_AB.  Unrolled, its twenty constants are what
+  // sets the register count of the 4-body team kernel (they are live with the
+  // rest of the basis), and the kernel needs at most 168 VGPRs for three teams
+  // per CU.
+  KOKKOS_INLINE_FUNCTION
+  void team4b_fcut(const KK_FLOAT dx, const KK_FLOAT outer_cutoff, KK_FLOAT &fcut,
+                   KK_FLOAT &fcutderiv) const
+  {
+    if (fcut_type != fcutType::TERSOFF) {
+      get_fcut(dx, outer_cutoff, fcut, fcutderiv);
+      return;
+    }
+
+    constexpr KK_FLOAT PI_PHASE = 6.587282140275116e-14;    // see get_fcut
+    const KK_FLOAT THRESH = outer_cutoff - fcut_var*outer_cutoff;
+
+    if (dx < THRESH) {
+      fcut = 1.0;
+      fcutderiv = 0.0;
+    } else if (dx > outer_cutoff) {
+      fcut = 0.0;
+      fcutderiv = 0.0;
+    } else {
+      const KK_FLOAT fcut_span = outer_cutoff - THRESH;
+      const KK_FLOAT fcut_dscale = 1.0 / fcut_span;
+      const KK_FLOAT fcut_mid = 0.5*(THRESH + outer_cutoff) - PI_PHASE*fcut_span;
+
+      const KK_FLOAT s = (dx - fcut_mid) * fcut_dscale;
+      const KK_FLOAT y = s*s;
+
+      KK_FLOAT p = CHIMES_FCUT_AB[18];
+      KK_FLOAT q = CHIMES_FCUT_AB[19];
+#pragma unroll 1
+      for (int k = 8; k >= 0; k--) {
+        p = p*y + CHIMES_FCUT_AB[2*k];
+        q = q*y + CHIMES_FCUT_AB[2*k+1];
+      }
+
+      fcut = 0.5 - 0.5 * (p * s);
+      fcutderiv = -0.5 * q * fcut_dscale;
+    }
   }
 
   // 4-body: five group levels (ij, ik, il, jk, jl) over a leaf (kl), same
@@ -910,7 +969,8 @@ void chimesFFKokkos<DeviceType>::get_fcut(const KK_FLOAT dx, const KK_FLOAT oute
     // terms of it, so sin(x + CHIMES_PI) is not exactly -sin(x).  PI_PHASE folds
     // that residual into the ramp midpoint so the series reproduces the original
     // argument.  a[] are the coefficients of sin(pi*s) = s*sum_k a[k]*s^(2k),
-    // b[k] = (2k+1)*a[k] are those of its s-derivative pi*cos(pi*s).
+    // b[k] = (2k+1)*a[k] are those of its s-derivative pi*cos(pi*s).  (The same
+    // values are in CHIMES_FCUT_AB, for team4b_fcut.)
 
     constexpr KK_FLOAT PI_PHASE = 6.587282140275116e-14;
     constexpr KK_FLOAT a[10] = {
