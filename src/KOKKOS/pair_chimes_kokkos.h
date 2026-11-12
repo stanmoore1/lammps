@@ -89,6 +89,19 @@ class PairCHIMESKokkos : public PairCHIMES
   template<int NEIGHFLAG, int EVFLAG>
   struct TagPairCHIMESCompute4Body{};
 
+  // Owner-atom team 3-body kernel: one team per owned atom i enumerates i's
+  // triplets from its own neighbor list, keeps the neighbors' geometry, their
+  // ij/ik Chebyshev axes and their force accumulators in team scratch, and
+  // writes each neighbor's force once.  ORDER is the polynomial order of the
+  // dense cube (dense3_dim-1), fixed per kernel so one evaluator is compiled in.
+  template<int NEIGHFLAG, int EVFLAG, int ORDER>
+  struct TagPairCHIMESTeam3B{};
+
+  // The owners whose neighbor set does not fit the team kernel's slot capacity,
+  // evaluated with the per-triplet code and global atomics.
+  template<int NEIGHFLAG, int EVFLAG>
+  struct TagPairCHIMESTeam3BOverflow{};
+
   typedef DeviceType device_type;
   typedef ArrayTypes<DeviceType> AT;
   typedef EV_FLOAT value_type;
@@ -224,6 +237,74 @@ class PairCHIMESKokkos : public PairCHIMES
   KOKKOS_INLINE_FUNCTION
   void operator() (TagPairCHIMESCompute4Body<NEIGHFLAG,EVFLAG>,const int& ii, EV_FLOAT&) const;
 
+  // ---- owner-atom team 3-body path ----
+
+  using team3b_member = typename Kokkos::TeamPolicy<DeviceType>::member_type;
+
+  template<int NEIGHFLAG, int EVFLAG, int ORDER>
+  KOKKOS_INLINE_FUNCTION
+  void operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER>, const team3b_member &team,
+                   EV_FLOAT &ev) const;
+
+  template<int NEIGHFLAG, int EVFLAG, int ORDER>
+  KOKKOS_INLINE_FUNCTION
+  void operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER>, const team3b_member &team) const;
+
+  template<int NEIGHFLAG, int EVFLAG>
+  KOKKOS_INLINE_FUNCTION
+  void operator() (TagPairCHIMESTeam3BOverflow<NEIGHFLAG,EVFLAG>, const team3b_member &team,
+                   EV_FLOAT &ev) const;
+
+  template<int NEIGHFLAG, int EVFLAG>
+  KOKKOS_INLINE_FUNCTION
+  void operator() (TagPairCHIMESTeam3BOverflow<NEIGHFLAG,EVFLAG>, const team3b_member &team) const;
+
+  // One triplet through compute_3B with global force atomics: the body of the
+  // Compute3Body kernel, for the overflow owners.
+  template<int NEIGHFLAG, int EVFLAG>
+  KOKKOS_INLINE_FUNCTION
+  void eval_3body_global(const int i, const int j, const int k, EV_FLOAT &ev) const;
+
+  // Exclusive prefix sum of a 0/1 flag over the team, with the team total.
+  KOKKOS_INLINE_FUNCTION
+  static int team3b_flag_scan(const team3b_member &team, int *s_wsum, const int flag, int &total);
+
+  bool team3b_usable() const;
+  template<int NEIGHFLAG, int EVFLAG> void team3b_launch(EV_FLOAT &ev);
+  template<int NEIGHFLAG, int EVFLAG, int ORDER> void team3b_launch_order(EV_FLOAT &ev);
+
+  // Team scratch layout, shared by the host (sizing) and the kernel (carving).
+  // Byte offsets, each array 16-byte aligned.
+  struct Team3BLayout {
+    size_t geo, ax, fc, F, V, tab, Fi, idx, info, tg, tmpj, tmpt, ring, tabi, cnt, wsum, total;
+
+    KOKKOS_INLINE_FUNCTION
+    static size_t pad(size_t b) { return (b + 15) & ~((size_t) 15); }
+
+    KOKKOS_INLINE_FUNCTION
+    Team3BLayout(const int cap, const int nring, const int nt, const int nwave, const int vatom)
+    {
+      size_t o = 0;
+      geo  = o; o += pad(sizeof(KK_FLOAT) * 4 * cap);   // x, y, z, r
+      ax   = o; o += pad(sizeof(KK_FLOAT) * 4 * cap);   // axis x, dx_dr, damp_fac, damp_add
+      fc   = o; o += pad(sizeof(KK_FLOAT) * 2 * cap);   // fcut, fcutderiv
+      F    = o; o += pad(sizeof(KK_FLOAT) * 4 * cap);   // force, eatom
+      V    = o; o += pad(sizeof(KK_FLOAT) * 6 * (vatom ? cap : 0));
+      tab  = o; o += pad(sizeof(KK_FLOAT) * 4 * nt * nt);
+      Fi   = o; o += pad(sizeof(KK_FLOAT) * 10);
+      idx  = o; o += pad(sizeof(int) * cap);
+      info = o; o += pad(sizeof(int) * cap);
+      tg   = o; o += pad(sizeof(tagint) * cap);
+      tmpj = o; o += pad(sizeof(int) * cap);
+      tmpt = o; o += pad(sizeof(int) * cap);
+      ring = o; o += pad(sizeof(int) * nring);
+      tabi = o; o += pad(sizeof(int) * nt * nt);
+      cnt  = o; o += pad(sizeof(int) * 2 * nt);
+      wsum = o; o += pad(sizeof(int) * 2 * nwave);
+      total = o;
+    }
+  };
+
   KOKKOS_INLINE_FUNCTION
   KK_FLOAT get_dist(int i, int j, KK_FLOAT* dr) const;
 
@@ -346,6 +427,16 @@ class PairCHIMESKokkos : public PairCHIMES
 
   typename AT::t_int_scalar d_size_4mers;
   typename AT::t_int_scalar d_size_3mers, d_size_3mers_4b;
+
+  // Owner-atom team 3-body path.  team3b_mode is CHIMES_TEAM3B (default 1; 0 = the
+  // triplet-list path); the rest is per-launch state the kernel reads.
+  int team3b_mode = 1;
+  int team3b_tsize = 256;       // team size, a multiple of 64
+  int team3b_cap = 128;         // neighbor slots held in team scratch
+  int team3b_check = 0;         // count triplets and compare with size_3mers
+  int t3_cap = 0, t3_ring = 0, t3_nwave = 0, t3_vatom = 0;
+  typename AT::t_int_1d d_t3_over;              // owners that did not fit
+  typename AT::t_int_scalar d_t3_nover, d_t3_ntrip;
 
   chimesFFKokkos<DeviceType> chimes_calculatorKK; // chimesFF instance
 

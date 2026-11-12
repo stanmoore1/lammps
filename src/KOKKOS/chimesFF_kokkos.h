@@ -430,6 +430,59 @@ class chimesFFKokkos : public chimesFF
   static constexpr bool use_horner_3B = false;
 #endif
 
+  ////////////////////////
+  // Owner-atom team 3-body path (PairCHIMESKokkos TagPairCHIMESTeam3B).
+  //
+  // The team path evaluates every triplet of one owned atom i inside one team
+  // and caches, per neighbor s of i, the ij/ik Chebyshev axis and cutoff
+  // function of the pair (i,s).  That is only the same arithmetic as compute_3B
+  // if the 3-body (inner, outer) cutoffs of a pair depend on the pair type
+  // alone, not on the triplet type it occurs in; build_team3_tables checks that
+  // and leaves team3_ok false otherwise, in which case the per-triplet path is
+  // used.  Rows are pair types; unused pair types get outer = -1 so no
+  // distance passes them.
+  ////////////////////////
+
+  typename AT::t_kkfloat_1d_2 d_team3_cut;        // [npairs][2] 3-body inner, outer
+  typename AT::t_kkfloat_1d_2_const_um c_team3_cut;
+  bool team3_ok = false;
+
+  void build_team3_tables();
+
+  // Cached per-pair quantities for the (owner, neighbor) pair: the Chebyshev
+  // axis and the cutoff function, exactly as compute_3B forms them for its ij
+  // and ik pairs.
+  KOKKOS_INLINE_FUNCTION
+  void team3_pair_setup(const KK_FLOAT r, const int pair_idx, ChebyAxis &ax,
+                        KK_FLOAT &fc, KK_FLOAT &fcd) const
+  {
+    ax = init_cheby_axis(r, c_morse_var[pair_idx], c_team3_cut(pair_idx,0), c_team3_cut(pair_idx,1));
+    get_fcut(r, c_team3_cut(pair_idx,1), fc, fcd);
+  }
+
+  KOKKOS_INLINE_FUNCTION
+  KK_FLOAT morse_of_pair(const int pair_idx) const { return c_morse_var[pair_idx]; }
+
+  // Fill the stored Chebyshev arrays from a cached axis.  Every expression is
+  // the one set_cheby_polys uses on the same x and dx_dr, so the arrays are
+  // the bits that function would have produced for the same distance.
+  template<int ORDER, int NARR>
+  KOKKOS_INLINE_FUNCTION
+  void fill_cheby_from_axis(KK_FLOAT (&Tn)[NARR], KK_FLOAT (&Tnd)[NARR], const ChebyAxis &ax) const;
+
+  // compute_3B for one fixed polynomial order, with the ij and ik axes and
+  // cutoff functions supplied by the caller (cached per neighbor) and the
+  // cutoff checks already done.  Everything else -- the jk setup, the
+  // evaluator and the force/stress formation -- is compute_3B's code, so the
+  // per-triplet results are the same.
+  template<int ORDER>
+  KOKKOS_FORCEINLINE_FUNCTION
+  void compute_3B_team(const KK_FLOAT *dx, const KK_FLOAT *dr, const int type_idx,
+                       const ChebyAxis &ax_ij, const KK_FLOAT fc_ij, const KK_FLOAT fcd_ij,
+                       const ChebyAxis &ax_ik, const KK_FLOAT fc_ik, const KK_FLOAT fcd_ik,
+                       const KK_FLOAT morse_jk, const KK_FLOAT in_jk, const KK_FLOAT out_jk,
+                       KK_FLOAT *force, KK_FLOAT *stress, KK_FLOAT &energy) const;
+
 
   ////////////////////////
   // Sparse 4-body coefficients with the pair permutation pre-applied.

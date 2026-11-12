@@ -115,6 +115,9 @@ chimesFFKokkos<DeviceType>::chimesFFKokkos(const chimesFFKokkos &o) :
   d_slot_2b(o.d_slot_2b),
   c_slot_2b(o.c_slot_2b),
   slot_tables_ok(o.slot_tables_ok),
+  d_team3_cut(o.d_team3_cut),
+  c_team3_cut(o.c_team3_cut),
+  team3_ok(o.team3_ok),
   d_perm4_beg(o.d_perm4_beg),
   d_perm4_end(o.d_perm4_end),
   c_perm4_beg(o.c_perm4_beg),
@@ -1606,6 +1609,232 @@ void chimesFFKokkos<DeviceType>::compute_3B(const KK_FLOAT* dx, const KK_FLOAT* 
     stress[4] -= fscalar_2 * dr[2*CHDIM+1] * dr[2*CHDIM+2]; // yz tensor component
     stress[5] -= fscalar_2 * dr[2*CHDIM+2] * dr[2*CHDIM+2]; // zz tensor component
 #endif
+  }
+}
+
+/* ----------------------------------------------------------------------
+   Owner-atom team 3-body path: tables and per-triplet evaluator.
+------------------------------------------------------------------------- */
+
+// Record each pair type's 3-body (inner, outer) cutoffs and check that every
+// triplet type containing that pair type agrees on them -- the property that
+// lets the team path compute a pair's Chebyshev axis and cutoff function once
+// per (owner, neighbor) instead of once per triplet.  Same walk as the 3-body
+// part of build_slot_tables, but independent of the 2- and 4-body terms.
+
+template<class DeviceType>
+void chimesFFKokkos<DeviceType>::build_team3_tables()
+{
+  team3_ok = false;
+
+  const int npairs = (int) morse_var.size();
+  const int n = natmtyps;
+
+  if ((poly_orders[1] <= 0) || (npairs == 0)) return;
+
+  std::vector<double> inner(npairs, -1.0), outer(npairs, -1.0);
+  bool consistent = true;
+
+  for (int i = 0; i < n; i++)
+    for (int j = 0; j < n; j++)
+      for (int k = 0; k < n; k++) {
+        const int type_idx = (i * n + j) * n + k;
+        const int tripidx = atom_int_trip_map[type_idx];
+
+        if (tripidx < 0) continue;
+
+        const std::vector<int> &map = pair_int_trip_map[type_idx];
+        const int pidx[3] = {atom_int_pair_map[i * n + j], atom_int_pair_map[i * n + k],
+                             atom_int_pair_map[j * n + k]};
+
+        for (int p = 0; p < 3; p++) {
+          const double in = chimes_3b_cutoff[tripidx][0][map[p]];
+          const double out = chimes_3b_cutoff[tripidx][1][map[p]];
+
+          if (outer[pidx[p]] < 0.0) {
+            inner[pidx[p]] = in;
+            outer[pidx[p]] = out;
+          } else if ((inner[pidx[p]] != in) || (outer[pidx[p]] != out))
+            consistent = false;
+        }
+      }
+
+  if (!consistent) return;
+
+  LAMMPS_NS::MemKK::realloc_kokkos(d_team3_cut, "chimesFF:team3_cut", npairs);
+  auto h_cut = Kokkos::create_mirror_view(d_team3_cut);
+
+  // Unused pair types keep outer = -1, so no distance is ever inside them.
+  for (int p = 0; p < npairs; p++) {
+    h_cut(p,0) = (outer[p] < 0.0) ? 0.0 : inner[p];
+    h_cut(p,1) = outer[p];
+  }
+
+  Kokkos::deep_copy(d_team3_cut, h_cut);
+  c_team3_cut = d_team3_cut;
+  team3_ok = true;
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int ORDER, int NARR>
+KOKKOS_INLINE_FUNCTION
+void chimesFFKokkos<DeviceType>::fill_cheby_from_axis(KK_FLOAT (&Tn)[NARR], KK_FLOAT (&Tnd)[NARR],
+                                                      const ChebyAxis &ax) const
+// The body of set_cheby_polys<ORDER> after the Morse transform, reading x and
+// dx_dr from the axis.  init_cheby_axis computes those two with the very
+// expressions set_cheby_polys uses, so the arrays come out identical.  The
+// damping is skipped when damp_fac is 1.0, which is what init_cheby_axis
+// stores for an in-range distance (and where applying it would be exact anyway).
+{
+  static_assert(ORDER < NARR, "Chebyshev order exceeds array bound");
+
+  const KK_FLOAT x = ax.x;
+  const KK_FLOAT dx_dr = ax.dx_dr;
+
+  Tn[0] = 1.0;
+  Tnd[0] = 1.0;
+
+  if constexpr (ORDER >= 1) {
+    Tn[1] = x;
+    Tnd[1] = 2.0 * x;
+  }
+
+  if constexpr (ORDER >= 2) {
+#pragma unroll
+    for (int i = 2; i <= ORDER; i++) {
+      Tn[i]  = 2.0 * x *  Tn[i-1] -  Tn[i-2];
+      Tnd[i] = 2.0 * x * Tnd[i-1] - Tnd[i-2];
+    }
+  }
+
+#pragma unroll
+  for (int i = ORDER; i >= 1; i--)
+    Tnd[i] = i * dx_dr * Tnd[i-1];
+
+  Tnd[0] = 0.0;
+
+  if (ax.damp_fac != 1.0) {
+#pragma unroll
+    for (int i = 0; i <= ORDER; i++) {
+      Tn[i] += ax.damp_add * Tnd[i];
+      Tnd[i] *= ax.damp_fac;
+    }
+  }
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int ORDER>
+KOKKOS_FORCEINLINE_FUNCTION
+void chimesFFKokkos<DeviceType>::compute_3B_team(const KK_FLOAT *dx, const KK_FLOAT *dr,
+                                                 const int type_idx,
+                                                 const ChebyAxis &ax_ij, const KK_FLOAT fc_ij,
+                                                 const KK_FLOAT fcd_ij,
+                                                 const ChebyAxis &ax_ik, const KK_FLOAT fc_ik,
+                                                 const KK_FLOAT fcd_ik,
+                                                 const KK_FLOAT morse_jk, const KK_FLOAT in_jk,
+                                                 const KK_FLOAT out_jk,
+                                                 KK_FLOAT *force, KK_FLOAT *stress,
+                                                 KK_FLOAT &energy) const
+{
+  KK_FLOAT Tn_ik[MAX_3B_POLY];
+  KK_FLOAT Tnd_ik[MAX_3B_POLY];
+  KK_FLOAT Tn_jk[MAX_3B_POLY];
+  KK_FLOAT Tnd_jk[MAX_3B_POLY];
+
+  KK_FLOAT fcut[3], fcutderiv[3];
+
+  fcut[0] = fc_ij;
+  fcutderiv[0] = fcd_ij;
+  fcut[1] = fc_ik;
+  fcutderiv[1] = fcd_ik;
+
+  KK_FLOAT poly, dpoly_dx[3];
+
+  // The same evaluator compute_3B selects on this backend (use_streamed_3B).
+  fill_cheby_from_axis<ORDER>(Tn_ik, Tnd_ik, ax_ik);
+  set_cheby_polys<ORDER>(Tn_jk, Tnd_jk, dx[2], morse_jk, in_jk, out_jk);
+  get_fcut(dx[2], out_jk, fcut[2], fcutderiv[2]);
+
+  if constexpr (use_streamed_3B) {
+    poly_3B_dense_streamed<ORDER>(poly, dpoly_dx, type_idx, ax_ij, Tn_ik, Tnd_ik, Tn_jk, Tnd_jk);
+  } else {
+    KK_FLOAT Tn_ij[MAX_3B_POLY];
+    KK_FLOAT Tnd_ij[MAX_3B_POLY];
+    fill_cheby_from_axis<ORDER>(Tn_ij, Tnd_ij, ax_ij);
+    poly_3B_dense_permuted<ORDER>(poly, dpoly_dx, type_idx, Tn_ij, Tn_ik, Tn_jk,
+                                  Tnd_ij, Tnd_ik, Tnd_jk);
+  }
+
+  // From here on, compute_3B verbatim.
+
+  const KK_FLOAT fcut_all = fcut[0] * fcut[1] * fcut[2];
+
+  if (eflag)
+    energy += poly * fcut_all;
+
+  KK_FLOAT force_scalar[3];
+
+  force_scalar[0] = (fcut_all * dpoly_dx[0] + fcutderiv[0] * fcut[1] * fcut[2] * poly) / dx[0];
+  force_scalar[1] = (fcut_all * dpoly_dx[1] + fcutderiv[1] * fcut[0] * fcut[2] * poly) / dx[1];
+  force_scalar[2] = (fcut_all * dpoly_dx[2] + fcutderiv[2] * fcut[0] * fcut[1] * poly) / dx[2];
+
+  const KK_FLOAT &fscalar_0 = force_scalar[0];
+  const KK_FLOAT &fscalar_1 = force_scalar[1];
+  const KK_FLOAT &fscalar_2 = force_scalar[2];
+
+  force[0] += fscalar_0 * dr[0];
+  force[1] += fscalar_0 * dr[1];
+  force[2] += fscalar_0 * dr[2];
+
+  force[CHDIM+0] -= fscalar_0 * dr[0];
+  force[CHDIM+1] -= fscalar_0 * dr[1];
+  force[CHDIM+2] -= fscalar_0 * dr[2];
+
+  if (vflag) {
+    stress[0] -= fscalar_0 * dr[0] * dr[0];
+    stress[1] -= fscalar_0 * dr[0] * dr[1];
+    stress[2] -= fscalar_0 * dr[0] * dr[2];
+    stress[3] -= fscalar_0 * dr[1] * dr[1];
+    stress[4] -= fscalar_0 * dr[1] * dr[2];
+    stress[5] -= fscalar_0 * dr[2] * dr[2];
+  }
+
+  force[0] += fscalar_1 * dr[CHDIM+0];
+  force[1] += fscalar_1 * dr[CHDIM+1];
+  force[2] += fscalar_1 * dr[CHDIM+2];
+
+  force[2*CHDIM+0] -= fscalar_1 * dr[CHDIM+0];
+  force[2*CHDIM+1] -= fscalar_1 * dr[CHDIM+1];
+  force[2*CHDIM+2] -= fscalar_1 * dr[CHDIM+2];
+
+  if (vflag) {
+    stress[0] -= fscalar_1 * dr[CHDIM+0] * dr[CHDIM+0];
+    stress[1] -= fscalar_1 * dr[CHDIM+0] * dr[CHDIM+1];
+    stress[2] -= fscalar_1 * dr[CHDIM+0] * dr[CHDIM+2];
+    stress[3] -= fscalar_1 * dr[CHDIM+1] * dr[CHDIM+1];
+    stress[4] -= fscalar_1 * dr[CHDIM+1] * dr[CHDIM+2];
+    stress[5] -= fscalar_1 * dr[CHDIM+2] * dr[CHDIM+2];
+  }
+
+  force[CHDIM+0] += fscalar_2 * dr[2*CHDIM+0];
+  force[CHDIM+1] += fscalar_2 * dr[2*CHDIM+1];
+  force[CHDIM+2] += fscalar_2 * dr[2*CHDIM+2];
+
+  force[2*CHDIM+0] -= fscalar_2 * dr[2*CHDIM+0];
+  force[2*CHDIM+1] -= fscalar_2 * dr[2*CHDIM+1];
+  force[2*CHDIM+2] -= fscalar_2 * dr[2*CHDIM+2];
+
+  if (vflag) {
+    stress[0] -= fscalar_2 * dr[2*CHDIM+0] * dr[2*CHDIM+0];
+    stress[1] -= fscalar_2 * dr[2*CHDIM+0] * dr[2*CHDIM+1];
+    stress[2] -= fscalar_2 * dr[2*CHDIM+0] * dr[2*CHDIM+2];
+    stress[3] -= fscalar_2 * dr[2*CHDIM+1] * dr[2*CHDIM+1];
+    stress[4] -= fscalar_2 * dr[2*CHDIM+1] * dr[2*CHDIM+2];
+    stress[5] -= fscalar_2 * dr[2*CHDIM+2] * dr[2*CHDIM+2];
   }
 }
 

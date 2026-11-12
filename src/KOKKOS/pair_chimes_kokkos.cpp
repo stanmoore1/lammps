@@ -78,6 +78,22 @@ PairCHIMESKokkos<DeviceType>::PairCHIMESKokkos(LAMMPS *lmp) : PairCHIMES(lmp)
   max_2mers = 1;
   max_3mers = 1;
   max_4mers = 1;
+
+  // Owner-atom team 3-body path (see TagPairCHIMESTeam3B).  CHIMES_TEAM3B=0
+  // selects the triplet-list path instead; the _T/_CAP knobs are for tuning,
+  // and CHIMES_TEAM3B_CHECK=1 counts the team path's triplets every step and
+  // compares them with the triplet list.
+  if (const char *s = getenv("CHIMES_TEAM3B")) team3b_mode = atoi(s);
+  if (const char *s = getenv("CHIMES_TEAM3B_T")) team3b_tsize = atoi(s);
+  if (const char *s = getenv("CHIMES_TEAM3B_CAP")) team3b_cap = atoi(s);
+  if (const char *s = getenv("CHIMES_TEAM3B_CHECK")) team3b_check = atoi(s);
+
+  if ((team3b_tsize < 64) || (team3b_tsize % 64)) team3b_tsize = 256;
+  if (team3b_cap < 1) team3b_cap = 1;
+  if (team3b_cap > 1024) team3b_cap = 1024;
+
+  d_t3_nover = typename AT::t_int_scalar("pair:t3_nover");
+  d_t3_ntrip = typename AT::t_int_scalar("pair:t3_ntrip");
 }
 
 /* ---------------------------------------------------------------------- */
@@ -178,6 +194,9 @@ void PairCHIMESKokkos<DeviceType>::coeff(int narg, char **arg)
   // re-derive on every interaction.  Same prerequisites as above.
   chimes_calculatorKK.build_slot_tables();
   chimes_calculatorKK.check_slot_tables();
+
+  // Per-pair-type 3-body cutoffs for the owner-atom team path.
+  chimes_calculatorKK.build_team3_tables();
 }
 
 /* ---------------------------------------------------------------------- */
@@ -2178,7 +2197,21 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   ev += ev_tmp;
 
   //Compute3Body
-  if (chimes_calculatorKK.poly_orders[1] > 0)
+  bool team3b_done = false;
+  if constexpr (!host_flag) {
+    if ((chimes_calculatorKK.poly_orders[1] > 0) && team3b_usable()) {
+      if (evflag) {
+        if (neighflag == HALF) team3b_launch<HALF,1>(ev_tmp);
+        else if (neighflag == HALFTHREAD) team3b_launch<HALFTHREAD,1>(ev_tmp);
+      } else {
+        if (neighflag == HALF) team3b_launch<HALF,0>(ev_tmp);
+        else if (neighflag == HALFTHREAD) team3b_launch<HALFTHREAD,0>(ev_tmp);
+      }
+      team3b_done = true;
+    }
+  }
+
+  if ((chimes_calculatorKK.poly_orders[1] > 0) && !team3b_done)
   {
     if (evflag) {
       // The energy/virial (parallel_reduce) variants are separate kernel
@@ -2581,6 +2614,781 @@ KOKKOS_INLINE_FUNCTION
 void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESCompute4Body<NEIGHFLAG,EVFLAG>,const int& ii) const {
   EV_FLOAT ev;
   this->template operator()<NEIGHFLAG,EVFLAG>(TagPairCHIMESCompute4Body<NEIGHFLAG,EVFLAG>(), ii, ev);
+}
+
+/* ----------------------------------------------------------------------
+   Owner-atom team 3-body path.
+
+   One team per owned atom i evaluates all of i's triplets.  The triplet list
+   path gathers three positions and three types, walks a five-deep chain of
+   type/map/cutoff lookups and issues nine global force atomics for every one
+   of TATB's 13.6M triplets; most of Compute3Body's time is that memory
+   traffic, not the polynomial.  Here a triplet's two neighbors of i are
+   "slots" of i's neighbor set held in team scratch, so per triplet there is
+   no global load except the coefficient cube, and the j/k forces go to
+   scratch with LDS atomics.  Each slot's force is written to f once per
+   owner, i's once.
+
+   The triplet set is exactly the one ComputeNeigh3Body builds:
+     j: a 2-mer partner of i (tag_j > tag_i, inside the 2-body cutoff) with
+        r_ij inside the padded 3-body maximum,
+     k: any neighbor of i in its mask3 with tag_k >= tag_i and tag_k >= tag_j,
+        k != i, k != j,
+   plus r_jk inside the padded maximum, a valid triplet type and the three
+   per-type 3-body cutoffs.  All candidates are slots, since tag_k >= tag_j >
+   tag_i makes tag_k > tag_i, and each ordered slot pair (a,b) is tested as
+   (j,k) = (a,b), which reproduces the tag order and its periodic-image ties.
+
+   Per triplet the arithmetic is compute_3B's: the ij and ik Chebyshev axes
+   and cutoff functions depend only on the pair (i,slot) once the 3-body
+   cutoffs are per pair type (chimesFFKokkos::team3_ok), so they are formed
+   once per slot by the same functions; the jk setup, the evaluator and the
+   force formation are compute_3B's code (compute_3B_team).  Only the order
+   in which per-triplet forces are summed differs.
+
+   Triplets are enumerated in (type_j, type_k) blocks over slots sorted by
+   type, and queued; each evaluation round hands one queued triplet to each
+   thread, so the lanes of a wave mostly share one coefficient cube.
+
+   An owner with more slots than the scratch holds is appended to d_t3_over
+   and evaluated by TagPairCHIMESTeam3BOverflow instead.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+KOKKOS_INLINE_FUNCTION
+int PairCHIMESKokkos<DeviceType>::team3b_flag_scan(const team3b_member &team, int *s_wsum,
+                                                   const int flag, int &total)
+{
+#if defined(KOKKOS_ENABLE_HIP) && defined(__HIP_DEVICE_COMPILE__)
+  // Wave ballots: the HIP team is one block with one thread per team rank, so
+  // rank r is lane r%64 of wave r/64.  One barrier.  The caller alternates
+  // between two s_wsum buffers so consecutive scans need no second barrier.
+  const int r = team.team_rank();
+  const int lane = r & 63;
+  const int wid = r >> 6;
+  const int nw = (team.team_size() + 63) >> 6;
+
+  const unsigned long long m = __ballot(flag);
+  const int pre = __popcll(m & ((1ull << lane) - 1ull));
+
+  if (lane == 0) s_wsum[wid] = __popcll(m);
+  team.team_barrier();
+
+  int base = 0, tot = 0;
+  for (int w = 0; w < nw; w++) {
+    const int c = s_wsum[w];
+    if (w < wid) base += c;
+    tot += c;
+  }
+
+  total = tot;
+  return base + pre;
+#else
+  (void) s_wsum;
+  const int off = team.team_scan(flag);
+  int last = off + flag;
+  team.team_broadcast(last, team.team_size() - 1);
+  total = last;
+  return off;
+#endif
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int NEIGHFLAG, int EVFLAG, int ORDER>
+KOKKOS_INLINE_FUNCTION
+void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER>,
+                                               const team3b_member &team, EV_FLOAT &ev) const
+{
+  using ChebyAxis = typename chimesFFKokkos<DeviceType>::ChebyAxis;
+
+  const auto v_f = ScatterViewHelper<NeedDup_v<NEIGHFLAG,DeviceType>,decltype(dup_f),decltype(ndup_f)>::get(dup_f,ndup_f);
+  const auto a_f = v_f.template access<AtomicDup_v<NEIGHFLAG,DeviceType>>();
+
+  constexpr int QJ = 1 << 8;     // slot is a 2-mer partner of i: may be j
+  constexpr int V3 = 1 << 9;     // (i,slot) inside the padded 3-body cutoff (build test)
+  constexpr int E3 = 1 << 10;    // (i,slot) inside the exact 3-body cutoff (compute_3B test)
+
+  const int nt = chimes_calculatorKK.natmtyps;
+  const int cap = t3_cap;
+  const int nring = t3_ring;
+  const int T = team.team_size();
+  const int rank = team.team_rank();
+
+  const Team3BLayout L(cap, nring, nt, t3_nwave, t3_vatom);
+  char *const base = (char *) team.team_scratch(0).get_shmem_aligned(L.total, 16);
+
+  KK_FLOAT *const s_geo = (KK_FLOAT *) (base + L.geo);
+  KK_FLOAT *const s_ax = (KK_FLOAT *) (base + L.ax);
+  KK_FLOAT *const s_fc = (KK_FLOAT *) (base + L.fc);
+  KK_FLOAT *const s_F = (KK_FLOAT *) (base + L.F);
+  KK_FLOAT *const s_V = (KK_FLOAT *) (base + L.V);
+  KK_FLOAT *const s_tab = (KK_FLOAT *) (base + L.tab);
+  KK_FLOAT *const s_Fi = (KK_FLOAT *) (base + L.Fi);
+  int *const s_idx = (int *) (base + L.idx);
+  int *const s_info = (int *) (base + L.info);
+  tagint *const s_tag = (tagint *) (base + L.tg);
+  int *const s_tmpj = (int *) (base + L.tmpj);
+  int *const s_tmpt = (int *) (base + L.tmpt);
+  int *const s_ring = (int *) (base + L.ring);
+  int *const s_tabi = (int *) (base + L.tabi);
+  int *const s_cnt = (int *) (base + L.cnt);
+  int *const s_start = s_cnt + nt;
+  int *const s_wsum = (int *) (base + L.wsum);
+
+  const int ii = team.league_rank();
+  const int i = d_ilist[ii];
+  const tagint itag = tag[i];
+  const int ti = d_chimes_type[type[i]-1];
+  const KK_FLOAT xi0 = x(i,0);
+  const KK_FLOAT xi1 = x(i,1);
+  const KK_FLOAT xi2 = x(i,2);
+  const int jnum = d_numneigh[i];
+  const uint64_t *const mask_i = &d_mask3[(size_t) i * mask_words];
+
+  int scan_buf = 0;
+
+  // ---- 1. slots: neighbors in the 3-body mask with a larger tag ----
+
+  int ns = 0;
+  for (int jbase = 0; jbase < jnum; jbase += T) {
+    const int jj = jbase + rank;
+    int ok = 0, tj = 0;
+
+    if (jj < jnum) {
+      if ((mask_i[jj >> 6] >> (jj & 63)) & 1) {
+        const int j = d_neighbors(i,jj) & NEIGHMASK;
+        if (tag[j] > itag) {
+          ok = 1;
+          tj = d_chimes_type[type[j]-1];
+        }
+      }
+    }
+
+    int nadd;
+    const int off = team3b_flag_scan(team, s_wsum + scan_buf * t3_nwave, ok, nadd);
+    scan_buf ^= 1;
+
+    if (ok && (ns + off < cap)) {
+      s_tmpj[ns + off] = jj;
+      s_tmpt[ns + off] = tj;
+    }
+    ns += nadd;
+  }
+
+  if (ns == 0) return;
+
+  if (ns > cap) {
+    if (rank == 0) d_t3_over(Kokkos::atomic_fetch_add(&d_t3_nover(), 1)) = i;
+    return;
+  }
+
+  team.team_barrier();
+
+  // ---- 2. slot records in type order, per-type ranges, type table ----
+
+  const KK_FLOAT skin = mb_skin;
+
+  Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ns), [&](const int u) {
+    const int tu = s_tmpt[u];
+    int pos = 0;
+    for (int w = 0; w < ns; w++) {
+      const int tw = s_tmpt[w];
+      pos += (tw < tu) || ((tw == tu) && (w < u));
+    }
+
+    const int j = d_neighbors(i,s_tmpj[u]) & NEIGHMASK;
+
+    // The same expressions as get_distsq(i,j) / get_dist(i,j).
+    const KK_FLOAT xj0 = x(j,0);
+    const KK_FLOAT xj1 = x(j,1);
+    const KK_FLOAT xj2 = x(j,2);
+    const KK_FLOAT d0 = xj0 - xi0;
+    const KK_FLOAT d1 = xj1 - xi1;
+    const KK_FLOAT d2 = xj2 - xi2;
+    const KK_FLOAT rsq = d0*d0 + d1*d1 + d2*d2;
+    const KK_FLOAT r = sqrt(rsq);
+
+    const int pt = chimes_calculatorKK.c_atom_int_pair_map(ti*nt + tu);
+
+    // 2-mer test of neigh_2B_item; the 3-body maximum is the mask itself.
+    const KK_FLOAT cut2b = chimes_calculatorKK.c_chimes_2b_cutoff(pt,1) + skin;
+    const bool q = (rsq < maxcut_2b_padded_sq) && (rsq < cut2b*cut2b);
+
+    // Per-pair-type 3-body outer cutoff, the cutoff_0/cutoff_1 of the build
+    // (padded, squared) and of compute_3B (exact).
+    const KK_FLOAT out3 = chimes_calculatorKK.c_team3_cut(pt,1);
+    const KK_FLOAT out3p = out3 + skin;
+    const bool v = (out3 >= 0.0) && (rsq < out3p*out3p);
+    const bool e = (out3 >= 0.0) && (r < out3);
+
+    ChebyAxis ax;
+    KK_FLOAT fc = 0.0, fcd = 0.0;
+    if (e) {
+      chimes_calculatorKK.team3_pair_setup(r, pt, ax, fc, fcd);
+    } else {
+      ax.x = ax.x2 = ax.dx_dr = 0.0;
+      ax.damp_fac = 1.0;
+      ax.damp_add = 0.0;
+    }
+
+    s_geo[4*pos+0] = xj0;
+    s_geo[4*pos+1] = xj1;
+    s_geo[4*pos+2] = xj2;
+    s_geo[4*pos+3] = r;
+    s_ax[4*pos+0] = ax.x;
+    s_ax[4*pos+1] = ax.dx_dr;
+    s_ax[4*pos+2] = ax.damp_fac;
+    s_ax[4*pos+3] = ax.damp_add;
+    s_fc[2*pos+0] = fc;
+    s_fc[2*pos+1] = fcd;
+    s_F[4*pos+0] = 0.0;
+    s_F[4*pos+1] = 0.0;
+    s_F[4*pos+2] = 0.0;
+    s_F[4*pos+3] = 0.0;
+    if (EVFLAG && t3_vatom)
+      for (int n = 0; n < 6; n++) s_V[6*pos+n] = 0.0;
+    s_idx[pos] = j;
+    s_tag[pos] = tag[j];
+    s_info[pos] = tu | (q ? QJ : 0) | (v ? V3 : 0) | (e ? E3 : 0);
+  });
+
+  Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nt), [&](const int t) {
+    int c = 0, st = 0;
+    for (int w = 0; w < ns; w++) {
+      const int tw = s_tmpt[w];
+      c += (tw == t);
+      st += (tw < t);
+    }
+    s_cnt[t] = c;
+    s_start[t] = st;
+  });
+
+  // Per (type_j, type_k): the packed type index, and the jk cutoffs and Morse
+  // parameter exactly as ComputeNeigh3Body and compute_3B look them up.
+  Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nt*nt), [&](const int et) {
+    const int tj = et / nt;
+    const int tk = et - tj*nt;
+    const int type_idx = ti*nt*nt + tj*nt + tk;
+    const int tripidx = chimes_calculatorKK.c_atom_int_trip_map[type_idx];
+
+    KK_FLOAT c2sq = -1.0, cut2 = 0.0, cut2in = 0.0, morse = 0.0;
+    if (tripidx >= 0) {
+      const int p2 = chimes_calculatorKK.c_pair_int_trip_map(type_idx,2);
+      cut2 = chimes_calculatorKK.c_chimes_3b_cutoff(tripidx,p2,1);
+      cut2in = chimes_calculatorKK.c_chimes_3b_cutoff(tripidx,p2,0);
+      const KK_FLOAT c2 = cut2 + skin;
+      c2sq = c2*c2;
+      morse = chimes_calculatorKK.morse_of_pair(chimes_calculatorKK.c_atom_int_pair_map(tj*nt + tk));
+    }
+
+    s_tab[4*et+0] = c2sq;
+    s_tab[4*et+1] = cut2;
+    s_tab[4*et+2] = cut2in;
+    s_tab[4*et+3] = morse;
+    s_tabi[et] = (tripidx >= 0) ? type_idx : -1;
+  });
+
+  if (rank == 0)
+    for (int n = 0; n < 10; n++) s_Fi[n] = 0.0;
+
+  team.team_barrier();
+
+  // ---- 3. enumerate (j,k) slot pairs, queue the triplets, evaluate ----
+
+  KK_FLOAT fi0 = 0.0, fi1 = 0.0, fi2 = 0.0, ei = 0.0;
+  KK_FLOAT vi[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
+  const int ncand = ns*ns;
+  int head = 0, qn = 0, ntrip = 0;
+
+  for (int cbase = 0; cbase < ncand; cbase += T) {
+    const int c = cbase + rank;
+    int ok = 0, a = 0, b = 0;
+
+    if (c < ncand) {
+      // Candidate c in block order: j type p, k type q, then a, then b.
+      int p = 0;
+      while ((p + 1 < nt) && (c >= s_start[p+1]*ns)) p++;
+      const int c1 = c - s_start[p]*ns;
+      const int cp = s_cnt[p];
+      int qq = 0;
+      while ((qq + 1 < nt) && (c1 >= cp*s_start[qq+1])) qq++;
+      const int c2 = c1 - cp*s_start[qq];
+      const int cq = s_cnt[qq];
+      const int da = c2 / cq;
+      a = s_start[p] + da;
+      b = s_start[qq] + (c2 - da*cq);
+
+      const int ia = s_info[a];
+      const int ib = s_info[b];
+
+      if ((ia & QJ) && (ia & V3) && (ib & V3) && (s_idx[a] != s_idx[b]) && (s_tag[b] >= s_tag[a])) {
+        const int et = p*nt + qq;
+        if (s_tabi[et] >= 0) {
+          // get_distsq(j,k)
+          const KK_FLOAT dx = s_geo[4*b+0] - s_geo[4*a+0];
+          const KK_FLOAT dy = s_geo[4*b+1] - s_geo[4*a+1];
+          const KK_FLOAT dz = s_geo[4*b+2] - s_geo[4*a+2];
+          const KK_FLOAT rsq_jk = dx*dx + dy*dy + dz*dz;
+          ok = (rsq_jk < maxcut_3b_padded_sq) && (rsq_jk < s_tab[4*et+0]);
+        }
+      }
+    }
+
+    int nadd;
+    const int off = team3b_flag_scan(team, s_wsum + scan_buf * t3_nwave, ok, nadd);
+    scan_buf ^= 1;
+
+    if (ok) s_ring[(head + qn + off) & (nring - 1)] = (a << 16) | b;
+    qn += nadd;
+    ntrip += nadd;
+
+    const bool last = (cbase + T >= ncand);
+
+    while ((qn >= T) || (last && (qn > 0))) {
+      team.team_barrier();
+      const int n = (qn < T) ? qn : T;
+
+      if (rank < n) {
+        const int qe = s_ring[(head + rank) & (nring - 1)];
+        const int sa = qe >> 16;
+        const int sb = qe & 0xffff;
+        const int ia = s_info[sa];
+        const int ib = s_info[sb];
+        const int et = (ia & 0xff)*nt + (ib & 0xff);
+
+        KK_FLOAT dist_3b[3], dr_3b[3*CHDIM];
+        const KK_FLOAT xa0 = s_geo[4*sa+0], xa1 = s_geo[4*sa+1], xa2 = s_geo[4*sa+2];
+        const KK_FLOAT xb0 = s_geo[4*sb+0], xb1 = s_geo[4*sb+1], xb2 = s_geo[4*sb+2];
+        dr_3b[0] = xa0 - xi0;
+        dr_3b[1] = xa1 - xi1;
+        dr_3b[2] = xa2 - xi2;
+        dr_3b[3] = xb0 - xi0;
+        dr_3b[4] = xb1 - xi1;
+        dr_3b[5] = xb2 - xi2;
+        dr_3b[6] = xb0 - xa0;
+        dr_3b[7] = xb1 - xa1;
+        dr_3b[8] = xb2 - xa2;
+        dist_3b[0] = s_geo[4*sa+3];
+        dist_3b[1] = s_geo[4*sb+3];
+        dist_3b[2] = sqrt(dr_3b[6]*dr_3b[6] + dr_3b[7]*dr_3b[7] + dr_3b[8]*dr_3b[8]);
+
+        // compute_3B's exact cutoff tests: outside any of them the triplet
+        // contributes nothing.
+        if ((ia & E3) && (ib & E3) && (dist_3b[2] < s_tab[4*et+1])) {
+          ChebyAxis ax_ij, ax_ik;
+          ax_ij.x = s_ax[4*sa+0];
+          ax_ij.x2 = 2.0 * ax_ij.x;
+          ax_ij.dx_dr = s_ax[4*sa+1];
+          ax_ij.damp_fac = s_ax[4*sa+2];
+          ax_ij.damp_add = s_ax[4*sa+3];
+          ax_ik.x = s_ax[4*sb+0];
+          ax_ik.x2 = 2.0 * ax_ik.x;
+          ax_ik.dx_dr = s_ax[4*sb+1];
+          ax_ik.damp_fac = s_ax[4*sb+2];
+          ax_ik.damp_add = s_ax[4*sb+3];
+
+          KK_FLOAT energy = 0.0;
+          KK_FLOAT force_3b[3*CHDIM];
+          for (int idx = 0; idx < 3*CHDIM; idx++) force_3b[idx] = 0.0;
+          KK_FLOAT stensor[6];
+          for (int n = 0; n < 6; n++) stensor[n] = 0.0;
+
+          chimes_calculatorKK.template compute_3B_team<ORDER>(
+              dist_3b, dr_3b, s_tabi[et],
+              ax_ij, s_fc[2*sa+0], s_fc[2*sa+1],
+              ax_ik, s_fc[2*sb+0], s_fc[2*sb+1],
+              s_tab[4*et+3], s_tab[4*et+2], s_tab[4*et+1],
+              force_3b, stensor, energy);
+
+          fi0 += force_3b[0];
+          fi1 += force_3b[1];
+          fi2 += force_3b[2];
+          Kokkos::atomic_add(&s_F[4*sa+0], force_3b[CHDIM+0]);
+          Kokkos::atomic_add(&s_F[4*sa+1], force_3b[CHDIM+1]);
+          Kokkos::atomic_add(&s_F[4*sa+2], force_3b[CHDIM+2]);
+          Kokkos::atomic_add(&s_F[4*sb+0], force_3b[2*CHDIM+0]);
+          Kokkos::atomic_add(&s_F[4*sb+1], force_3b[2*CHDIM+1]);
+          Kokkos::atomic_add(&s_F[4*sb+2], force_3b[2*CHDIM+2]);
+
+          if (EVFLAG) {
+            // ev_tally_mb(3, 3, ...), with the per-atom shares of j and k
+            // gathered per slot and i's per thread.
+            if (eflag_global) ev.evdwl += energy;
+            if (eflag_atom) {
+              const KK_FLOAT e3 = energy/3;
+              ei += e3;
+              Kokkos::atomic_add(&s_F[4*sa+3], e3);
+              Kokkos::atomic_add(&s_F[4*sb+3], e3);
+            }
+            if (vflag_either) {
+              if (vflag_global) {
+                ev.v[0] += stensor[0];
+                ev.v[1] += stensor[3];
+                ev.v[2] += stensor[5];
+                ev.v[3] += stensor[1];
+                ev.v[4] += stensor[2];
+                ev.v[5] += stensor[4];
+              }
+              if (vflag_atom) {
+                const KK_FLOAT v3[6] = {stensor[0]/3, stensor[3]/3, stensor[5]/3,
+                                        stensor[1]/3, stensor[2]/3, stensor[4]/3};
+                for (int n = 0; n < 6; n++) {
+                  vi[n] += v3[n];
+                  Kokkos::atomic_add(&s_V[6*sa+n], v3[n]);
+                  Kokkos::atomic_add(&s_V[6*sb+n], v3[n]);
+                }
+              }
+            }
+          }
+        }
+      }
+
+      head = (head + n) & (nring - 1);
+      qn -= n;
+    }
+  }
+
+  // ---- 4. write each slot's force once, and i's ----
+
+  Kokkos::atomic_add(&s_Fi[0], fi0);
+  Kokkos::atomic_add(&s_Fi[1], fi1);
+  Kokkos::atomic_add(&s_Fi[2], fi2);
+  if (EVFLAG) {
+    if (eflag_atom) Kokkos::atomic_add(&s_Fi[3], ei);
+    if (vflag_atom)
+      for (int n = 0; n < 6; n++) Kokkos::atomic_add(&s_Fi[4+n], vi[n]);
+  }
+
+  team.team_barrier();
+
+  Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ns + 1), [&](const int s) {
+    const KK_FLOAT *const F = (s < ns) ? &s_F[4*s] : s_Fi;
+    const int j = (s < ns) ? s_idx[s] : i;
+
+    if ((F[0] != 0.0) || (F[1] != 0.0) || (F[2] != 0.0)) {
+      a_f(j,0) += F[0];
+      a_f(j,1) += F[1];
+      a_f(j,2) += F[2];
+    }
+
+    if (EVFLAG) {
+      if (eflag_atom || vflag_atom) {
+        auto v_eatom = ScatterViewHelper<NeedDup_v<NEIGHFLAG,DeviceType>,decltype(dup_eatom),decltype(ndup_eatom)>::get(dup_eatom,ndup_eatom);
+        auto a_eatom = v_eatom.template access<AtomicDup_v<NEIGHFLAG,DeviceType>>();
+        auto v_vatom = ScatterViewHelper<NeedDup_v<NEIGHFLAG,DeviceType>,decltype(dup_vatom),decltype(ndup_vatom)>::get(dup_vatom,ndup_vatom);
+        auto a_vatom = v_vatom.template access<AtomicDup_v<NEIGHFLAG,DeviceType>>();
+
+        if (eflag_atom) a_eatom[j] += (s < ns) ? F[3] : s_Fi[3];
+        if (vflag_atom) {
+          const KK_FLOAT *const V = (s < ns) ? &s_V[6*s] : &s_Fi[4];
+          for (int n = 0; n < 6; n++) a_vatom(j,n) += V[n];
+        }
+      }
+    }
+  });
+
+  if (team3b_check && (rank == 0)) Kokkos::atomic_add(&d_t3_ntrip(), ntrip);
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int NEIGHFLAG, int EVFLAG, int ORDER>
+KOKKOS_INLINE_FUNCTION
+void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER>,
+                                               const team3b_member &team) const
+{
+  EV_FLOAT ev;
+  this->template operator()<NEIGHFLAG,EVFLAG,ORDER>(TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER>(), team, ev);
+}
+
+/* ----------------------------------------------------------------------
+   Owners the team kernel could not hold: for each 2-mer partner j (one per
+   thread), walk the third atoms exactly as ComputeNeigh3Body does and
+   evaluate each triplet as Compute3Body does.  Grid-stride over the list the
+   team kernel filled, so it can be launched without knowing its length.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int NEIGHFLAG, int EVFLAG>
+KOKKOS_INLINE_FUNCTION
+void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3BOverflow<NEIGHFLAG,EVFLAG>,
+                                               const team3b_member &team, EV_FLOAT &ev) const
+{
+  const int nover = d_t3_nover();
+  const int natmtyps = chimes_calculatorKK.natmtyps;
+  const auto &d_atom_int_trip_map = chimes_calculatorKK.c_atom_int_trip_map;
+  const auto &d_pair_int_trip_map = chimes_calculatorKK.c_pair_int_trip_map;
+  const auto &d_chimes_3b_cutoff = chimes_calculatorKK.c_chimes_3b_cutoff;
+  const KK_FLOAT skin = mb_skin;
+
+  for (int r = team.league_rank(); r < nover; r += team.league_size()) {
+    const int i = d_t3_over(r);
+    const tagint itag = tag[i];
+    const int jnum = d_numneigh[i];
+    const uint64_t *const mask_i = &d_mask3[(size_t) i * mask_words];
+    const int nword = (jnum + 63) >> 6;
+
+    int ntrip = 0;
+
+    Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, jnum), [&](const int jj, int &nt3) {
+      // neigh_2B_item
+      const int j = d_neighbors(i,jj) & NEIGHMASK;
+      const tagint jtag = tag[j];
+      if (j == i) return;
+      if (jtag <= itag) return;
+
+      const KK_FLOAT distsq_ij = get_distsq(i,j);
+      if (distsq_ij >= maxcut_2b_padded_sq) return;
+
+      int typ_idxs[3];
+      typ_idxs[0] = d_chimes_type[type[i]-1];
+      typ_idxs[1] = d_chimes_type[type[j]-1];
+
+      const int pair_idx = chimes_calculatorKK.c_atom_int_pair_map(typ_idxs[0]*natmtyps + typ_idxs[1]);
+      const KK_FLOAT cutoff_ij = chimes_calculatorKK.c_chimes_2b_cutoff(pair_idx,1) + mb_skin;
+      if (distsq_ij >= cutoff_ij*cutoff_ij) return;
+
+      // ComputeNeigh3Body
+      if (distsq_ij >= maxcut_3b_padded_sq) return;
+
+      for (int w = 0; w < nword; w++) {
+        uint64_t m = mask_i[w];
+
+        if (w == nword - 1) {
+          const int rem = jnum - (w << 6);
+          if (rem < 64) m &= ((uint64_t) 1 << rem) - 1;
+        }
+
+        while (m) {
+          const int kk = (w << 6) + __builtin_ctzll(m);
+          m &= m - 1;
+
+          int k = d_neighbors(i,kk);
+          k &= NEIGHMASK;
+          const tagint ktag = tag[k];
+
+          if ((k == i) || (k == j)) continue;
+          if ((ktag < itag) || (ktag < jtag)) continue;
+
+          const KK_FLOAT distsq_ik = get_distsq(i,k);
+          const KK_FLOAT distsq_jk = get_distsq(j,k);
+
+          if ((distsq_ij < maxcut_3b_padded_sq) && (distsq_ik < maxcut_3b_padded_sq) &&
+              (distsq_jk < maxcut_3b_padded_sq)) {
+            typ_idxs[2] = d_chimes_type[type[k]-1];
+
+            const int type_idx = typ_idxs[0]*natmtyps*natmtyps + typ_idxs[1]*natmtyps + typ_idxs[2];
+            const int tripidx = d_atom_int_trip_map[type_idx];
+            if (tripidx < 0) continue;
+
+            const KK_FLOAT cutoff_0 = d_chimes_3b_cutoff(tripidx,d_pair_int_trip_map(type_idx,0),1) + skin;
+            if (distsq_ij >= cutoff_0*cutoff_0) continue;
+            const KK_FLOAT cutoff_1 = d_chimes_3b_cutoff(tripidx,d_pair_int_trip_map(type_idx,1),1) + skin;
+            if (distsq_ik >= cutoff_1*cutoff_1) continue;
+            const KK_FLOAT cutoff_2 = d_chimes_3b_cutoff(tripidx,d_pair_int_trip_map(type_idx,2),1) + skin;
+            if (distsq_jk >= cutoff_2*cutoff_2) continue;
+
+            nt3++;
+            this->template eval_3body_global<NEIGHFLAG,EVFLAG>(i,j,k,ev);
+          }
+        }
+      }
+    }, ntrip);
+
+    if (team3b_check && (team.team_rank() == 0)) Kokkos::atomic_add(&d_t3_ntrip(), ntrip);
+  }
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int NEIGHFLAG, int EVFLAG>
+KOKKOS_INLINE_FUNCTION
+void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3BOverflow<NEIGHFLAG,EVFLAG>,
+                                               const team3b_member &team) const
+{
+  EV_FLOAT ev;
+  this->template operator()<NEIGHFLAG,EVFLAG>(TagPairCHIMESTeam3BOverflow<NEIGHFLAG,EVFLAG>(), team, ev);
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int NEIGHFLAG, int EVFLAG>
+KOKKOS_INLINE_FUNCTION
+void PairCHIMESKokkos<DeviceType>::eval_3body_global(const int i, const int j, const int k,
+                                                     EV_FLOAT &ev) const
+{
+  // The Compute3Body kernel body, for one given triplet.
+  const auto v_f = ScatterViewHelper<NeedDup_v<NEIGHFLAG,DeviceType>,decltype(dup_f),decltype(ndup_f)>::get(dup_f,ndup_f);
+  const auto a_f = v_f.template access<AtomicDup_v<NEIGHFLAG,DeviceType>>();
+
+  KK_FLOAT dist_3b[3], dr_3b[3*CHDIM];
+  dist_3b[0] = get_dist(i,j,&dr_3b[0*CHDIM]);
+  dist_3b[1] = get_dist(i,k,&dr_3b[CHDIM]);
+  dist_3b[2] = get_dist(j,k,&dr_3b[2*CHDIM]);
+
+  int typ_idxs_3b[3];
+  typ_idxs_3b[0] = d_chimes_type[type[i]-1];
+  typ_idxs_3b[1] = d_chimes_type[type[j]-1];
+  typ_idxs_3b[2] = d_chimes_type[type[k]-1];
+
+  KK_FLOAT energy = 0.0;
+
+  KK_FLOAT force_3b[3*CHDIM];
+  for (int idx = 0; idx < 3; idx++) {
+    force_3b[idx] = 0.0;
+    force_3b[CHDIM+idx] = 0.0;
+    force_3b[2*CHDIM+idx] = 0.0;
+  }
+
+  KK_FLOAT stensor[6];
+  for (int n = 0; n < 6; n++) stensor[n] = 0.0;
+
+  chimes_calculatorKK.compute_3B(dist_3b, dr_3b, typ_idxs_3b, force_3b, stensor, energy);
+
+  for (int idx = 0; idx < 3; idx++) {
+    a_f(i,idx) += force_3b[idx];
+    a_f(j,idx) += force_3b[CHDIM+idx];
+    a_f(k,idx) += force_3b[2*CHDIM+idx];
+  }
+
+  int atmidxlst[6][2];
+
+  if (EVFLAG && vflag_atom) {
+    atmidxlst[0][0] = i;
+    atmidxlst[0][1] = j;
+    atmidxlst[1][0] = i;
+    atmidxlst[1][1] = k;
+    atmidxlst[2][0] = j;
+    atmidxlst[2][1] = k;
+  }
+
+  if (EVFLAG)
+    ev_tally_mb<NEIGHFLAG>(3, 3, atmidxlst, energy, stensor, ev);
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+bool PairCHIMESKokkos<DeviceType>::team3b_usable() const
+{
+  if (host_flag || !team3b_mode) return false;
+
+  const auto &ff = chimes_calculatorKK;
+
+  // Per-pair 3-body cutoffs (so the ij/ik axes can be cached per neighbor),
+  // the default evaluator configuration, and a cube width compute_3B handles.
+  if (!ff.team3_ok) return false;
+  if (ff.use_horner_3B || ff.use_slot_tables_3B) return false;
+  if ((ff.dense3_dim < 2) || (ff.dense3_dim > ff.poly_orders[1] + 1) || (ff.dense3_dim > 9))
+    return false;
+  if (ff.natmtyps > 255) return false;
+  if (!masks_3b || (mask_words <= 0)) return false;
+
+  return true;
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int NEIGHFLAG, int EVFLAG>
+void PairCHIMESKokkos<DeviceType>::team3b_launch(EV_FLOAT &ev_out)
+{
+  switch (chimes_calculatorKK.dense3_dim - 1) {
+    case 1: team3b_launch_order<NEIGHFLAG,EVFLAG,1>(ev_out); break;
+    case 2: team3b_launch_order<NEIGHFLAG,EVFLAG,2>(ev_out); break;
+    case 3: team3b_launch_order<NEIGHFLAG,EVFLAG,3>(ev_out); break;
+    case 4: team3b_launch_order<NEIGHFLAG,EVFLAG,4>(ev_out); break;
+    case 5: team3b_launch_order<NEIGHFLAG,EVFLAG,5>(ev_out); break;
+    case 6: team3b_launch_order<NEIGHFLAG,EVFLAG,6>(ev_out); break;
+    case 7: team3b_launch_order<NEIGHFLAG,EVFLAG,7>(ev_out); break;
+    case 8: team3b_launch_order<NEIGHFLAG,EVFLAG,8>(ev_out); break;
+    default: error->all(FLERR,"KOKKOS ChIMES: unsupported 3-body polynomial order");
+  }
+}
+
+/* ---------------------------------------------------------------------- */
+
+#ifndef CHIMES_T3B_LB_T
+#define CHIMES_T3B_LB_T 256
+#endif
+#ifndef CHIMES_T3B_LB_B
+#define CHIMES_T3B_LB_B 2
+#endif
+
+template<class DeviceType>
+template<int NEIGHFLAG, int EVFLAG, int ORDER>
+void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
+{
+  if constexpr (host_flag) {
+    (void) ev_out;
+  } else {
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    using Team3BBounds = Kokkos::LaunchBounds<CHIMES_T3B_LB_T,CHIMES_T3B_LB_B>;
+#else
+    using Team3BBounds = Kokkos::LaunchBounds<>;
+#endif
+    const int nt = chimes_calculatorKK.natmtyps;
+    const int tsize = MIN(team3b_tsize, CHIMES_T3B_LB_T);
+
+    // No owner can have more slots than its neighbor list has entries, so the
+    // overflow pass is only needed when the capacity is below that.
+    const int maxrow = (int) d_neighbors.extent(1);
+    t3_cap = MIN(team3b_cap, MAX(maxrow, 1));
+    t3_nwave = (tsize + 63) / 64;
+    t3_ring = 1;
+    while (t3_ring < 2*tsize) t3_ring *= 2;
+    t3_vatom = (EVFLAG && vflag_atom) ? 1 : 0;
+
+    const bool may_overflow = (t3_cap < maxrow);
+
+    if (may_overflow) {
+      if ((int) d_t3_over.extent(0) < inum)
+        LAMMPS_NS::MemKK::realloc_kokkos(d_t3_over, "pair:t3_over", inum);
+      Kokkos::deep_copy(d_t3_nover, 0);
+    }
+    if (team3b_check) Kokkos::deep_copy(d_t3_ntrip, 0);
+
+    const Team3BLayout L(t3_cap, t3_ring, nt, t3_nwave, t3_vatom);
+    const size_t shmem = L.total + 16;
+
+    Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER>,Team3BBounds>
+        policy(inum, tsize, 1);
+    policy.set_scratch_size(0, Kokkos::PerTeam(shmem));
+
+    if constexpr (EVFLAG) Kokkos::parallel_reduce("Team3Body", policy, *this, ev_out);
+    else Kokkos::parallel_for("Team3Body", policy, *this);
+
+    if (may_overflow) {
+      Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam3BOverflow<NEIGHFLAG,EVFLAG>>
+          opolicy(MIN(inum, 1024), 64, 1);
+      if constexpr (EVFLAG) {
+        EV_FLOAT ev_over;
+        Kokkos::parallel_reduce("Team3BodyOverflow", opolicy, *this, ev_over);
+        ev_out += ev_over;
+      } else {
+        Kokkos::parallel_for("Team3BodyOverflow", opolicy, *this);
+      }
+    }
+
+    if (team3b_check) {
+      auto h_n = Kokkos::create_mirror_view_and_copy(LMPHostType(), d_t3_ntrip);
+      int nover = 0;
+      if (may_overflow) {
+        auto h_o = Kokkos::create_mirror_view_and_copy(LMPHostType(), d_t3_nover);
+        nover = h_o();
+      }
+      if (comm->me == 0)
+        utils::logmesg(lmp, "CHIMES_TEAM3B_CHECK step {}: team triplets {} list triplets {} "
+                       "{} overflow owners, cap {}, max row {}\n", update->ntimestep, h_n(),
+                       size_3mers, nover, t3_cap, maxrow);
+    }
+  }
 }
 
 /* ----------------------------------------------------------------------
