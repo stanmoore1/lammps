@@ -287,9 +287,9 @@ void PairCHIMES::allocate()
 
 void PairCHIMES::init_style()
 {
-  if (atom->tag_enable == 0) error->all(FLERR, "Pair style ChIMES requires atom IDs");
+  if (atom->tag_enable == 0) error->all(FLERR, "Pair style chimesFF requires atom IDs");
 
-  if (force->newton_pair == 0) error->all(FLERR, "Pair style ChIMES requires newton pair on");
+  if (force->newton_pair == 0) error->all(FLERR, "Pair style chimesFF requires newton pair on");
 
   // A full list, and only for the atoms this processor owns.
   //

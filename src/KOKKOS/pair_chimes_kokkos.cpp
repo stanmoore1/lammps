@@ -138,6 +138,17 @@ void PairCHIMESKokkos<DeviceType>::allocate()
 template<class DeviceType>
 void PairCHIMESKokkos<DeviceType>::init_style()
 {
+  // The KOKKOS package defaults to a full neighbor list and newton off on
+  // GPUs, and this style needs neither, so say what it does need before the
+  // newton check of PairCHIMES::init_style() fires with less to go on.
+
+  neighflag = lmp->kokkos->neighflag;
+
+  if ((neighflag == FULL) || (force->newton_pair == 0))
+    error->all(FLERR,"Pair style chimesFF/kk requires a half neighbor list and newton on for "
+               "pair interactions; use the command-line switch \"-pk kokkos neigh half newton "
+               "on\" or the equivalent package kokkos command");
+
   PairCHIMES::init_style();
 
   // adjust neighbor list request for KOKKOS
@@ -147,11 +158,6 @@ void PairCHIMESKokkos<DeviceType>::init_style()
   request->set_kokkos_host(std::is_same_v<DeviceType,LMPHostType> &&
                            !std::is_same_v<DeviceType,LMPDeviceType>);
   request->set_kokkos_device(std::is_same_v<DeviceType,LMPDeviceType>);
-
-  neighflag = lmp->kokkos->neighflag;
-
-  if (neighflag == FULL)
-    error->all(FLERR,"Must use half neighbor list style with pair chimes/kk");
 }
 
 /* ---------------------------------------------------------------------- */
