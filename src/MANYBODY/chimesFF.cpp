@@ -25,29 +25,29 @@ using namespace std;
 
 #include "chimesFF.h"
 
-template <typename T> int get_index(const vector<T> &vec, const T &element)
+// Position of a name in the list of names that a section of the parameter
+// file defines; section names that section for the error message.
+
+static int get_index(const vector<string> &vec, const string &element, const char *section)
 {
   auto it = find(vec.begin(), vec.end(), element);
 
-  if (it != vec.end()) {
-    return distance(vec.begin(), it);
-  } else {
-    cout << "chimesFF: " << "ERROR: Could not find element in vector" << endl;
-    exit(0);
-  }
+  if (it == vec.end())
+    throw chimesFFError(string("The ") + section + " section of the parameter file has no entry for " +
+                        element);
+
+  return distance(vec.begin(), it);
 }
 
-template <typename T>
-int get_index_if(const vector<T> &vec, const T &element, vector<bool> &disqualified)
-{
+// Position of the first pair type of a triplet that is named element and was
+// not matched before; the special 3-body cutoff entries use it to tell the
+// three pairs of a triplet apart.
 
-  if (disqualified.size() != vec.size()) {
-    cout << "chimesFF: "
-         << "ERROR: get_index_if(...): Qualification criteria does not match vector length" << endl;
-    cout << "chimesFF: " << "vec.size(): " << vec.size() << endl;
-    cout << "chimesFF: " << "disqualified.size(): " << disqualified.size() << endl;
-    exit(0);
-  }
+static int get_index_if(const vector<string> &vec, const string &element,
+                        vector<bool> &disqualified)
+{
+  if (disqualified.size() != vec.size())
+    throw chimesFFError("Internal error in ChIMES: mismatched sizes in get_index_if()");
 
   for (int i = 0; i < vec.size(); i++) {
     if ((vec[i] == element) && (!disqualified[i])) {
@@ -56,12 +56,12 @@ int get_index_if(const vector<T> &vec, const T &element, vector<bool> &disqualif
     }
   }
 
-  cout << "chimesFF: " << "ERROR: Could not find element in vector: " << element << endl;
+  string pairs;
 
-  for (int i = 0; i < vec.size(); i++)
-    cout << "chimesFF: " << "\t" << vec[i] << " " << disqualified[i] << endl;
+  for (const auto &v : vec) pairs += " " + v;
 
-  exit(0);
+  throw chimesFFError("A SPECIAL 3B cutoff entry in the parameter file names the pair type " +
+                      element + ", which does not match the pair types" + pairs + " of its triplet");
 }
 
 int chimesFF::get_proper_pair(string ty1, string ty2)
@@ -75,9 +75,7 @@ int chimesFF::get_proper_pair(string ty1, string ty2)
       if (ty1 == pair_params_atm_chem_2[i]) return i;
   }
 
-  cout << "chimesFF: " << "ERROR: No proper pair name found for atom types" << ty1 << ", " << ty2
-       << endl;
-  exit(0);
+  throw chimesFFError("The parameter file has no pair type for the elements " + ty1 + " and " + ty2);
 }
 
 chimesFF::chimesFF(const chimesFF &o, LeanCopy) :
@@ -200,10 +198,12 @@ string chimesFF::get_next_line(istream &str)
 
   getline(str, line);
 
-  if (!str.good()) {
-    if (rank == 0) cout << "chimesFF: " << "Error reading line" << line << endl;
-    exit(0);
-  }
+  // fail() rather than !good(): a last line without a line break sets only
+  // the end-of-file flag and is still a complete line.
+
+  if (str.fail())
+    throw chimesFFError("The parameter file ended unexpectedly; it must end with a line "
+                        "containing ENDFILE");
 
   return line;
 }
@@ -217,11 +217,7 @@ void chimesFF::read_parameters(string paramfile)
 
   if (rank == 0) cout << "chimesFF: " << "Reading parameters from file: " << paramfile << endl;
 
-  if (!param_file.is_open()) {
-    if (rank == 0)
-      cout << "chimesFF: " << "ERROR: Cannot open parameter file: " << paramfile << endl;
-    exit(0);
-  }
+  if (!param_file.is_open()) throw chimesFFError("Cannot open parameter file " + paramfile);
 
   // Declare parsing variables
 
@@ -240,25 +236,16 @@ void chimesFF::read_parameters(string paramfile)
 
     // Break out of loop
 
-    if (line.find("ENDFILE") != string::npos) {
-      if (rank == 0) {
-        cout << "chimesFF: " << "ERROR: Could not find line containing: \" PAIRTYP: CHEBYSHEV\" "
-             << endl;
-        cout << "chimesFF: " << "    ...Is this a ChIMES force field parameter file?" << endl;
-      }
-      exit(0);
-    }
+    if (line.find("ENDFILE") != string::npos)
+      throw chimesFFError("The parameter file has no line with \"PAIRTYP: CHEBYSHEV\"; "
+                          "is it a ChIMES parameter file?");
 
     if (line.find("PAIRTYP: CHEBYSHEV") != string::npos) {
       tmp_no_items = split_line(line, tmp_str_items);
 
-      if (tmp_no_items < 3) {
-        if (rank == 0)
-          cout << "chimesFF: "
-               << "ERROR: \"PAIRTYP: CHEBYSHEV\" line must at least contain the 2-body order"
-               << endl;
-        exit(0);
-      }
+      if (tmp_no_items < 3)
+        throw chimesFFError("The \"PAIRTYP: CHEBYSHEV\" line of the parameter file must give "
+                            "at least the 2-body polynomial order");
 
       poly_orders.push_back(stoi(tmp_str_items[2]));
 
@@ -355,11 +342,9 @@ void chimesFF::read_parameters(string paramfile)
             cout << "chimesFF: Detected version 2 pair specification (no S_DELTA)\n";
           pair_input_version = 2;
         } else {
-          if (rank == 0) {
-            cout << "Incorrect input in line: " << line << endl;
-            cout << "Expect 7 or 8 entries\n";
-          }
-          exit(0);
+          throw chimesFFError("Each pair type line after \"ATOM PAIRS:\" in the parameter file "
+                              "must have 7 or 8 entries, but this one has " +
+                              to_string(tmp_no_items) + ": " + line);
         }
 
         pair_params_atm_chem_1[i] = tmp_str_items[1];
@@ -381,27 +366,24 @@ void chimesFF::read_parameters(string paramfile)
           xform_style_idx = 5;
           morse_idx = 6;
         } else {
-          if (rank == 0) cout << "Bad pair input version\n";
-          exit(0);
+          throw chimesFFError("Internal error in ChIMES: unknown pair input version");
         }
 
         if (i == 0) {
           tmp_xform_style = tmp_str_items[xform_style_idx];
         } else if (tmp_str_items[xform_style_idx] != tmp_xform_style) {
-          if (rank == 0)
-            cout << "chimesFF: "
-                 << "Distance transformation style must be the same for all pair types" << endl;
-          exit(0);
+          throw chimesFFError("All pair types in the parameter file must use the same distance "
+                              "transformation, but found " +
+                              tmp_xform_style + " and " + tmp_str_items[xform_style_idx]);
         }
 
         if (tmp_xform_style == "MORSE") {
           if (tmp_no_items > morse_idx)
             morse_var[i] = stod(tmp_str_items[morse_idx]);
-          else {
-            if (rank == 0)
-              cout << "chimesFF: Missing morse lambda value in line: \n" << line << endl;
-            exit(0);
-          }
+          else
+            throw chimesFFError("Missing MORSE lambda value in this pair type line of the "
+                                "parameter file: " +
+                                line);
         }
       }
 
@@ -430,10 +412,9 @@ void chimesFF::read_parameters(string paramfile)
         fcut_type = fcutType::CUBIC;
       else if (tmp_str_items[2] == "TERSOFF")
         fcut_type = fcutType::TERSOFF;
-      else {
-        if (rank == 0) cout << "Error: unknown FCUT TYPE: " << tmp_str_items[2] << endl;
-        exit(1);
-      }
+      else
+        throw chimesFFError("Unknown FCUT TYPE " + tmp_str_items[2] +
+                            " in the parameter file; it must be CUBIC or TERSOFF");
 
       if (rank == 0) cout << "chimesFF: " << "Will use cutoff style " << tmp_str_items[2] << endl;
 
@@ -466,11 +447,9 @@ void chimesFF::read_parameters(string paramfile)
     if (line.find("NO ENERGY OFFSETS:") != string::npos) {
       int tmp_no = split_line(line, tmp_str_items);
 
-      if (stoi(tmp_str_items[tmp_no - 1]) != natmtyps) {
-        cout << "chimesFF: " << "ERROR: Number of energy offsets do not match number of atom types"
-             << endl;
-        exit(0);
-      }
+      if (stoi(tmp_str_items[tmp_no - 1]) != natmtyps)
+        throw chimesFFError("The parameter file gives " + tmp_str_items[tmp_no - 1] +
+                            " energy offsets for " + to_string(natmtyps) + " elements");
 
       // Expects atom offsets in the same order as atom types were provided originally
 
@@ -570,7 +549,7 @@ void chimesFF::read_parameters(string paramfile)
 
           tmp_str = atmtyps[i] + atmtyps[j];
 
-          tmp_int = get_index(atom_typ_pair_map, tmp_str);
+          tmp_int = get_index(atom_typ_pair_map, tmp_str, "PAIRMAPS");
 
           atom_int_pair_map[i * natmtyps + j] = atom_idx_pair_map[tmp_int];
 
@@ -714,7 +693,7 @@ void chimesFF::read_parameters(string paramfile)
               tmp_int = get_proper_pair(atmtyps[j], atmtyps[k]);
               tmp_str += pair_params_atm_chem_1[tmp_int] + pair_params_atm_chem_2[tmp_int];
 
-              tmp_int = get_index(atom_typ_trip_map, tmp_str);
+              tmp_int = get_index(atom_typ_trip_map, tmp_str, "TRIPMAPS");
 
               tmp_idx = i * natmtyps * natmtyps + j * natmtyps + k;
 
@@ -1032,7 +1011,7 @@ void chimesFF::read_parameters(string paramfile)
                 tmp_int = get_proper_pair(atmtyps[k], atmtyps[l]);
                 tmp_str += pair_params_atm_chem_1[tmp_int] + pair_params_atm_chem_2[tmp_int];
 
-                tmp_int = get_index(atom_typ_quad_map, tmp_str);
+                tmp_int = get_index(atom_typ_quad_map, tmp_str, "QUADMAPS");
 
                 tmp_idx =
                     i * natmtyps * natmtyps * natmtyps + j * natmtyps * natmtyps + k * natmtyps + l;
@@ -1508,10 +1487,8 @@ void chimesFF::compute_3B(const vector<double> &dx, const vector<double> &dr,
   double fcutderiv[npairs];
 
 #if DEBUG == 1
-  if (dr.size() != 9) {
-    cout << "Error: dr should have length = 9.  Current length = " << dr.size() << endl;
-    exit(0);
-  }
+  if (dr.size() != 9)
+    throw chimesFFError("Internal error in ChIMES: compute_3B() needs 9 distance components");
 #endif
 
   int type_idx = typ_idxs[0] * natmtyps * natmtyps + typ_idxs[1] * natmtyps + typ_idxs[2];
@@ -1591,8 +1568,7 @@ void chimesFF::compute_3B(const vector<double> &dx, const vector<double> &dr,
           Tnd[j] = &Tnd_jk;
           break;
         default:
-          cout << "Bad inverse pair mapping found\n";
-          exit(1);
+          throw chimesFFError("Internal error in ChIMES: bad inverse pair mapping");
       }
     }
 
@@ -1696,10 +1672,8 @@ void chimesFF::compute_4B(const vector<double> &dx, const vector<double> &dr,
   double fcutderiv[npairs];
 
 #if DEBUG == 1
-  if (force.size() != CHDIM * natoms) {
-    cout << "Error: force vector had incorrect dimension of " << force.size() << endl;
-    exit(1);
-  }
+  if (force.size() != CHDIM * natoms)
+    throw chimesFFError("Internal error in ChIMES: compute_4B() needs 12 force components");
 #endif
 
   vector<double> &Tn_ij = tmp.Tn_ij;
@@ -1810,8 +1784,7 @@ void chimesFF::compute_4B(const vector<double> &dx, const vector<double> &dr,
           Tnd[j] = &Tnd_kl;
           break;
         default:
-          cout << "Bad inverse pair mapping found\n";
-          exit(1);
+          throw chimesFFError("Internal error in ChIMES: bad inverse pair mapping");
       }
     }
 
@@ -2051,11 +2024,8 @@ void chimesFF::build_pair_int_quad_map()
                                       pair_map);
 
           // Save for re-use in force evaluators.
-          if (quadidx >= natmtyps * natmtyps * natmtyps * natmtyps) {
-            cout << "Error: quadidx out of range\n";
-            cout << "Quadidx = " << quadidx << endl;
-            exit(1);
-          }
+          if (quadidx >= natmtyps * natmtyps * natmtyps * natmtyps)
+            throw chimesFFError("Internal error in ChIMES: quadruplet index out of range");
 
           // Note: The entire vector<> is copied and stored.
           pair_int_quad_map[idx] = pair_map;
@@ -2064,9 +2034,8 @@ void chimesFF::build_pair_int_quad_map()
     }
   }
   for (int i = 0; i < pair_int_quad_map.size(); i++) {
-    if (pair_int_quad_map[i].size() == 0) {
-      cout << "Error: Did not initialize pair_int_quad_map entry " << i << endl;
-    }
+    if (pair_int_quad_map[i].size() == 0)
+      throw chimesFFError("Internal error in ChIMES: incomplete quadruplet pair map");
   }
 }
 
@@ -2096,11 +2065,8 @@ void chimesFF::build_pair_int_trip_map()
                                     pair_map);
 
         // Save for re-use in force evaluators.
-        if (tripidx >= natmtyps * natmtyps * natmtyps * natmtyps) {
-          cout << "Error: tripidx out of range\n";
-          cout << "Tripidx = " << tripidx << endl;
-          exit(1);
-        }
+        if (tripidx >= natmtyps * natmtyps * natmtyps * natmtyps)
+          throw chimesFFError("Internal error in ChIMES: triplet index out of range");
 
         // Note: The entire vector<> is copied and stored.
         pair_int_trip_map[i * natmtyps * natmtyps + j * natmtyps + k] = pair_map;
@@ -2108,9 +2074,8 @@ void chimesFF::build_pair_int_trip_map()
     }
   }
   for (int i = 0; i < pair_int_trip_map.size(); i++) {
-    if (pair_int_trip_map[i].size() == 0) {
-      cout << "Error: Did not initialize pair_int_trip_map entry " << i << endl;
-    }
+    if (pair_int_trip_map[i].size() == 0)
+      throw chimesFFError("Internal error in ChIMES: incomplete triplet pair map");
   }
 }
 
@@ -3512,10 +3477,9 @@ void chimesFF::poly_3B_dense(double &e, double &f0, double &f1, double &f2, int 
       break;
     }
   }
-  if (i == loop_max) {
-    cout << "Bad number of 3 body coefficients for dense evaluation\n";
-    exit(1);
-  }
+  if (i == loop_max)
+    throw chimesFFError("Internal error in ChIMES: bad number of 3-body coefficients for the "
+                        "dense evaluation");
 
   if (loop_style == 1) {
     poly_3B_dense_loop1(max_poly, e, f0, f1, f2, ncoeffs_3b, chimes_3b_params, Tn_ij, Tn_ik, Tn_jk,
@@ -3527,8 +3491,7 @@ void chimesFF::poly_3B_dense(double &e, double &f0, double &f1, double &f2, int 
     poly_3B_dense_loop3(max_poly, e, f0, f1, f2, ncoeffs_3b, chimes_3b_params, Tn_ij, Tn_ik, Tn_jk,
                         Tnd_ij, Tnd_ik, Tnd_jk);
   } else {
-    cout << "Error: bad 3 body dense loop style\n";
-    exit(1);
+    throw chimesFFError("Internal error in ChIMES: bad 3-body dense loop style");
   }
 }
 
@@ -3862,10 +3825,9 @@ void chimesFF::poly_4B_dense(double &e, double &f0, double &f1, double &f2, doub
       break;
     }
   }
-  if (i == loop_max) {
-    cout << "Bad number of 4 body coefficients for dense evaluation\n";
-    exit(1);
-  }
+  if (i == loop_max)
+    throw chimesFFError("Internal error in ChIMES: bad number of 4-body coefficients for the "
+                        "dense evaluation");
 
   if (loop_style == 1) {
     poly_4B_dense_loop1(max_poly, e, f0, f1, f2, f3, f4, f5, ncoeffs_4b, params_4b, Tn_ij, Tn_ik,
@@ -4135,10 +4097,8 @@ void chimesFF::densify_4B(int &ncoeffs4, vector<vector<int>> &powers_4b, vector<
       index += powers_4b[j][l] * offset;
       offset *= dim1;
     }
-    if (index >= dim) {
-      cout << "Error in calculating parameter index\n";
-      exit(1);
-    }
+    if (index >= dim)
+      throw chimesFFError("Internal error in ChIMES: 4-body parameter index out of range");
     dense_coeffs[index] = params_4b[j];
   }
   params_4b.resize(dim);
@@ -4155,10 +4115,8 @@ void chimesFF::densify_4B(int &ncoeffs4, vector<vector<int>> &powers_4b, vector<
           for (int n = 0; n < dim1; n++) {
             for (int o = 0; o < dim1; o++) {
 
-              if (count >= dim) {
-                cout << "Count index overflow error\n";
-                exit(1);
-              }
+              if (count >= dim)
+                throw chimesFFError("Internal error in ChIMES: 4-body power index out of range");
               powers_4b[count][0] = j;
               powers_4b[count][1] = k;
               powers_4b[count][2] = l;

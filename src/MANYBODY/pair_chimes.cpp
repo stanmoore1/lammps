@@ -147,9 +147,9 @@ void PairCHIMES::coeff(int narg, char **arg)
 {
   // Expect: pair_coeff * * <parameter file name>
 
-  if (narg != 3)
-    error->all(FLERR,
-               "Illegal pair_style command. Expects \"pair_coeff * * <parameter file name>\" ");
+  if ((narg != 3) || (strcmp(arg[0], "*") != 0) || (strcmp(arg[1], "*") != 0))
+    error->all(FLERR, "Incorrect args for pair coefficients: pair style chimesFF expects "
+               "\"pair_coeff * * <parameter file>\"");
 
   chimesFF_paramfile = arg[2];
 
@@ -173,14 +173,29 @@ void PairCHIMES::coeff(int narg, char **arg)
                  arg[2], units, update->unit_style);
   }
 
-  chimes_calculator->read_parameters(filepath);
+  // chimesFF reports a parameter file it cannot use by throwing chimesFFError
+  // with a message for the user.  std::stoi and std::stod, which it reads the
+  // numbers with, throw std::logic_error subclasses on a malformed number.
+  // Every processor reads the file, so every processor gets the same error.
+
+  try {
+    chimes_calculator->read_parameters(filepath);
+  } catch (std::logic_error &) {
+    error->all(FLERR, "Problem with ChIMES parameter file {}: an entry where a number is "
+               "expected is not a valid number", arg[2]);
+  } catch (std::exception &e) {
+    error->all(FLERR, "Problem with ChIMES parameter file {}: {}", arg[2], e.what());
+  }
 
   set_chimes_type();
 
-  //chimes_calculator->set_atomtypes(chimes_type);
-  chimes_calculator->build_pair_int_trip_map();
-  chimes_calculator->build_pair_int_quad_map();
-  chimes_calculator->build_interaction_tables();
+  try {
+    chimes_calculator->build_pair_int_trip_map();
+    chimes_calculator->build_pair_int_quad_map();
+    chimes_calculator->build_interaction_tables();
+  } catch (std::exception &e) {
+    error->all(FLERR, "Problem with ChIMES parameter file {}: {}", arg[2], e.what());
+  }
 
   // Set special LAMMPS flags/cutoffs
 
@@ -1059,10 +1074,12 @@ void PairCHIMES::compute(int eflag, int vflag)
 
 void PairCHIMES::set_chimes_type()
 {
-  int nmatches = 0;
+  if (!atom->mass) error->all(FLERR, "Pair style chimesFF requires per-type masses");
 
   for (int i = 1; i <= atom->ntypes; i++)    // Lammps indexing starts at 1
   {
+    int nmatches = 0;
+
     for (int j = 0; j < chimes_calculator->natmtyps; j++)    // ChIMES indexing starts at 0
     {
       if (abs(atom->mass[i] - chimes_calculator->masses[j]) <
@@ -1072,14 +1089,21 @@ void PairCHIMES::set_chimes_type()
         nmatches++;
       }
     }
-  }
 
-  if (nmatches < atom->ntypes) {
-    std::cout << "ERROR: LAMMPS coordinate file has " << atom->ntypes << " atom type masses"
-              << std::endl;
-    std::cout << "       but only found " << nmatches << " matches with the ChIMES parameter file."
-              << std::endl;
-    exit(0);
+    if (nmatches == 0) {
+      std::string elements;
+
+      for (int j = 0; j < chimes_calculator->natmtyps; j++)
+        elements += fmt::format(" {} ({})", chimes_calculator->atmtyps[j],
+                                chimes_calculator->masses[j]);
+
+      if (!atom->mass_setflag[i])
+        error->all(FLERR, "Pair style chimesFF needs the mass of atom type {} to be set before "
+                   "the pair_coeff command", i);
+
+      error->all(FLERR, "The mass {} of atom type {} matches none of the elements in the ChIMES "
+                 "parameter file:{}", atom->mass[i], i, elements);
+    }
   }
 }
 

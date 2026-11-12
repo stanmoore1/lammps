@@ -15,10 +15,21 @@
 #include <iostream>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #define CHIMES_PI 3.14159265359
+
+// Thrown for a parameter file that cannot be used, and for internal
+// inconsistencies.  The message is written for the user; how it is shown is
+// left to the program that uses the calculator (pair style chimesFF passes it
+// to the LAMMPS error handler).
+
+class chimesFFError : public std::runtime_error {
+ public:
+  explicit chimesFFError(const std::string &msg) : std::runtime_error(msg) {}
+};
 
 // The cluster kernels below are loops over a fixed number of lanes, which is
 // what a vector unit is for -- but LAMMPS is built without any -march option
