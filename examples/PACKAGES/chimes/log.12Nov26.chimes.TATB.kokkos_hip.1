@@ -1,0 +1,112 @@
+LAMMPS (4 Jul 2026 - Development - stable_17Nov2016-39644-ga9bd365914-modified)
+KOKKOS mode with Kokkos version 5.1.99 is enabled
+  using double precision
+  using view layout = legacy
+  using unified memory
+  will use up to 1 GPU(s) per node
+package kokkos
+package kokkos neigh half newton on
+# ChIMES many-body potential for TATB (C6H6N6O6): 16 molecules
+# compressed to about 2.96 g/cm^3, heated to 3000 K and run with NVT
+
+units           real
+atom_style      atomic
+atom_modify     map array
+newton          on
+
+read_data       data.TATB
+Reading data file ...
+  orthogonal box = (0 0 0) to (13.2366 13.2366 13.2366)
+  1 by 1 by 1 MPI processor grid
+  reading atoms ...
+  384 atoms
+  read_data CPU = 0.024 seconds
+
+pair_style      chimesFF
+pair_coeff      * * CHNO_TATB.chimes
+
+neighbor        0.5 bin
+neigh_modify    delay 0 every 1 check yes
+
+velocity        all create 3000.0 12357 loop geom
+fix             1 all nvt temp 3000.0 3000.0 10.0
+
+timestep        0.1
+thermo_style    custom step temp pe etotal press
+thermo          10
+
+run             100
+
+CITE-CITE-CITE-CITE-CITE-CITE-CITE-CITE-CITE-CITE-CITE-CITE-CITE
+
+Your simulation uses code contributions which should be cited:
+
+- KOKKOS package: https://doi.org/10.1145/3731599.3767498
+
+@inproceedings{Johansson25,
+ author = {A. Johansson and E. Weinberg and C. Trott and M. McCarthy and S. Moore},
+ title = {{LAMMPS-KOKKOS}: {P}erformance Portable Molecular Dynamics Across Exascale Architectures},
+ year = 2025,
+ booktitle = {Proceedings of the SC '25 Workshops of the International Conference for High Performance Computing,
+  Networking, Storage and Analysis},
+ pages = {1217–1232},
+}
+
+CITE-CITE-CITE-CITE-CITE-CITE-CITE-CITE-CITE-CITE-CITE-CITE-CITE
+
+Generated 0 of 6 mixed pair_coeff terms from geometric mixing rule
+Neighbor list info ...
+  update: every = 1 steps, delay = 0 steps, check = yes
+  max neighbors/atom: 2000, page size: 100000
+  master list distance cutoff = 6.5
+  ghost atom cutoff = 6.5
+  binsize = 6.5, bins = 3 3 3
+  1 neighbor lists, perpetual/occasional/extra = 1 0 0
+  (1) pair chimesFF/kk, perpetual
+      attributes: full, newton on, kokkos_device
+      pair build: full/bin/kk/device
+      stencil: full/bin/3d
+      bin: kk/device
+ChIMES/kk: 4-body owner-team kernel on (entries 261 / 645 / 2080, queue 512, team sizes 256 / 512 / 256)
+Per MPI rank memory allocation (min/avg/max) = 3.376 | 3.376 | 3.376 Mbytes
+   Step          Temp          PotEng         TotEng         Press     
+         0   3000           1986.3371      5411.2878      376331.97    
+        10   3185.9034      1773.5756      5410.763       389662.68    
+        20   3539.8071      1363.4959      5404.7175      408878.29    
+        30   3760.7242      1089.9866      5383.4183      440158.96    
+        40   3786.4058      1016.7807      5339.5318      477188.81    
+        50   3719.271       1027.9548      5274.0615      504352.57    
+        60   3675.9645      997.03721      5193.703       519056.96    
+        70   3607.3182      990.67283      5108.9685      528376.19    
+        80   3509.2982      1025.1401      5031.5312      535894.66    
+        90   3435.4437      1044.8694      4966.9447      543706.52    
+       100   3411.8445      1018.0133      4913.1465      552226.07    
+Loop time of 0.0967058 on 1 procs for 100 steps with 384 atoms
+
+Performance: 8.934 ns/day, 2.686 hours/ns, 1034.065 timesteps/s, 397.081 katom-step/s
+107.4% CPU use with 1 MPI tasks x 1 OpenMP threads
+
+MPI task timing breakdown:
+Section |  min time  |  avg time  |  max time  |%varavg| %total
+---------------------------------------------------------------
+Pair    | 0.056657   | 0.056657   | 0.056657   |   0.0 | 58.59
+Neigh   | 0.0039917  | 0.0039917  | 0.0039917  |   0.0 |  4.13
+Comm    | 0.011416   | 0.011416   | 0.011416   |   0.0 | 11.80
+Output  | 0.00056902 | 0.00056902 | 0.00056902 |   0.0 |  0.59
+Modify  | 0.018412   | 0.018412   | 0.018412   |   0.0 | 19.04
+Other   |            | 0.00566    |            |       |  5.85
+
+Nlocal:            384 ave         384 max         384 min
+Histogram: 1 0 0 0 0 0 0 0 0 0
+Nghost:           2594 ave        2594 max        2594 min
+Histogram: 1 0 0 0 0 0 0 0 0 0
+Neighs:              0 ave           0 max           0 min
+Histogram: 1 0 0 0 0 0 0 0 0 0
+FullNghs:        72666 ave       72666 max       72666 min
+Histogram: 1 0 0 0 0 0 0 0 0 0
+
+Total # of neighbors = 72666
+Ave neighs/atom = 189.23438
+Neighbor list builds = 7
+Dangerous builds = 0
+Total wall time: 0:00:00

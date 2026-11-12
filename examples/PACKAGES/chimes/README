@@ -1,0 +1,32 @@
+This directory contains an example for pair style chimesFF, the ChIMES
+(Chebyshev Interaction Model for Efficient Simulation) many-body
+potential, in the MANYBODY package, and its KOKKOS variant chimesFF/kk.
+
+Files:
+
+in.chimes.TATB     input script: NVT molecular dynamics of TATB at 3000 K
+data.TATB          16 TATB molecules (C6H6N6O6, 384 atoms) in a cubic
+                   periodic box of 13.2366 Angstrom, about 2.96 g/cm^3
+CHNO_TATB.chimes   link to the ChIMES parameter file for TATB in the
+                   potentials directory (2-, 3-, and 4-body terms with
+                   Chebyshev orders 12, 8, and 3; units real)
+
+The ChIMES parameter file identifies the elements by their masses, so the
+masses of the atom types in the data file must match those listed in the
+parameter file.  The style requires "newton on" and "units real".
+
+Run on CPUs, e.g. with 4 MPI processes:
+
+  mpirun -np 4 lmp -in in.chimes.TATB
+
+Run on one GPU with the KOKKOS package; the half neighbor list setting
+and newton on are required, while the KOKKOS defaults for GPUs are a full
+neighbor list and newton off:
+
+  lmp -k on g 1 -sf kk -pk kokkos neigh half newton on -in in.chimes.TATB
+
+Log files:
+
+log.12Nov26.chimes.TATB.g++.1          1 MPI process
+log.12Nov26.chimes.TATB.g++.4          4 MPI processes
+log.12Nov26.chimes.TATB.kokkos_hip.1   KOKKOS on one AMD MI300A GPU (HIP)

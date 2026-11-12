@@ -1,0 +1,86 @@
+LAMMPS (4 Jul 2026 - Development - stable_17Nov2016-39644-ga9bd365914-modified)
+# ChIMES many-body potential for TATB (C6H6N6O6): 16 molecules
+# compressed to about 2.96 g/cm^3, heated to 3000 K and run with NVT
+
+units           real
+atom_style      atomic
+atom_modify     map array
+newton          on
+
+read_data       data.TATB
+Reading data file ...
+  orthogonal box = (0 0 0) to (13.2366 13.2366 13.2366)
+  1 by 2 by 2 MPI processor grid
+  reading atoms ...
+  384 atoms
+  read_data CPU = 0.001 seconds
+
+pair_style      chimesFF
+pair_coeff      * * CHNO_TATB.chimes
+
+neighbor        0.5 bin
+neigh_modify    delay 0 every 1 check yes
+
+velocity        all create 3000.0 12357 loop geom
+fix             1 all nvt temp 3000.0 3000.0 10.0
+
+timestep        0.1
+thermo_style    custom step temp pe etotal press
+thermo          10
+
+run             100
+Generated 0 of 6 mixed pair_coeff terms from geometric mixing rule
+Neighbor list info ...
+  update: every = 1 steps, delay = 0 steps, check = yes
+  max neighbors/atom: 2000, page size: 100000
+  master list distance cutoff = 6.5
+  ghost atom cutoff = 6.5
+  binsize = 3.25, bins = 5 5 5
+  1 neighbor lists, perpetual/occasional/extra = 1 0 0
+  (1) pair chimesFF, perpetual
+      attributes: full, newton on
+      pair build: full/bin/atomonly
+      stencil: full/bin/3d
+      bin: standard
+Per MPI rank memory allocation (min/avg/max) = 3.143 | 3.143 | 3.144 Mbytes
+   Step          Temp          PotEng         TotEng         Press     
+         0   3000           1986.3371      5411.2878      376331.97    
+        10   3185.9034      1773.5756      5410.763       389662.68    
+        20   3539.8071      1363.4959      5404.7175      408878.29    
+        30   3760.7242      1089.9866      5383.4183      440158.96    
+        40   3786.4058      1016.7807      5339.5318      477188.81    
+        50   3719.271       1027.9548      5274.0615      504352.57    
+        60   3675.9645      997.03721      5193.703       519056.96    
+        70   3607.3182      990.67283      5108.9685      528376.19    
+        80   3509.2982      1025.1401      5031.5312      535894.66    
+        90   3435.4437      1044.8694      4966.9447      543706.52    
+       100   3411.8445      1018.0133      4913.1465      552226.07    
+Loop time of 1.48113 on 4 procs for 100 steps with 384 atoms
+
+Performance: 0.583 ns/day, 41.143 hours/ns, 67.516 timesteps/s, 25.926 katom-step/s
+99.4% CPU use with 4 MPI tasks x no OpenMP threads
+
+MPI task timing breakdown:
+Section |  min time  |  avg time  |  max time  |%varavg| %total
+---------------------------------------------------------------
+Pair    | 1.0825     | 1.2624     | 1.4324     |  11.5 | 85.23
+Neigh   | 0.0027085  | 0.0034122  | 0.0046611  |   1.4 |  0.23
+Comm    | 0.042441   | 0.21328    | 0.39351    |  28.1 | 14.40
+Output  | 0.000166   | 0.00020025 | 0.00026901 |   0.0 |  0.01
+Modify  | 0.00080895 | 0.0012319  | 0.0016437  |   1.1 |  0.08
+Other   |            | 0.0006233  |            |       |  0.04
+
+Nlocal:             96 ave         100 max          90 min
+Histogram: 1 0 0 0 0 1 0 0 0 2
+Nghost:           1577 ave        1608 max        1546 min
+Histogram: 1 1 0 0 0 0 0 0 1 1
+Neighs:              0 ave           0 max           0 min
+Histogram: 4 0 0 0 0 0 0 0 0 0
+FullNghs:      18166.5 ave       18932 max       16973 min
+Histogram: 1 0 0 0 1 0 0 0 0 2
+
+Total # of neighbors = 72666
+Ave neighs/atom = 189.23438
+Neighbor list builds = 7
+Dangerous builds = 0
+Total wall time: 0:00:01
