@@ -343,35 +343,39 @@ class PairCHIMESKokkos : public PairCHIMES
   static int team3b_flag_scan(const team3b_member &team, int *s_wsum, const int flag, int &total);
 
   bool team3b_usable() const;
-  size_t team3b_shmem(int cap, int vatom) const;
+  size_t team3b_shmem(int cap, int eatom, int vatom) const;
   template<int NEIGHFLAG, int EVFLAG> void team3b_launch(EV_FLOAT &ev);
   template<int NEIGHFLAG, int EVFLAG, int ORDER> void team3b_launch_order(EV_FLOAT &ev);
 
   // Team scratch layout, shared by the host (sizing) and the kernel (carving).
   // Byte offsets, each array 16-byte aligned.
   struct Team3BLayout {
-    size_t geo, ax, fc, F, V, tab, Fi, idx, info, tg, tmpj, tmpt, ring, tabi, cnt, wsum, total;
+    size_t geo, ax, fc, F, E, V, tab, Fi, idx, info, tg, tmp, rmask, pre, tabi, cnt, wsum, total;
 
     KOKKOS_INLINE_FUNCTION
     static size_t pad(size_t b) { return (b + 15) & ~((size_t) 15); }
 
     KOKKOS_INLINE_FUNCTION
-    Team3BLayout(const int cap, const int nring, const int nt, const int nwave, const int vatom)
+    Team3BLayout(const int cap, const int nt, const int nwave, const int eatom, const int vatom)
     {
       size_t o = 0;
       geo  = o; o += pad(sizeof(KK_FLOAT) * 4 * cap);   // x, y, z, r
       ax   = o; o += pad(sizeof(KK_FLOAT) * 4 * cap);   // axis x, dx_dr, damp_fac, damp_add
       fc   = o; o += pad(sizeof(KK_FLOAT) * 2 * cap);   // fcut, fcutderiv
-      F    = o; o += pad(sizeof(KK_FLOAT) * 4 * cap);   // force, eatom
+      F    = o; o += pad(sizeof(KK_FLOAT) * 3 * cap);   // force
+      E    = o; o += pad(sizeof(KK_FLOAT) * (eatom ? cap : 0));
       V    = o; o += pad(sizeof(KK_FLOAT) * 6 * (vatom ? cap : 0));
       tab  = o; o += pad(sizeof(KK_FLOAT) * 4 * nt * nt);
       Fi   = o; o += pad(sizeof(KK_FLOAT) * 10);
       idx  = o; o += pad(sizeof(int) * cap);
       info = o; o += pad(sizeof(int) * cap);
       tg   = o; o += pad(sizeof(tagint) * cap);
-      tmpj = o; o += pad(sizeof(int) * cap);
-      tmpt = o; o += pad(sizeof(int) * cap);
-      ring = o; o += pad(sizeof(int) * nring);
+      // The neighbor-order gather (2 ints per slot) is dead once the slot
+      // records are built, before the candidate masks and prefix are, so it
+      // shares their space (which is always at least 2 ints per slot).
+      tmp  = o;
+      rmask = o; o += pad(sizeof(uint32_t) * cap * ((cap + 31) / 32));   // candidate k bits per j
+      pre  = o; o += pad(sizeof(int) * (cap * nt + 1));                   // triplet prefix per row segment
       tabi = o; o += pad(sizeof(int) * nt * nt);
       cnt  = o; o += pad(sizeof(int) * 2 * nt);
       wsum = o; o += pad(sizeof(int) * 2 * nwave);
@@ -523,12 +527,21 @@ class PairCHIMESKokkos : public PairCHIMES
   // Owner-atom team 3-body path.  team3b_mode is CHIMES_TEAM3B (default 1; 0 = the
   // triplet-list path); the rest is per-launch state the kernel reads.
   int team3b_mode = 1;
-  int team3b_tsize = 256;       // team size, a multiple of 64
-  int team3b_cap = 128;         // neighbor slots held in team scratch
+  int team3b_tsize = 128;       // team size, a multiple of 64
+  int team3b_cap = 0;           // neighbor slots held in team scratch, 0 = adaptive
   int team3b_check = 0;         // count triplets and compare with size_3mers
-  int t3_cap = 0, t3_ring = 0, t3_nwave = 0, t3_vatom = 0;
+  int t3_cap = 0, t3_nwave = 0, t3_eatom = 0, t3_vatom = 0, t3_parity = 0;
+  bool t3_clean[2];
   typename AT::t_int_1d d_t3_over;              // owners that did not fit
-  typename AT::t_int_scalar d_t3_nover, d_t3_ntrip;
+  typename AT::t_int_scalar d_t3_ntrip;
+
+  // Per-step counters, double buffered by step parity so that no launch is
+  // needed to clear them: [parity][0] owners that did not fit, [parity][1]
+  // largest slot count seen.  The overflow pass of one step clears the other
+  // parity's pair for the next step.  The largest slot count is copied to
+  // pinned host memory without a sync and sizes the next step's capacity.
+  Kokkos::View<int[2][2],DeviceType> d_t3_cnt;
+  Kokkos::View<int,Kokkos::SharedHostPinnedSpace> h_t3_maxns;
 
   chimesFFKokkos<DeviceType> chimes_calculatorKK; // chimesFF instance
 

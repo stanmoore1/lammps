@@ -1732,40 +1732,92 @@ void chimesFFKokkos<DeviceType>::fill_cheby_from_axis(KK_FLOAT (&Tn)[NARR], KK_F
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
+template<int ORDER, int NARR>
+KOKKOS_INLINE_FUNCTION
+void chimesFFKokkos<DeviceType>::poly_3B_dense_streamed_pf(KK_FLOAT &e, KK_FLOAT *f, int type_idx,
+                                   const ChebyAxis &ax_ij,
+                                   const KK_FLOAT (&Tn_ik)[NARR], const KK_FLOAT (&Tnd_ik)[NARR],
+                                   const KK_FLOAT (&Tn_jk)[NARR],
+                                   const KK_FLOAT (&Tnd_jk)[NARR]) const
+{
+  constexpr int DIM = ORDER + 1;
+  constexpr int NROW = DIM * DIM;
+  static_assert(DIM <= NARR, "polynomial order exceeds basis array bound");
+
+  auto coeffs = Kokkos::subview(c_dense3_params, type_idx, Kokkos::ALL);
+
+  KK_FLOAT E = 0.0, F0 = 0.0, F1 = 0.0, F2 = 0.0;
+
+  KK_FLOAT cur[DIM], nxt[DIM];
+#pragma unroll
+  for (int c = 0; c < DIM; c++) cur[c] = coeffs(c);
+
+  ChebyState st_ij;
+
+#pragma unroll 1
+  for (int a = 0; a < DIM; a++) {
+    KK_FLOAT t0, d0;
+    cheby_axis_step(ax_ij, a, st_ij, t0, d0);
+
+#pragma unroll
+    for (int b = 0; b < DIM; b++) {
+      // Row (a,b+1), or the first row of a+1; the last row re-reads itself.
+      const int row = a*DIM + b;
+      const int nrow = (row + 1 < NROW) ? row + 1 : row;
+#pragma unroll
+      for (int c = 0; c < DIM; c++) nxt[c] = coeffs(nrow*DIM + c);
+
+      const KK_FLOAT t1 = Tn_ik[b];
+      const KK_FLOAT d1 = Tnd_ik[b];
+
+      const KK_FLOAT t01 = t0 * t1;
+
+      KK_FLOAT S = 0.0, Sd = 0.0;
+#pragma unroll
+      for (int c = 0; c < DIM; c++) {
+        const KK_FLOAT coeff = cur[c];
+        S  += coeff * Tn_jk[c];
+        Sd += coeff * Tnd_jk[c];
+      }
+
+      E  += t01 * S;
+      F0 += d0 * t1 * S;
+      F1 += d1 * t0 * S;
+      F2 += t01 * Sd;
+
+#pragma unroll
+      for (int c = 0; c < DIM; c++) cur[c] = nxt[c];
+    }
+  }
+
+  e = E;
+  f[0] = F0;
+  f[1] = F1;
+  f[2] = F2;
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
 template<int ORDER>
 KOKKOS_FORCEINLINE_FUNCTION
-void chimesFFKokkos<DeviceType>::compute_3B_team(const KK_FLOAT *dx, const KK_FLOAT *dr,
-                                                 const int type_idx,
-                                                 const ChebyAxis &ax_ij, const KK_FLOAT fc_ij,
-                                                 const KK_FLOAT fcd_ij,
-                                                 const ChebyAxis &ax_ik, const KK_FLOAT fc_ik,
-                                                 const KK_FLOAT fcd_ik,
-                                                 const KK_FLOAT morse_jk, const KK_FLOAT in_jk,
-                                                 const KK_FLOAT out_jk,
-                                                 KK_FLOAT *force, KK_FLOAT *stress,
-                                                 KK_FLOAT &energy) const
+void chimesFFKokkos<DeviceType>::compute_3B_team_poly(const KK_FLOAT r_jk, const int type_idx,
+                                                      const ChebyAxis &ax_ij, const ChebyAxis &ax_ik,
+                                                      const KK_FLOAT morse_jk, const KK_FLOAT in_jk,
+                                                      const KK_FLOAT out_jk, KK_FLOAT &poly,
+                                                      KK_FLOAT *dpoly_dx) const
 {
   KK_FLOAT Tn_ik[MAX_3B_POLY];
   KK_FLOAT Tnd_ik[MAX_3B_POLY];
   KK_FLOAT Tn_jk[MAX_3B_POLY];
   KK_FLOAT Tnd_jk[MAX_3B_POLY];
 
-  KK_FLOAT fcut[3], fcutderiv[3];
-
-  fcut[0] = fc_ij;
-  fcutderiv[0] = fcd_ij;
-  fcut[1] = fc_ik;
-  fcutderiv[1] = fcd_ik;
-
-  KK_FLOAT poly, dpoly_dx[3];
-
   // The same evaluator compute_3B selects on this backend (use_streamed_3B).
   fill_cheby_from_axis<ORDER>(Tn_ik, Tnd_ik, ax_ik);
-  set_cheby_polys<ORDER>(Tn_jk, Tnd_jk, dx[2], morse_jk, in_jk, out_jk);
-  get_fcut(dx[2], out_jk, fcut[2], fcutderiv[2]);
+  set_cheby_polys<ORDER>(Tn_jk, Tnd_jk, r_jk, morse_jk, in_jk, out_jk);
 
   if constexpr (use_streamed_3B) {
-    poly_3B_dense_streamed<ORDER>(poly, dpoly_dx, type_idx, ax_ij, Tn_ik, Tnd_ik, Tn_jk, Tnd_jk);
+    poly_3B_dense_streamed_pf<ORDER>(poly, dpoly_dx, type_idx, ax_ij, Tn_ik, Tnd_ik, Tn_jk, Tnd_jk);
   } else {
     KK_FLOAT Tn_ij[MAX_3B_POLY];
     KK_FLOAT Tnd_ij[MAX_3B_POLY];
@@ -1773,6 +1825,26 @@ void chimesFFKokkos<DeviceType>::compute_3B_team(const KK_FLOAT *dx, const KK_FL
     poly_3B_dense_permuted<ORDER>(poly, dpoly_dx, type_idx, Tn_ij, Tn_ik, Tn_jk,
                                   Tnd_ij, Tnd_ik, Tnd_jk);
   }
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+KOKKOS_FORCEINLINE_FUNCTION
+void chimesFFKokkos<DeviceType>::compute_3B_team_force(const KK_FLOAT *dx, const KK_FLOAT *dr,
+                                                       const KK_FLOAT fc_ij, const KK_FLOAT fcd_ij,
+                                                       const KK_FLOAT fc_ik, const KK_FLOAT fcd_ik,
+                                                       const KK_FLOAT out_jk, const KK_FLOAT poly,
+                                                       const KK_FLOAT *dpoly_dx, KK_FLOAT *force,
+                                                       KK_FLOAT *stress, KK_FLOAT &energy) const
+{
+  KK_FLOAT fcut[3], fcutderiv[3];
+
+  fcut[0] = fc_ij;
+  fcutderiv[0] = fcd_ij;
+  fcut[1] = fc_ik;
+  fcutderiv[1] = fcd_ik;
+  get_fcut(dx[2], out_jk, fcut[2], fcutderiv[2]);
 
   // From here on, compute_3B verbatim.
 

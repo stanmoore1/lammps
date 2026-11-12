@@ -475,13 +475,37 @@ class chimesFFKokkos : public chimesFF
   // cutoff checks already done.  Everything else -- the jk setup, the
   // evaluator and the force/stress formation -- is compute_3B's code, so the
   // per-triplet results are the same.
+  // compute_3B for one fixed polynomial order, split in two so a caller can
+  // drop the geometry from registers while the polynomial runs and re-read
+  // it afterwards.  compute_3B_team_poly takes the ij and ik axes cached per
+  // neighbor and does compute_3B's jk setup and evaluator; compute_3B_team_force
+  // is compute_3B's cutoff product and force/stress formation, with the jk
+  // cutoff function evaluated there.  Together they are compute_3B's
+  // arithmetic, so the per-triplet results are the same.
+  // poly_3B_dense_streamed with the next row of coefficients loaded before
+  // the current one is used, so a row's loads overlap the previous row's
+  // arithmetic.  Same arithmetic in the same order.
+  template<int ORDER, int NARR>
+  KOKKOS_INLINE_FUNCTION
+  void poly_3B_dense_streamed_pf(KK_FLOAT &e, KK_FLOAT *f, int type_idx,
+                                 const ChebyAxis &ax_ij,
+                                 const KK_FLOAT (&Tn_ik)[NARR], const KK_FLOAT (&Tnd_ik)[NARR],
+                                 const KK_FLOAT (&Tn_jk)[NARR],
+                                 const KK_FLOAT (&Tnd_jk)[NARR]) const;
+
   template<int ORDER>
   KOKKOS_FORCEINLINE_FUNCTION
-  void compute_3B_team(const KK_FLOAT *dx, const KK_FLOAT *dr, const int type_idx,
-                       const ChebyAxis &ax_ij, const KK_FLOAT fc_ij, const KK_FLOAT fcd_ij,
-                       const ChebyAxis &ax_ik, const KK_FLOAT fc_ik, const KK_FLOAT fcd_ik,
-                       const KK_FLOAT morse_jk, const KK_FLOAT in_jk, const KK_FLOAT out_jk,
-                       KK_FLOAT *force, KK_FLOAT *stress, KK_FLOAT &energy) const;
+  void compute_3B_team_poly(const KK_FLOAT r_jk, const int type_idx,
+                            const ChebyAxis &ax_ij, const ChebyAxis &ax_ik,
+                            const KK_FLOAT morse_jk, const KK_FLOAT in_jk, const KK_FLOAT out_jk,
+                            KK_FLOAT &poly, KK_FLOAT *dpoly_dx) const;
+
+  KOKKOS_FORCEINLINE_FUNCTION
+  void compute_3B_team_force(const KK_FLOAT *dx, const KK_FLOAT *dr, const KK_FLOAT fc_ij,
+                             const KK_FLOAT fcd_ij, const KK_FLOAT fc_ik, const KK_FLOAT fcd_ik,
+                             const KK_FLOAT out_jk, const KK_FLOAT poly,
+                             const KK_FLOAT *dpoly_dx, KK_FLOAT *force, KK_FLOAT *stress,
+                             KK_FLOAT &energy) const;
 
 
   ////////////////////////

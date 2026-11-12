@@ -80,7 +80,8 @@ PairCHIMESKokkos<DeviceType>::PairCHIMESKokkos(LAMMPS *lmp) : PairCHIMES(lmp)
   max_4mers = 1;
 
   // Owner-atom team 3-body path (see TagPairCHIMESTeam3B).  CHIMES_TEAM3B=0
-  // selects the triplet-list path instead; the _T/_CAP knobs are for tuning,
+  // selects the triplet-list path instead.  CHIMES_TEAM3B_T sets the team size
+  // (128) and CHIMES_TEAM3B_CAP a fixed slot capacity (default: adaptive),
   // CHIMES_TEAM3B_CHECK=1 counts the team path's triplets every step and
   // compares them with the triplet list (which it then also builds), and
   // CHIMES_TEAM3B_CHECK=2 prints the counts without the list, for comparing
@@ -90,12 +91,14 @@ PairCHIMESKokkos<DeviceType>::PairCHIMESKokkos(LAMMPS *lmp) : PairCHIMES(lmp)
   if (const char *s = getenv("CHIMES_TEAM3B_CAP")) team3b_cap = atoi(s);
   if (const char *s = getenv("CHIMES_TEAM3B_CHECK")) team3b_check = atoi(s);
 
-  if ((team3b_tsize < 64) || (team3b_tsize % 64)) team3b_tsize = 256;
-  if (team3b_cap < 1) team3b_cap = 1;
+  if ((team3b_tsize < 64) || (team3b_tsize % 64)) team3b_tsize = 128;
+  if (team3b_cap < 0) team3b_cap = 0;
   if (team3b_cap > 1024) team3b_cap = 1024;
 
-  d_t3_nover = typename AT::t_int_scalar("pair:t3_nover");
   d_t3_ntrip = typename AT::t_int_scalar("pair:t3_ntrip");
+  d_t3_cnt = Kokkos::View<int[2][2],DeviceType>("pair:t3_cnt");
+  h_t3_maxns = Kokkos::View<int,Kokkos::SharedHostPinnedSpace>("pair:t3_maxns");
+  t3_clean[0] = t3_clean[1] = true;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -2875,15 +2878,28 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESCompute4Body<NEIGHFL
    and cutoff functions depend only on the pair (i,slot) once the 3-body
    cutoffs are per pair type (chimesFFKokkos::team3_ok), so they are formed
    once per slot by the same functions; the jk setup, the evaluator and the
-   force formation are compute_3B's code (compute_3B_team).  Only the order
-   in which per-triplet forces are summed differs.
+   force formation are compute_3B's code (compute_3B_team_poly/_force).  Only
+   the order in which per-triplet forces are summed differs.
 
-   Triplets are enumerated in (type_j, type_k) blocks over slots sorted by
-   type, and queued; each evaluation round hands one queued triplet to each
-   thread, so the lanes of a wave mostly share one coefficient cube.
+   Phases, per owner:
+     1. gather the slots (one ballot scan over the neighbor list);
+     2. build the slot records, sorted by type, and the (type_j, type_k)
+        table of packed type index and jk cutoffs;
+     3. test all ns x ns ordered slot pairs into one candidate bit mask per
+        j slot -- no scan, no barrier;
+     4. one prefix sum over the row segments (type_j, type_k, j), which puts
+        the triplets in (type_j, type_k) block order;
+     5. each wave takes runs of 64 consecutive triplets, each lane locating
+        its triplet by binary search in that prefix; consecutive triplets
+        mostly share a cube, so a wave's coefficient loads mostly coincide.
+        No barrier until the force flush.
+   The evaluator is register bound (two waves per SIMD), so the geometry is
+   re-read from scratch after the polynomial rather than kept live, and the
+   polynomial loads each row of coefficients one row ahead.
 
    An owner with more slots than the scratch holds is appended to d_t3_over
-   and evaluated by TagPairCHIMESTeam3BOverflow instead.
+   and evaluated by TagPairCHIMESTeam3BOverflow instead.  The capacity follows
+   the previous step's largest slot count (see team3b_launch_order).
 ------------------------------------------------------------------------- */
 
 template<class DeviceType>
@@ -2944,26 +2960,28 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
 
   const int nt = chimes_calculatorKK.natmtyps;
   const int cap = t3_cap;
-  const int nring = t3_ring;
   const int T = team.team_size();
   const int rank = team.team_rank();
 
-  const Team3BLayout L(cap, nring, nt, t3_nwave, t3_vatom);
+  const int par = t3_parity;
+  const Team3BLayout L(cap, nt, t3_nwave, t3_eatom, t3_vatom);
   char *const base = (char *) team.team_scratch(0).get_shmem_aligned(L.total, 16);
 
   KK_FLOAT *const s_geo = (KK_FLOAT *) (base + L.geo);
   KK_FLOAT *const s_ax = (KK_FLOAT *) (base + L.ax);
   KK_FLOAT *const s_fc = (KK_FLOAT *) (base + L.fc);
   KK_FLOAT *const s_F = (KK_FLOAT *) (base + L.F);
+  KK_FLOAT *const s_E = (KK_FLOAT *) (base + L.E);
   KK_FLOAT *const s_V = (KK_FLOAT *) (base + L.V);
   KK_FLOAT *const s_tab = (KK_FLOAT *) (base + L.tab);
   KK_FLOAT *const s_Fi = (KK_FLOAT *) (base + L.Fi);
   int *const s_idx = (int *) (base + L.idx);
   int *const s_info = (int *) (base + L.info);
   tagint *const s_tag = (tagint *) (base + L.tg);
-  int *const s_tmpj = (int *) (base + L.tmpj);
-  int *const s_tmpt = (int *) (base + L.tmpt);
-  int *const s_ring = (int *) (base + L.ring);
+  int *const s_tmpj = (int *) (base + L.tmp);
+  int *const s_tmpt = s_tmpj + cap;
+  uint32_t *const s_rmask = (uint32_t *) (base + L.rmask);
+  int *const s_pre = (int *) (base + L.pre);
   int *const s_tabi = (int *) (base + L.tabi);
   int *const s_cnt = (int *) (base + L.cnt);
   int *const s_start = s_cnt + nt;
@@ -3011,8 +3029,10 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
 
   if (ns == 0) return;
 
+  if (rank == 0) Kokkos::atomic_max(&d_t3_cnt(par,1), ns);
+
   if (ns > cap) {
-    if (rank == 0) d_t3_over(Kokkos::atomic_fetch_add(&d_t3_nover(), 1)) = i;
+    if (rank == 0) d_t3_over(Kokkos::atomic_fetch_add(&d_t3_cnt(par,0), 1)) = i;
     return;
   }
 
@@ -3075,10 +3095,10 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     s_ax[4*pos+3] = ax.damp_add;
     s_fc[2*pos+0] = fc;
     s_fc[2*pos+1] = fcd;
-    s_F[4*pos+0] = 0.0;
-    s_F[4*pos+1] = 0.0;
-    s_F[4*pos+2] = 0.0;
-    s_F[4*pos+3] = 0.0;
+    s_F[3*pos+0] = 0.0;
+    s_F[3*pos+1] = 0.0;
+    s_F[3*pos+2] = 0.0;
+    if (EVFLAG && t3_eatom) s_E[pos] = 0.0;
     if (EVFLAG && t3_vatom)
       for (int n = 0; n < 6; n++) s_V[6*pos+n] = 0.0;
     s_idx[pos] = j;
@@ -3127,89 +3147,167 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
 
   team.team_barrier();
 
-  // ---- 3. enumerate (j,k) slot pairs, queue the triplets, evaluate ----
+  // ---- 3. candidate (j,k) pairs as one bit mask per j slot ----
 
-  KK_FLOAT fi0 = 0.0, fi1 = 0.0, fi2 = 0.0, ei = 0.0;
-  KK_FLOAT vi[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  // Bit b of row a is set iff (j,k) = (slot a, slot b) is a 3-mer of
+  // ComputeNeigh3Body.  One thread per 32-slot word of a row, so the whole
+  // ns x ns candidate set is tested without a scan or a barrier.
+  const int nwc = (cap + 31) >> 5;      // row stride in words
+  const int nwr = (ns + 31) >> 5;       // words actually in use
 
-  const int ncand = ns*ns;
-  int head = 0, qn = 0, ntrip = 0;
+  Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ns*nwr), [&](const int item) {
+    const int a = item / nwr;
+    const int w = item - a*nwr;
+    const int ia = s_info[a];
+    uint32_t m = 0;
 
-  for (int cbase = 0; cbase < ncand; cbase += T) {
-    const int c = cbase + rank;
-    int ok = 0, a = 0, b = 0;
+    if ((ia & QJ) && (ia & V3)) {
+      const int p = ia & 0xff;
+      const int idx_a = s_idx[a];
+      const tagint tag_a = s_tag[a];
+      const KK_FLOAT xa0 = s_geo[4*a+0], xa1 = s_geo[4*a+1], xa2 = s_geo[4*a+2];
+      const int b0 = w << 5;
+      const int b1 = (b0 + 32 < ns) ? b0 + 32 : ns;
 
-    if (c < ncand) {
-      // Candidate c in block order: j type p, k type q, then a, then b.
-      int p = 0;
-      while ((p + 1 < nt) && (c >= s_start[p+1]*ns)) p++;
-      const int c1 = c - s_start[p]*ns;
-      const int cp = s_cnt[p];
-      int qq = 0;
-      while ((qq + 1 < nt) && (c1 >= cp*s_start[qq+1])) qq++;
-      const int c2 = c1 - cp*s_start[qq];
-      const int cq = s_cnt[qq];
-      const int da = c2 / cq;
-      a = s_start[p] + da;
-      b = s_start[qq] + (c2 - da*cq);
-
-      const int ia = s_info[a];
-      const int ib = s_info[b];
-
-      if ((ia & QJ) && (ia & V3) && (ib & V3) && (s_idx[a] != s_idx[b]) && (s_tag[b] >= s_tag[a])) {
-        const int et = p*nt + qq;
-        if (s_tabi[et] >= 0) {
+      for (int b = b0; b < b1; b++) {
+        const int ib = s_info[b];
+        const int et = p*nt + (ib & 0xff);
+        if ((ib & V3) && (s_idx[b] != idx_a) && (s_tag[b] >= tag_a) && (s_tabi[et] >= 0)) {
           // get_distsq(j,k)
-          const KK_FLOAT dx = s_geo[4*b+0] - s_geo[4*a+0];
-          const KK_FLOAT dy = s_geo[4*b+1] - s_geo[4*a+1];
-          const KK_FLOAT dz = s_geo[4*b+2] - s_geo[4*a+2];
+          const KK_FLOAT dx = s_geo[4*b+0] - xa0;
+          const KK_FLOAT dy = s_geo[4*b+1] - xa1;
+          const KK_FLOAT dz = s_geo[4*b+2] - xa2;
           const KK_FLOAT rsq_jk = dx*dx + dy*dy + dz*dz;
-          ok = (rsq_jk < maxcut_3b_padded_sq) && (rsq_jk < s_tab[4*et+0]);
+          if ((rsq_jk < maxcut_3b_padded_sq) && (rsq_jk < s_tab[4*et+0]))
+            m |= (uint32_t) 1 << (b - b0);
         }
       }
     }
 
-    int nadd;
-    const int off = team3b_flag_scan(team, s_wsum + scan_buf * t3_nwave, ok, nadd);
-    scan_buf ^= 1;
+    s_rmask[a*nwc + w] = m;
+  });
 
-    if (ok) s_ring[(head + qn + off) & (nring - 1)] = (a << 16) | b;
-    qn += nadd;
-    ntrip += nadd;
+  team.team_barrier();
 
-    const bool last = (cbase + T >= ncand);
+  // ---- 4. triplet order: prefix over (type_j, type_k, j) rows ----
 
-    while ((qn >= T) || (last && (qn > 0))) {
-      team.team_barrier();
-      const int n = (qn < T) ? qn : T;
+  // Row segment L = (p, q, a) holds the k of type q in row a, a of type p.
+  // L runs over p, then q, then a, so consecutive triplets share a cube type:
+  //   L = s_start[p]*nt + q*s_cnt[p] + (a - s_start[p]).
+  // s_pre[L] is the number of triplets before segment L, s_pre[nL] the total.
+  const int nL = ns*nt;
 
-      if (rank < n) {
-        const int qe = s_ring[(head + rank) & (nring - 1)];
-        const int sa = qe >> 16;
-        const int sb = qe & 0xffff;
+  auto decode_L = [&](const int L, int &p, int &q, int &a) {
+    p = s_info[L / nt] & 0xff;
+    const int st = s_start[p];
+    const int cp = s_cnt[p];
+    const int off = L - st*nt;
+    q = off / cp;
+    a = st + (off - q*cp);
+  };
+
+  auto row_bits = [&](const int a, const int w, const int lo, const int hi) {
+    // bits [lo, hi] of row a that fall in word w
+    uint32_t m = s_rmask[a*nwc + w];
+    const int l = lo - (w << 5);
+    const int h = hi - (w << 5);
+    if (l > 0) m &= 0xffffffffu << l;
+    if (h < 31) m &= 0xffffffffu >> (31 - h);
+    return m;
+  };
+
+  {
+    // Each thread counts a contiguous run of segments, then one team scan of
+    // the run totals.
+    const int per = (nL + T - 1) / T;
+    const int L0 = rank * per;
+    const int L1 = (L0 + per < nL) ? L0 + per : nL;
+    int run = 0;
+
+    for (int L = L0; L < L1; L++) {
+      int p, q, a;
+      decode_L(L, p, q, a);
+      const int lo = s_start[q];
+      const int hi = lo + s_cnt[q] - 1;
+      int c = 0;
+      if (hi >= lo)
+        for (int w = lo >> 5; w <= (hi >> 5); w++) c += Kokkos::popcount(row_bits(a, w, lo, hi));
+      s_pre[L] = c;
+      run += c;
+    }
+
+    int base = team.team_scan(run);
+
+    for (int L = L0; L < L1; L++) {
+      const int c = s_pre[L];
+      s_pre[L] = base;
+      base += c;
+    }
+    if (rank == T - 1) s_pre[nL] = base;
+  }
+
+  team.team_barrier();
+
+  const int ntrip = s_pre[nL];
+
+  // ---- 5. evaluate: each wave takes runs of 64 consecutive triplets ----
+
+  // Consecutive triplets mostly share a (type_j, type_k) block, so a wave's
+  // lanes mostly read the same cube.  No barrier until the force flush.
+  KK_FLOAT fi0 = 0.0, fi1 = 0.0, fi2 = 0.0, ei = 0.0;
+  KK_FLOAT vi[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
+  const int wave = rank >> 6;
+  const int lane = rank & 63;
+  const int nwave_team = (T + 63) >> 6;
+
+  for (int g0 = wave << 6; g0 < ntrip; g0 += nwave_team << 6) {
+    const int g = g0 + lane;
+    if (g >= ntrip) continue;
+
+    // Segment holding triplet g: the last L with s_pre[L] <= g, which is
+    // never an empty one.
+    int lo = 0, hi = nL;
+    while (hi - lo > 1) {
+      const int mid = (lo + hi) >> 1;
+      if (s_pre[mid] <= g) lo = mid;
+      else hi = mid;
+    }
+
+    int p, q, sa;
+    decode_L(lo, p, q, sa);
+    int rr = g - s_pre[lo];
+
+    // The rr-th k of type q in row sa.
+    const int blo = s_start[q];
+    const int bhi = blo + s_cnt[q] - 1;
+    int sb = blo;
+    for (int w = blo >> 5; w <= (bhi >> 5); w++) {
+      uint32_t m = row_bits(sa, w, blo, bhi);
+      const int pc = Kokkos::popcount(m);
+      if (rr < pc) {
+        for (int t = 0; t < rr; t++) m &= m - 1;
+        sb = (w << 5) + Kokkos::countr_zero(m);
+        break;
+      }
+      rr -= pc;
+    }
+
+    {
+      {
         const int ia = s_info[sa];
         const int ib = s_info[sb];
-        const int et = (ia & 0xff)*nt + (ib & 0xff);
+        const int et = p*nt + q;
 
-        KK_FLOAT dist_3b[3], dr_3b[3*CHDIM];
-        const KK_FLOAT xa0 = s_geo[4*sa+0], xa1 = s_geo[4*sa+1], xa2 = s_geo[4*sa+2];
-        const KK_FLOAT xb0 = s_geo[4*sb+0], xb1 = s_geo[4*sb+1], xb2 = s_geo[4*sb+2];
-        dr_3b[0] = xa0 - xi0;
-        dr_3b[1] = xa1 - xi1;
-        dr_3b[2] = xa2 - xi2;
-        dr_3b[3] = xb0 - xi0;
-        dr_3b[4] = xb1 - xi1;
-        dr_3b[5] = xb2 - xi2;
-        dr_3b[6] = xb0 - xa0;
-        dr_3b[7] = xb1 - xa1;
-        dr_3b[8] = xb2 - xa2;
-        dist_3b[0] = s_geo[4*sa+3];
-        dist_3b[1] = s_geo[4*sb+3];
-        dist_3b[2] = sqrt(dr_3b[6]*dr_3b[6] + dr_3b[7]*dr_3b[7] + dr_3b[8]*dr_3b[8]);
+        // get_dist(j,k), the only geometry the polynomial needs.
+        const KK_FLOAT djk0 = s_geo[4*sb+0] - s_geo[4*sa+0];
+        const KK_FLOAT djk1 = s_geo[4*sb+1] - s_geo[4*sa+1];
+        const KK_FLOAT djk2 = s_geo[4*sb+2] - s_geo[4*sa+2];
+        const KK_FLOAT r_jk = sqrt(djk0*djk0 + djk1*djk1 + djk2*djk2);
 
         // compute_3B's exact cutoff tests: outside any of them the triplet
         // contributes nothing.
-        if ((ia & E3) && (ib & E3) && (dist_3b[2] < s_tab[4*et+1])) {
+        if ((ia & E3) && (ib & E3) && (r_jk < s_tab[4*et+1])) {
           ChebyAxis ax_ij, ax_ik;
           ax_ij.x = s_ax[4*sa+0];
           ax_ij.x2 = 2.0 * ax_ij.x;
@@ -3222,28 +3320,52 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
           ax_ik.damp_fac = s_ax[4*sb+2];
           ax_ik.damp_add = s_ax[4*sb+3];
 
+          KK_FLOAT poly, dpoly_dx[3];
+          chimes_calculatorKK.template compute_3B_team_poly<ORDER>(
+              r_jk, s_tabi[et], ax_ij, ax_ik, s_tab[4*et+3], s_tab[4*et+2], s_tab[4*et+1],
+              poly, dpoly_dx);
+
+          // The geometry for the force formation is read again here rather
+          // than kept in registers across the polynomial, which is register
+          // bound; the barrier stops the compiler from reusing the loads above.
+#if defined(__HIP_DEVICE_COMPILE__)
+          asm volatile("" ::: "memory");
+#endif
+          KK_FLOAT dist_3b[3], dr_3b[3*CHDIM];
+          const KK_FLOAT xa0 = s_geo[4*sa+0], xa1 = s_geo[4*sa+1], xa2 = s_geo[4*sa+2];
+          const KK_FLOAT xb0 = s_geo[4*sb+0], xb1 = s_geo[4*sb+1], xb2 = s_geo[4*sb+2];
+          dr_3b[0] = xa0 - xi0;
+          dr_3b[1] = xa1 - xi1;
+          dr_3b[2] = xa2 - xi2;
+          dr_3b[3] = xb0 - xi0;
+          dr_3b[4] = xb1 - xi1;
+          dr_3b[5] = xb2 - xi2;
+          dr_3b[6] = xb0 - xa0;
+          dr_3b[7] = xb1 - xa1;
+          dr_3b[8] = xb2 - xa2;
+          dist_3b[0] = s_geo[4*sa+3];
+          dist_3b[1] = s_geo[4*sb+3];
+          dist_3b[2] = r_jk;
+
           KK_FLOAT energy = 0.0;
           KK_FLOAT force_3b[3*CHDIM];
           for (int idx = 0; idx < 3*CHDIM; idx++) force_3b[idx] = 0.0;
           KK_FLOAT stensor[6];
           for (int n = 0; n < 6; n++) stensor[n] = 0.0;
 
-          chimes_calculatorKK.template compute_3B_team<ORDER>(
-              dist_3b, dr_3b, s_tabi[et],
-              ax_ij, s_fc[2*sa+0], s_fc[2*sa+1],
-              ax_ik, s_fc[2*sb+0], s_fc[2*sb+1],
-              s_tab[4*et+3], s_tab[4*et+2], s_tab[4*et+1],
-              force_3b, stensor, energy);
+          chimes_calculatorKK.compute_3B_team_force(
+              dist_3b, dr_3b, s_fc[2*sa+0], s_fc[2*sa+1], s_fc[2*sb+0], s_fc[2*sb+1],
+              s_tab[4*et+1], poly, dpoly_dx, force_3b, stensor, energy);
 
           fi0 += force_3b[0];
           fi1 += force_3b[1];
           fi2 += force_3b[2];
-          Kokkos::atomic_add(&s_F[4*sa+0], force_3b[CHDIM+0]);
-          Kokkos::atomic_add(&s_F[4*sa+1], force_3b[CHDIM+1]);
-          Kokkos::atomic_add(&s_F[4*sa+2], force_3b[CHDIM+2]);
-          Kokkos::atomic_add(&s_F[4*sb+0], force_3b[2*CHDIM+0]);
-          Kokkos::atomic_add(&s_F[4*sb+1], force_3b[2*CHDIM+1]);
-          Kokkos::atomic_add(&s_F[4*sb+2], force_3b[2*CHDIM+2]);
+          Kokkos::atomic_add(&s_F[3*sa+0], force_3b[CHDIM+0]);
+          Kokkos::atomic_add(&s_F[3*sa+1], force_3b[CHDIM+1]);
+          Kokkos::atomic_add(&s_F[3*sa+2], force_3b[CHDIM+2]);
+          Kokkos::atomic_add(&s_F[3*sb+0], force_3b[2*CHDIM+0]);
+          Kokkos::atomic_add(&s_F[3*sb+1], force_3b[2*CHDIM+1]);
+          Kokkos::atomic_add(&s_F[3*sb+2], force_3b[2*CHDIM+2]);
 
           if (EVFLAG) {
             // ev_tally_mb(3, 3, ...), with the per-atom shares of j and k
@@ -3252,8 +3374,8 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
             if (eflag_atom) {
               const KK_FLOAT e3 = energy/3;
               ei += e3;
-              Kokkos::atomic_add(&s_F[4*sa+3], e3);
-              Kokkos::atomic_add(&s_F[4*sb+3], e3);
+              Kokkos::atomic_add(&s_E[sa], e3);
+              Kokkos::atomic_add(&s_E[sb], e3);
             }
             if (vflag_either) {
               if (vflag_global) {
@@ -3278,8 +3400,6 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
         }
       }
 
-      head = (head + n) & (nring - 1);
-      qn -= n;
     }
   }
 
@@ -3297,7 +3417,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
   team.team_barrier();
 
   Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ns + 1), [&](const int s) {
-    const KK_FLOAT *const F = (s < ns) ? &s_F[4*s] : s_Fi;
+    const KK_FLOAT *const F = (s < ns) ? &s_F[3*s] : s_Fi;
     const int j = (s < ns) ? s_idx[s] : i;
 
     if ((F[0] != 0.0) || (F[1] != 0.0) || (F[2] != 0.0)) {
@@ -3313,7 +3433,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
         auto v_vatom = ScatterViewHelper<NeedDup_v<NEIGHFLAG,DeviceType>,decltype(dup_vatom),decltype(ndup_vatom)>::get(dup_vatom,ndup_vatom);
         auto a_vatom = v_vatom.template access<AtomicDup_v<NEIGHFLAG,DeviceType>>();
 
-        if (eflag_atom) a_eatom[j] += (s < ns) ? F[3] : s_Fi[3];
+        if (eflag_atom) a_eatom[j] += (s < ns) ? s_E[s] : s_Fi[3];
         if (vflag_atom) {
           const KK_FLOAT *const V = (s < ns) ? &s_V[6*s] : &s_Fi[4];
           for (int n = 0; n < 6; n++) a_vatom(j,n) += V[n];
@@ -3350,8 +3470,15 @@ KOKKOS_INLINE_FUNCTION
 void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3BOverflow<NEIGHFLAG,EVFLAG>,
                                                const team3b_member &team, EV_FLOAT &ev) const
 {
-  const int nover = d_t3_nover();
+  const int par = t3_parity;
+  const int nover = d_t3_cnt(par,0);
   const int natmtyps = chimes_calculatorKK.natmtyps;
+
+  // Clear the other parity's counters for the next step.
+  if ((team.league_rank() == 0) && (team.team_rank() == 0)) {
+    d_t3_cnt(par^1,0) = 0;
+    d_t3_cnt(par^1,1) = 0;
+  }
   const auto &d_atom_int_trip_map = chimes_calculatorKK.c_atom_int_trip_map;
   const auto &d_pair_int_trip_map = chimes_calculatorKK.c_pair_int_trip_map;
   const auto &d_chimes_3b_cutoff = chimes_calculatorKK.c_chimes_3b_cutoff;
@@ -3531,7 +3658,7 @@ bool PairCHIMESKokkos<DeviceType>::team3b_usable() const
 
   // The per-team scratch must hold the pair-type tables and at least one slot
   // (team3b_launch_order lowers the slot capacity to what fits).
-  if (team3b_shmem(1, 1) > (size_t) Kokkos::TeamPolicy<DeviceType>::scratch_size_max(0))
+  if (team3b_shmem(1, 1, 1) > (size_t) Kokkos::TeamPolicy<DeviceType>::scratch_size_max(0))
     return false;
 
   return true;
@@ -3540,12 +3667,11 @@ bool PairCHIMESKokkos<DeviceType>::team3b_usable() const
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
-size_t PairCHIMESKokkos<DeviceType>::team3b_shmem(const int cap, const int vatom) const
+size_t PairCHIMESKokkos<DeviceType>::team3b_shmem(const int cap, const int eatom,
+                                                  const int vatom) const
 {
   const int tsize = MIN(team3b_tsize, CHIMES_T3B_LB_T);
-  int ring = 1;
-  while (ring < 2*tsize) ring *= 2;
-  const Team3BLayout L(cap, ring, chimes_calculatorKK.natmtyps, (tsize + 63) / 64, vatom);
+  const Team3BLayout L(cap, chimes_calculatorKK.natmtyps, (tsize + 63) / 64, eatom, vatom);
   return L.total + 16;
 }
 
@@ -3585,31 +3711,41 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
     const int nt = chimes_calculatorKK.natmtyps;
     const int tsize = MIN(team3b_tsize, CHIMES_T3B_LB_T);
 
-    // No owner can have more slots than its neighbor list has entries, so the
-    // overflow pass is only needed when the capacity is below that.
+    // Slot capacity: CHIMES_TEAM3B_CAP if set, else the largest slot count of
+    // the previous step plus a margin -- team scratch, and so how many teams
+    // fit on a CU, scales with it.  An owner above the capacity is still
+    // evaluated exactly, by the overflow pass, and raises the next step's.
+    // No owner can have more slots than its neighbor list has entries, so
+    // the overflow pass is only needed when the capacity is below that.
     const int maxrow = (int) d_neighbors.extent(1);
-    t3_cap = MIN(team3b_cap, MAX(maxrow, 1));
+    int cap = team3b_cap;
+    if (cap <= 0) {
+      const int seen = h_t3_maxns();
+      cap = (seen > 0) ? ((seen + 8 + 7) & ~7) : 128;
+    }
+    t3_cap = MIN(MIN(cap, 1024), MAX(maxrow, 1));
     t3_nwave = (tsize + 63) / 64;
-    t3_ring = 1;
-    while (t3_ring < 2*tsize) t3_ring *= 2;
+    t3_eatom = (EVFLAG && eflag_atom) ? 1 : 0;
     t3_vatom = (EVFLAG && vflag_atom) ? 1 : 0;
 
     // Stay within the scratch a team may request; owners with more slots than
     // the lowered capacity go through the overflow pass.
     const size_t shmem_max = Kokkos::TeamPolicy<DeviceType>::scratch_size_max(0);
-    while ((t3_cap > 1) && (team3b_shmem(t3_cap, t3_vatom) > shmem_max)) t3_cap /= 2;
+    while ((t3_cap > 1) && (team3b_shmem(t3_cap, t3_eatom, t3_vatom) > shmem_max)) t3_cap /= 2;
 
     const bool may_overflow = (t3_cap < maxrow);
+    const int par = t3_parity;
 
-    if (may_overflow) {
-      if ((int) d_t3_over.extent(0) < inum)
-        LAMMPS_NS::MemKK::realloc_kokkos(d_t3_over, "pair:t3_over", inum);
-      Kokkos::deep_copy(d_t3_nover, 0);
-    }
+    if (may_overflow && ((int) d_t3_over.extent(0) < inum))
+      LAMMPS_NS::MemKK::realloc_kokkos(d_t3_over, "pair:t3_over", inum);
+
+    // This parity's counters are cleared by the previous overflow pass; only
+    // when there was none (or it ran for the other parity) clear them here.
+    if (!t3_clean[par])
+      Kokkos::deep_copy(Kokkos::subview(d_t3_cnt, par, Kokkos::ALL), 0);
     if (team3b_check) Kokkos::deep_copy(d_t3_ntrip, 0);
 
-    const Team3BLayout L(t3_cap, t3_ring, nt, t3_nwave, t3_vatom);
-    const size_t shmem = L.total + 16;
+    const size_t shmem = team3b_shmem(t3_cap, t3_eatom, t3_vatom);
 
     Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER>,Team3BBounds>
         policy(inum, tsize, 1);
@@ -3630,19 +3766,30 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
       }
     }
 
+    // The overflow pass clears the other parity's counters; without it this
+    // parity's stay dirty and the other one's are untouched.
+    t3_clean[par] = false;
+    if (may_overflow) t3_clean[par^1] = true;
+
+    // Largest slot count of this step, for the next step's capacity: copied
+    // without waiting, and read only after the next step's list build, which
+    // synchronizes with the device anyway.
+    Kokkos::deep_copy(typename DeviceType::execution_space(), h_t3_maxns,
+                      Kokkos::subview(d_t3_cnt, par, 1));
+
     if (team3b_check) {
       auto h_n = Kokkos::create_mirror_view_and_copy(LMPHostType(), d_t3_ntrip);
-      int nover = 0;
-      if (may_overflow) {
-        auto h_o = Kokkos::create_mirror_view_and_copy(LMPHostType(), d_t3_nover);
-        nover = h_o();
-      }
+      auto h_c = Kokkos::create_mirror_view_and_copy(LMPHostType(), d_t3_cnt);
+      const int nover = may_overflow ? h_c(par,0) : 0;
       if (comm->me == 0)
         utils::logmesg(lmp, "CHIMES_TEAM3B_CHECK step {}: team triplets {} list triplets {} "
-                       "{} overflow owners, cap {}, max row {}, 4-body seeds {} 4-mers {}\n",
-                       update->ntimestep, h_n(), (team3b_check == 1) ? size_3mers : -1, nover,
-                       t3_cap, maxrow, size_3mers_4b, size_4mers);
+                       "{} overflow owners, cap {} (max slots {}), max row {}, 4-body seeds {} "
+                       "4-mers {}\n", update->ntimestep, h_n(),
+                       (team3b_check == 1) ? size_3mers : -1, nover, t3_cap, h_c(par,1), maxrow,
+                       size_3mers_4b, size_4mers);
     }
+
+    t3_parity ^= 1;
   }
 }
 
