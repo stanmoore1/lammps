@@ -375,7 +375,7 @@ class PairCHIMESKokkos : public PairCHIMES
     {
       size_t o = 0;
       geo  = o; o += pad(sizeof(KK_FLOAT) * 4 * cap);   // x, y, z, r
-      ax   = o; o += pad(sizeof(KK_FLOAT) * 4 * cap);   // axis x, dx_dr, damp_fac, damp_add
+      ax   = o; o += pad(sizeof(KK_FLOAT) * 2 * cap);   // axis x, dx_dr (damping recomputed)
       fc   = o; o += pad(sizeof(KK_FLOAT) * 2 * cap);   // fcut, fcutderiv
       F    = o; o += pad(sizeof(KK_FLOAT) * 3 * cap);   // force
       E    = o; o += pad(sizeof(KK_FLOAT) * (eatom ? cap : 0));
@@ -384,7 +384,11 @@ class PairCHIMESKokkos : public PairCHIMES
       Fi   = o; o += pad(sizeof(KK_FLOAT) * 10);
       idx  = o; o += pad(sizeof(int) * cap);
       info = o; o += pad(sizeof(int) * cap);
-      tg   = o; o += pad(sizeof(tagint) * cap);
+      // The tags are dead after the candidate masks, before stage 2 sorts the
+      // row segments (64 bucket counters, then 16-bit segment indices), so
+      // the two share their space.
+      tg   = o;
+      seg  = o; o += pad(MAX(sizeof(tagint) * cap, sizeof(int) * 64 + sizeof(uint16_t) * cap * nt));
       // The neighbor-order gather (2 ints per slot) and the per-wave 2-body
       // pair queues (128 ints per wave) are dead once the slot records are
       // built, before the candidate masks and prefix are, so they share
@@ -396,7 +400,6 @@ class PairCHIMESKokkos : public PairCHIMES
       if (nmask + npre < ngather) npre = ngather - nmask;
       rmask = o; o += pad(sizeof(uint32_t) * nmask);                      // candidate k bits per j
       pre  = o; o += pad(sizeof(int) * npre);                             // triplet prefix per row segment
-      seg  = o; o += pad(sizeof(int) * ((size_t) cap * nt + 64));        // segments by size, buckets
       tabi = o; o += pad(sizeof(int) * nt * nt);
       cnt  = o; o += pad(sizeof(int) * 2 * nt);
       wsum = o; o += pad(sizeof(int) * 2 * nwave);

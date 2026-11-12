@@ -482,6 +482,16 @@ class chimesFFKokkos : public chimesFF
   KOKKOS_INLINE_FUNCTION
   KK_FLOAT morse_of_pair(const int pair_idx) const { return c_morse_var[pair_idx]; }
 
+  // The damping terms team3_pair_setup's axis has for a distance inside the
+  // pair's 3-body inner cutoff, by init_cheby_axis's expressions.
+  KOKKOS_INLINE_FUNCTION
+  void team3_damp(const KK_FLOAT r, const int pair_idx, ChebyAxis &ax) const
+  {
+    const KK_FLOAT inner_cutoff = c_team3_cut(pair_idx,0);
+    ax.damp_fac = exp((r - inner_cutoff) / inner_smooth_distance);
+    ax.damp_add = inner_smooth_distance * (ax.damp_fac - 1.0);
+  }
+
   // Fill the stored Chebyshev arrays from a cached axis.  Every expression is
   // the one set_cheby_polys uses on the same x and dx_dr, so the arrays are
   // the bits that function would have produced for the same distance.

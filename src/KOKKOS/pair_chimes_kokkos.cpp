@@ -3030,8 +3030,8 @@ __device__ __forceinline__ double team3b_bperm(const int src, const double v)
 }
 
 template<int ORDER, class FF>
-__device__ __forceinline__ void team3b_s2_step(const FF &ff, const double *s_ax, const int kk,
-                                               const int src, const int sb, const int r,
+__device__ __forceinline__ void team3b_s2_step(const FF &ff, const typename FF::ChebyAxis &ax,
+                                               const int kk, const int src, const int r,
                                                const typename FF::ChebyAxis &axjk,
                                                const double (&G0)[MAX_3B_POLY],
                                                const double (&Gd0)[MAX_3B_POLY],
@@ -3044,21 +3044,12 @@ __device__ __forceinline__ void team3b_s2_step(const FF &ff, const double *s_ax,
   constexpr int X2 = 0x4E;                 // quad_perm [2,3,0,1]
 
   {
-    const int sbk = __builtin_amdgcn_ds_bpermute(src, sb);
-
     typename FF::ChebyAxis jk;
     jk.x = team3b_bperm(src, axjk.x);
     jk.x2 = 2.0 * jk.x;
     jk.dx_dr = team3b_bperm(src, axjk.dx_dr);
     jk.damp_fac = team3b_bperm(src, axjk.damp_fac);
     jk.damp_add = team3b_bperm(src, axjk.damp_add);
-
-    typename FF::ChebyAxis ax;
-    ax.x = s_ax[4*sbk+0];
-    ax.x2 = 2.0 * ax.x;
-    ax.dx_dr = s_ax[4*sbk+1];
-    ax.damp_fac = s_ax[4*sbk+2];
-    ax.damp_add = s_ax[4*sbk+3];
 
     double u0, ud0, u1, ud1;
     ff.template team3_cheby_elem<ORDER>(ax, r, u0, ud0);
@@ -3159,6 +3150,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
   constexpr int QJ = 1 << 8;     // slot is a 2-mer partner of i: may be j
   constexpr int V3 = 1 << 9;     // (i,slot) inside the padded 3-body cutoff (build test)
   constexpr int E3 = 1 << 10;    // (i,slot) inside the exact 3-body cutoff (compute_3B test)
+  constexpr int DMP = 1 << 11;   // (i,slot) inside the inner cutoff: its axis is damped
 
   const int nt = chimes_calculatorKK.natmtyps;
   const int cap = t3_cap;
@@ -3391,10 +3383,8 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     s_geo[4*pos+1] = xj1;
     s_geo[4*pos+2] = xj2;
     s_geo[4*pos+3] = r;
-    s_ax[4*pos+0] = ax.x;
-    s_ax[4*pos+1] = ax.dx_dr;
-    s_ax[4*pos+2] = ax.damp_fac;
-    s_ax[4*pos+3] = ax.damp_add;
+    s_ax[2*pos+0] = ax.x;
+    s_ax[2*pos+1] = ax.dx_dr;
     s_fc[2*pos+0] = fc;
     s_fc[2*pos+1] = fcd;
     s_F[3*pos+0] = 0.0;
@@ -3405,7 +3395,8 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
       for (int n = 0; n < 6; n++) s_V[6*pos+n] = 0.0;
     s_idx[pos] = j;
     s_tag[pos] = tag[j];
-    s_info[pos] = tu | (q ? QJ : 0) | (v ? V3 : 0) | (e ? E3 : 0);
+    s_info[pos] = tu | (q ? QJ : 0) | (v ? V3 : 0) | (e ? E3 : 0) |
+                  ((ax.damp_fac != 1.0) ? DMP : 0);
   });
 
   Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nt), [&](const int t) {
@@ -3647,13 +3638,20 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     return sb;
   };
 
+  // A slot's axis.  Only x and dx_dr are stored; the damping terms are
+  // neutral except for the (rare) slots inside the inner cutoff, where they
+  // are recomputed by the expressions team3_pair_setup used.
   auto load_axis = [&](const int s) {
     ChebyAxis ax;
-    ax.x = s_ax[4*s+0];
+    ax.x = s_ax[2*s+0];
     ax.x2 = 2.0 * ax.x;
-    ax.dx_dr = s_ax[4*s+1];
-    ax.damp_fac = s_ax[4*s+2];
-    ax.damp_add = s_ax[4*s+3];
+    ax.dx_dr = s_ax[2*s+1];
+    ax.damp_fac = 1.0;
+    ax.damp_add = 0.0;
+    const int is = s_info[s];
+    if (is & DMP)
+      chimes_calculatorKK.team3_damp(s_geo[4*s+3],
+          chimes_calculatorKK.c_atom_int_pair_map(ti*nt + (is & 0xff)), ax);
     return ax;
   };
 
@@ -3677,9 +3675,9 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     // that set up a k then does that triplet's force formation.  Segments run
     // largest first, so the groups of a wave have similar lengths.
 
-    int *const s_seg = (int *) (base + L.seg);
-    int *const s_hist = s_seg + cap*nt;
+    int *const s_hist = (int *) (base + L.seg);
     int *const s_cur = s_hist + 32;
+    uint16_t *const s_seg = (uint16_t *) (s_hist + 64);
 
     const int per = (nL + T - 1) / T;
     const int L0 = rank * per;
@@ -3756,9 +3754,12 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
         // ds_bpermute addresses of the group's lanes
         const int gbase = (rank & 0x3c) << 2;
 #pragma unroll 1
-        for (int kk = 0; kk < nk; kk++)
-          team3b_s2_step<ORDER>(chimes_calculatorKK, s_ax, kk, gbase + (kk << 2), sb, r, axjk,
+        for (int kk = 0; kk < nk; kk++) {
+          const int src = gbase + (kk << 2);
+          const int sbk = __builtin_amdgcn_ds_bpermute(src, sb);
+          team3b_s2_step<ORDER>(chimes_calculatorKK, load_axis(sbk), kk, src, r, axjk,
                                 G0, Gd0, G1, Gd1, poly, dpoly_dx);
+        }
 
         if ((kidx < K) && valid) finish_triplet(sa, sb, et, r_jk, poly, dpoly_dx);
       }
@@ -4126,8 +4127,9 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
     const int tsize = MIN(team3b_tsize, CHIMES_T3B_LB_T);
 
     // Slot capacity: CHIMES_TEAM3B_CAP if set, else the largest slot count of
-    // the previous step plus a margin -- team scratch, and so how many teams
-    // fit on a CU, scales with it.  An owner above the capacity is still
+    // the previous step plus 4, rounded up to a multiple of 4 -- team scratch,
+    // and so how many teams fit on a CU, scales with it (on TATB the capacity
+    // of 100 is what lets four teams share a CU's 64 KB).  An owner above the capacity is still
     // evaluated exactly, by the overflow pass, and raises the next step's.
     // No owner can have more slots than its neighbor list has entries, so
     // the overflow pass is only needed when the capacity is below that.
@@ -4135,9 +4137,11 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
     int cap = team3b_cap;
     if (cap <= 0) {
       const int seen = h_t3_maxns();
-      cap = (seen > 0) ? ((seen + 8 + 7) & ~7) : 128;
+      cap = (seen > 0) ? ((seen + 4 + 3) & ~3) : 128;
     }
     t3_cap = MIN(MIN(cap, 1024), MAX(maxrow, 1));
+    // (stage 2 keeps row segment indices, up to cap * natmtyps, in 16 bits)
+    t3_cap = MIN(t3_cap, MAX(1, 65535 / MAX(nt, 1)));
     t3_nwave = (tsize + 63) / 64;
     t3_eatom = (EVFLAG && eflag_atom) ? 1 : 0;
     t3_vatom = (EVFLAG && vflag_atom) ? 1 : 0;
