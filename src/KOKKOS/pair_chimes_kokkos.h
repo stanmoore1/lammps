@@ -562,14 +562,16 @@ class PairCHIMESKokkos : public PairCHIMES
   // Team path state (see TagPairCHIMESTeam4B).  t4_on is decided once per step
   // by team4b_select, before the cluster build.  Per tier: t4_ecap slot+pair
   // entries and t4_tsize threads per team; t4_qcap queued quadruplets.
-  // d_t4_list holds three lists of t4_nlist owners (tier 1, tier 2, Direct),
+  // d_t4_list holds four lists of t4_nlist owners (tier 1, tier 2, Direct, the
+  // middle tier, which is tier index 3),
   // d_t4_stat their counters, d_t4_gent tier 2's tables in global memory,
   // d_t4_epart each owner's energy on energy-only steps (index: atom).
   int team4b_mode = -1;
   int team4b_debug = 0;
   bool t4_on = false;
-  int t4_ecap[3] = {0, 0, 0};
-  int t4_tsize[3] = {0, 0, 0};
+  int t4_ecap[4] = {0, 0, 0, 0};                // t4_ecap[3] 0: no middle tier
+  int t4_midmode = 1;                           // CHIMES_T4_MID: 0 off, 1 by size, 2 on
+  int t4_tsize[4] = {0, 0, 0, 0};
   int t4_qcap = 0, t4_split = 0, t4_nlist = 0, t4_nsdirect = 64;
   int t4_ecap0_ev = 0;                          // tier 0 entries, energy/virial variant
   int t4_hoist = 1, t4_unit = 3;                // seed-hoisted evaluation, quads per unit
