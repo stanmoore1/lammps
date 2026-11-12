@@ -808,6 +808,56 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESBuildMasks, const in
 }
 
 /* ----------------------------------------------------------------------
+   The same masks, one 64-lane wave per atom on AMD GPUs: lane l of the wave
+   tests neighbor 64*w + l, and one ballot per word gives the whole word, so a
+   row is written with one store per word instead of a serial walk.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+KOKKOS_INLINE_FUNCTION
+void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESBuildMasksWave,
+    const typename Kokkos::TeamPolicy<DeviceType>::member_type &team) const
+{
+#if defined(LMP_CHIMES_AMD_WAVE64)
+  const int ii = team.league_rank() * (team.team_size() >> 6) + (team.team_rank() >> 6);
+  if (ii >= inum) return;     // whole waves only, so the ballots stay full-wave
+  const int lane = team.team_rank() & 63;
+
+  const int i = d_ilist[ii];
+  const int jnum = d_numneigh[i];
+  const KK_FLOAT xi0 = x(i,0);
+  const KK_FLOAT xi1 = x(i,1);
+  const KK_FLOAT xi2 = x(i,2);
+
+  uint64_t *const row3 = masks_3b ? &d_mask3[(size_t) i * mask_words] : nullptr;
+  uint64_t *const row4 = masks_4b ? &d_mask4[(size_t) i * mask_words] : nullptr;
+
+  for (int w = 0; w < mask_words; w++) {
+    const int jj = (w << 6) + lane;
+    bool in3 = false, in4 = false;
+    if (jj < jnum) {
+      const int j = d_neighbors(i,jj) & NEIGHMASK;
+      // get_distsq(i,j)'s expression
+      const KK_FLOAT dx = x(j,0) - xi0;
+      const KK_FLOAT dy = x(j,1) - xi1;
+      const KK_FLOAT dz = x(j,2) - xi2;
+      const KK_FLOAT rsq = dx*dx + dy*dy + dz*dz;
+      in3 = (rsq < maxcut_3b_padded_sq);
+      in4 = (rsq < maxcut_4b_padded_sq);
+    }
+    const uint64_t m3 = __ballot(in3);
+    const uint64_t m4 = __ballot(in4);
+    if (lane == 0) {
+      if (masks_3b) row3[w] = m3;
+      if (masks_4b) row4[w] = m4;
+    }
+  }
+#else
+  (void) team;
+#endif
+}
+
+/* ----------------------------------------------------------------------
    Allocate and fill the per-atom neighbor masks.  Must run after the padded
    squared cutoffs are set and before either cluster build.
 ------------------------------------------------------------------------- */
@@ -832,6 +882,15 @@ void PairCHIMESKokkos<DeviceType>::build_neigh_masks()
     d_mask4 = Kokkos::View<uint64_t*,DeviceType>(
         Kokkos::view_alloc("chimes:mask4", Kokkos::WithoutInitializing), need);
 
+#if defined(LMP_CHIMES_AMD_WAVE64_ARCH)
+  if constexpr (!host_flag) {
+    constexpr int WPT = 4;      // atoms (waves) per team
+    Kokkos::parallel_for("BuildNeighMasks",
+        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESBuildMasksWave>((inum + WPT - 1) / WPT, 64 * WPT),
+        *this);
+    return;
+  }
+#endif
   Kokkos::parallel_for("BuildNeighMasks",
       Kokkos::RangePolicy<DeviceType,TagPairCHIMESBuildMasks>(0,inum), *this);
 }

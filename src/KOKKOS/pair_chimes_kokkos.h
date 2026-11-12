@@ -37,12 +37,16 @@ PairStyle(chimesFF/kk/host,PairCHIMESKokkos<LMPHostType>);
 // and the team-kernel prefix sums) assume 64-lane waves.  Enable them only in
 // device code for a wave64 architecture; RDNA GPUs (wave32) and all other
 // backends take the portable Kokkos team-scan code.
-#if defined(KOKKOS_ENABLE_HIP) && defined(__HIP_DEVICE_COMPILE__) &&            \
+// LMP_CHIMES_AMD_WAVE64_ARCH is also visible to host code, for choosing a path.
+#if defined(KOKKOS_ENABLE_HIP) &&                                                \
     (defined(KOKKOS_ARCH_AMD_GFX906) || defined(KOKKOS_ARCH_AMD_GFX908) ||       \
      defined(KOKKOS_ARCH_AMD_GFX90A) || defined(KOKKOS_ARCH_AMD_GFX940) ||       \
      defined(KOKKOS_ARCH_AMD_GFX942) || defined(KOKKOS_ARCH_AMD_GFX942_APU) ||   \
      defined(KOKKOS_ARCH_AMD_GFX950))
+#define LMP_CHIMES_AMD_WAVE64_ARCH 1
+#if defined(__HIP_DEVICE_COMPILE__)
 #define LMP_CHIMES_AMD_WAVE64 1
+#endif
 #endif
 
 namespace LAMMPS_NS {
@@ -72,6 +76,7 @@ class PairCHIMESKokkos : public PairCHIMES
   // candidates.  Precomputing them into one bit each turns the inner loop's first
   // filter into a word load.
   struct TagPairCHIMESBuildMasks{};
+  struct TagPairCHIMESBuildMasksWave{};
 
   // Group the 4-mer list by cluster type before evaluating it, so the lanes of a
   // wave mostly share one coefficient range.
@@ -219,6 +224,10 @@ class PairCHIMESKokkos : public PairCHIMES
 
   KOKKOS_INLINE_FUNCTION
   void operator() (TagPairCHIMESBuildMasks,const int& ii) const;
+
+  KOKKOS_INLINE_FUNCTION
+  void operator() (TagPairCHIMESBuildMasksWave,
+                   const typename Kokkos::TeamPolicy<DeviceType>::member_type &team) const;
 
   void build_neigh_masks();
 
