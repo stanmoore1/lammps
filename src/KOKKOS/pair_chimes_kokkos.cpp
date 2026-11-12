@@ -81,8 +81,10 @@ PairCHIMESKokkos<DeviceType>::PairCHIMESKokkos(LAMMPS *lmp) : PairCHIMES(lmp)
 
   // Owner-atom team 3-body path (see TagPairCHIMESTeam3B).  CHIMES_TEAM3B=0
   // selects the triplet-list path instead; the _T/_CAP knobs are for tuning,
-  // and CHIMES_TEAM3B_CHECK=1 counts the team path's triplets every step and
-  // compares them with the triplet list.
+  // CHIMES_TEAM3B_CHECK=1 counts the team path's triplets every step and
+  // compares them with the triplet list (which it then also builds), and
+  // CHIMES_TEAM3B_CHECK=2 prints the counts without the list, for comparing
+  // the 4-body seed list the two builds produce.
   if (const char *s = getenv("CHIMES_TEAM3B")) team3b_mode = atoi(s);
   if (const char *s = getenv("CHIMES_TEAM3B_T")) team3b_tsize = atoi(s);
   if (const char *s = getenv("CHIMES_TEAM3B_CAP")) team3b_cap = atoi(s);
@@ -304,18 +306,53 @@ void PairCHIMESKokkos<DeviceType>::build_mb_neighlists()
   // try building 3-body list, resize if necessary.  The same pass appends the
   // 4-body candidate sub-list, so no separate compaction is needed.
 
+  // The team 3-body kernel enumerates its own triplets, so with it active only
+  // the 4-body seed sublist is built (unless the per-step triplet count check
+  // wants the full list to compare against).
+  bool seeds_only = false;
+
   if (chimes_calculatorKK.poly_orders[1] > 0 || chimes_calculatorKK.poly_orders[2] > 0) {
     // Both cluster builds filter their inner loop on "is this neighbor inside my
     // cutoff", which depends only on the pair; precompute it once per (atom,
     // neighbor) so neither build repeats it per cluster.
     build_neigh_masks();
 
+    seeds_only = team3b_usable() && (team3b_check != 1) && (chimes_calculatorKK.poly_orders[1] > 0);
+  }
+
+  if (seeds_only && (chimes_calculatorKK.poly_orders[2] > 0)) {
+    // Same 4-body candidates as the full build below: a 3-mer whose three
+    // distances are inside the 4-body maximum.  Since that maximum does not
+    // exceed the 3-body one, ij and ik can be prefiltered against it (the ik
+    // test through the 4-body mask) without changing the set.
+    resize = 1;
+    while (resize) {
+      resize = 0;
+
+      if (d_neighborlist_3mers_4b.extent(0) < (size_t) max_3mers_4b)
+        LAMMPS_NS::MemKK::realloc_kokkos(d_neighborlist_3mers_4b,"chimes:neighborlist_3mers_4b",max_3mers_4b);
+      seed4b_cap = max_3mers_4b;
+
+      Kokkos::deep_copy(d_size_3mers_4b,0);
+
+      typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESComputeNeigh3Body4B> policy_neigh(0,size_2mers);
+      Kokkos::parallel_for("ComputeNeigh3Body4B",policy_neigh,*this);
+
+      auto h_size_3mers_4b = Kokkos::create_mirror_view_and_copy(LMPHostType(),d_size_3mers_4b);
+      size_3mers_4b = h_size_3mers_4b();
+
+      resize = size_3mers_4b > max_3mers_4b;
+      if (resize) max_3mers_4b = MAX(max_3mers_4b+MAX(1,max_3mers_4b*0.1),size_3mers_4b);
+    }
+  } else if (!seeds_only &&
+             (chimes_calculatorKK.poly_orders[1] > 0 || chimes_calculatorKK.poly_orders[2] > 0)) {
     resize = 1;
     while (resize) {
       resize = 0;
 
       if (d_neighborlist_3mers_4b.extent(0) < (size_t) max_3mers)
         LAMMPS_NS::MemKK::realloc_kokkos(d_neighborlist_3mers_4b,"chimes:neighborlist_3mers_4b",max_3mers);
+      seed4b_cap = max_3mers;
 
       Kokkos::deep_copy(d_size_3mers,0);
       Kokkos::deep_copy(d_size_3mers_4b,0);
@@ -565,7 +602,7 @@ void PairCHIMESKokkos<DeviceType>::flush_3mers(const int i, const int j,
     const int base_4b = Kokkos::atomic_fetch_add(&d_size_3mers_4b(),nbuf_4b);
     for (int b = 0; b < nbuf_4b; b++) {
       const int offset = base_4b + b;
-      if (offset < max_3mers) {
+      if (offset < seed4b_cap) {
         d_neighborlist_3mers_4b(offset,0) = i;
         d_neighborlist_3mers_4b(offset,1) = j;
         d_neighborlist_3mers_4b(offset,2) = kbuf_4b[b];
@@ -577,6 +614,118 @@ void PairCHIMESKokkos<DeviceType>::flush_3mers(const int i, const int j,
 /* ---------------------------------------------------------------------- */
 
 /* ---------------------------------------------------------------------- */
+
+/* ----------------------------------------------------------------------
+   The 4-body seed sublist of ComputeNeigh3Body, built on its own: for the
+   2-mer (i,j), every third atom k that ComputeNeigh3Body would accept as a
+   3-mer AND whose three distances are inside the padded 4-body maximum.  The
+   4-body maximum does not exceed the 3-body one, so r_ij is tested against it
+   up front and k is drawn from the 4-body mask (r_ik inside it) instead of the
+   3-body one; every remaining test is ComputeNeigh3Body's, so the set is the
+   same.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+KOKKOS_INLINE_FUNCTION
+void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESComputeNeigh3Body4B, const int& ii) const
+{
+  const int i = d_neighborlist_2mers(ii,0);
+  const int j = d_neighborlist_2mers(ii,1);
+
+  const KK_FLOAT skin = mb_skin;
+
+  const KK_FLOAT distsq_ij = get_distsq(i,j);
+  if (distsq_ij >= maxcut_3b_padded_sq) return;
+  if (distsq_ij >= maxcut_4b_padded_sq) return;
+
+  const tagint itag = tag[i];
+  const tagint jtag = tag[j];
+
+  const int natmtyps = chimes_calculatorKK.natmtyps;
+  const auto &d_atom_int_trip_map = chimes_calculatorKK.c_atom_int_trip_map;
+  const auto &d_pair_int_trip_map = chimes_calculatorKK.c_pair_int_trip_map;
+  const auto &d_chimes_3b_cutoff = chimes_calculatorKK.c_chimes_3b_cutoff;
+
+  int typ_idxs[3];
+  typ_idxs[0] = d_chimes_type[type[i]-1];
+  typ_idxs[1] = d_chimes_type[type[j]-1];
+
+  const int knum = d_numneigh[i];
+
+  constexpr int BUF = 64;
+  int kbuf[BUF];
+  int nbuf = 0;
+
+  const uint64_t *const mask_i = &d_mask4[(size_t) i * mask_words];
+  const int nword = (knum + 63) >> 6;
+
+  for (int w = 0; w < nword; w++) {
+    uint64_t m = mask_i[w];
+
+    if (w == nword - 1) {
+      const int rem = knum - (w << 6);
+      if (rem < 64) m &= ((uint64_t) 1 << rem) - 1;
+    }
+
+    while (m) {
+      const int kk = (w << 6) + __builtin_ctzll(m);
+      m &= m - 1;
+
+      int k = d_neighbors(i,kk);
+      k &= NEIGHMASK;
+      const tagint ktag = tag[k];
+
+      if ((k == i) || (k == j)) continue;
+      if ((ktag < itag) || (ktag < jtag)) continue;
+
+      const KK_FLOAT distsq_ik = get_distsq(i,k);
+      const KK_FLOAT distsq_jk = get_distsq(j,k);
+
+      if ((distsq_ik >= maxcut_3b_padded_sq) || (distsq_jk >= maxcut_3b_padded_sq)) continue;
+      if ((distsq_ik >= maxcut_4b_padded_sq) || (distsq_jk >= maxcut_4b_padded_sq)) continue;
+
+      typ_idxs[2] = d_chimes_type[type[k]-1];
+
+      const int type_idx = typ_idxs[0]*natmtyps*natmtyps + typ_idxs[1]*natmtyps + typ_idxs[2];
+      const int tripidx = d_atom_int_trip_map[type_idx];
+      if (tripidx < 0) continue;
+
+      const KK_FLOAT cutoff_0 = d_chimes_3b_cutoff(tripidx,d_pair_int_trip_map(type_idx,0),1) + skin;
+      if (distsq_ij >= cutoff_0*cutoff_0) continue;
+      const KK_FLOAT cutoff_1 = d_chimes_3b_cutoff(tripidx,d_pair_int_trip_map(type_idx,1),1) + skin;
+      if (distsq_ik >= cutoff_1*cutoff_1) continue;
+      const KK_FLOAT cutoff_2 = d_chimes_3b_cutoff(tripidx,d_pair_int_trip_map(type_idx,2),1) + skin;
+      if (distsq_jk >= cutoff_2*cutoff_2) continue;
+
+      kbuf[nbuf++] = k;
+
+      if (nbuf == BUF) {
+        const int base = Kokkos::atomic_fetch_add(&d_size_3mers_4b(),nbuf);
+        for (int b = 0; b < nbuf; b++) {
+          const int offset = base + b;
+          if (offset < seed4b_cap) {
+            d_neighborlist_3mers_4b(offset,0) = i;
+            d_neighborlist_3mers_4b(offset,1) = j;
+            d_neighborlist_3mers_4b(offset,2) = kbuf[b];
+          }
+        }
+        nbuf = 0;
+      }
+    }
+  }
+
+  if (nbuf > 0) {
+    const int base = Kokkos::atomic_fetch_add(&d_size_3mers_4b(),nbuf);
+    for (int b = 0; b < nbuf; b++) {
+      const int offset = base + b;
+      if (offset < seed4b_cap) {
+        d_neighborlist_3mers_4b(offset,0) = i;
+        d_neighborlist_3mers_4b(offset,1) = j;
+        d_neighborlist_3mers_4b(offset,2) = kbuf[b];
+      }
+    }
+  }
+}
 
 /* ----------------------------------------------------------------------
    Mark which of atom i's neighbors are inside the padded 3- and 4-body cutoffs.
@@ -3385,8 +3534,9 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
       }
       if (comm->me == 0)
         utils::logmesg(lmp, "CHIMES_TEAM3B_CHECK step {}: team triplets {} list triplets {} "
-                       "{} overflow owners, cap {}, max row {}\n", update->ntimestep, h_n(),
-                       size_3mers, nover, t3_cap, maxrow);
+                       "{} overflow owners, cap {}, max row {}, 4-body seeds {} 4-mers {}\n",
+                       update->ntimestep, h_n(), (team3b_check == 1) ? size_3mers : -1, nover,
+                       t3_cap, maxrow, size_3mers_4b, size_4mers);
     }
   }
 }

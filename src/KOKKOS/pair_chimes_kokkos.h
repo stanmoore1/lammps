@@ -43,6 +43,11 @@ class PairCHIMESKokkos : public PairCHIMES
 
   struct TagPairCHIMESComputeNeigh3Body{};
 
+  // The 4-body seed list alone: the 3-mers of ComputeNeigh3Body whose three
+  // distances are all inside the 4-body cutoff.  Used when the team 3-body
+  // kernel, which needs no triplet list, is active.
+  struct TagPairCHIMESComputeNeigh3Body4B{};
+
   struct TagPairCHIMESComputeNeigh4Body{};
 
   // Mark, for each owned atom, which entries of its neighbor list are inside the
@@ -169,6 +174,9 @@ class PairCHIMESKokkos : public PairCHIMES
 
   KOKKOS_INLINE_FUNCTION
   void operator()(TagPairCHIMESComputeNeigh3Body, const int&) const;
+
+  KOKKOS_INLINE_FUNCTION
+  void operator()(TagPairCHIMESComputeNeigh3Body4B, const int&) const;
 
   KOKKOS_INLINE_FUNCTION
   void flush_3mers(const int i, const int j, const int *kbuf, const int nbuf,
@@ -320,6 +328,8 @@ class PairCHIMESKokkos : public PairCHIMES
   int max_2mers, max_3mers, max_4mers;
   int size_2mers, size_3mers, size_4mers;
   int size_3mers_4b;          // 3-mers that are also within the 4-body cutoffs
+  int max_3mers_4b = 1;       // capacity of that list when it is built alone
+  int seed4b_cap = 0;         // capacity the 4-body seed build is bounded by
 
   KK_FLOAT maxcut_3b_padded, maxcut_4b_padded, mb_skin;
   KK_FLOAT maxcut_2b_padded_sq, maxcut_3b_padded_sq, maxcut_4b_padded_sq;
