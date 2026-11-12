@@ -293,9 +293,18 @@ void PairCHIMESKokkos<DeviceType>::build_mb_neighlists()
   if (d_neighborlist_4mers.extent(0) < max_4mers)
     LAMMPS_NS::MemKK::realloc_kokkos(d_neighborlist_4mers,"chimes:neighborlist_4mers",max_4mers);
 
+  // The team 3-body kernel enumerates its own triplets and pairs, and the
+  // 4-body seed list is then built per owner, so in that mode no 2-mer or
+  // 3-mer list is built (unless the per-step triplet count check wants the
+  // full lists to compare against).  The seed list itself is only needed by
+  // the 4-mer list build, which the 4-body team kernel does not use.
+  const bool team_mode = team3b_usable(true) && (chimes_calculatorKK.poly_orders[1] > 0);
+  const bool seeds_only = team_mode && (team3b_check != 1);
+  const bool need_seeds = (chimes_calculatorKK.poly_orders[2] > 0) && (!t4_on || team4b_debug);
+
   // try building 2-body list, resize if necessary
 
-  int resize = 1;
+  int resize = !seeds_only;
   while (resize) {
     resize = 0;
 
@@ -312,23 +321,12 @@ void PairCHIMESKokkos<DeviceType>::build_mb_neighlists()
   // try building 3-body list, resize if necessary.  The same pass appends the
   // 4-body candidate sub-list, so no separate compaction is needed.
 
-  // The team 3-body kernel enumerates its own triplets, so with it active only
-  // the 4-body seed sublist is built (unless the per-step triplet count check
-  // wants the full list to compare against).
-  bool seeds_only = false;
-
   if (chimes_calculatorKK.poly_orders[1] > 0 || chimes_calculatorKK.poly_orders[2] > 0) {
     // Both cluster builds filter their inner loop on "is this neighbor inside my
     // cutoff", which depends only on the pair; precompute it once per (atom,
     // neighbor) so neither build repeats it per cluster.
     build_neigh_masks();
-
-    seeds_only = team3b_usable() && (team3b_check != 1) && (chimes_calculatorKK.poly_orders[1] > 0);
   }
-
-  // The 4-body seed list only feeds ComputeNeigh4Body; the 4-body team kernel
-  // finds its quadruplets from the neighbor masks, so it needs no seeds.
-  const bool need_seeds = (chimes_calculatorKK.poly_orders[2] > 0) && (!t4_on || team4b_debug);
 
   if (seeds_only && need_seeds) {
     // Same 4-body candidates as the full build below: a 3-mer whose three
@@ -345,8 +343,8 @@ void PairCHIMESKokkos<DeviceType>::build_mb_neighlists()
 
       Kokkos::deep_copy(d_size_3mers_4b,0);
 
-      typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESComputeNeigh3Body4B> policy_neigh(0,size_2mers);
-      Kokkos::parallel_for("ComputeNeigh3Body4B",policy_neigh,*this);
+      Kokkos::TeamPolicy<DeviceType,TagPairCHIMESComputeNeigh3Body4B> policy_seed(inum, 64, 1);
+      Kokkos::parallel_for("ComputeNeigh3Body4B",policy_seed,*this);
 
       auto h_size_3mers_4b = Kokkos::create_mirror_view_and_copy(LMPHostType(),d_size_3mers_4b);
       size_3mers_4b = h_size_3mers_4b();
@@ -628,25 +626,53 @@ void PairCHIMESKokkos<DeviceType>::flush_3mers(const int i, const int j,
 /* ---------------------------------------------------------------------- */
 
 /* ----------------------------------------------------------------------
-   The 4-body seed sublist of ComputeNeigh3Body, built on its own: for the
+   The 4-body seed sublist of ComputeNeigh3Body, built on its own: for each
    2-mer (i,j), every third atom k that ComputeNeigh3Body would accept as a
    3-mer AND whose three distances are inside the padded 4-body maximum.  The
    4-body maximum does not exceed the 3-body one, so r_ij is tested against it
    up front and k is drawn from the 4-body mask (r_ik inside it) instead of the
-   3-body one; every remaining test is ComputeNeigh3Body's, so the set is the
-   same.
+   3-body one; every remaining test is neigh_2B_item's or ComputeNeigh3Body's,
+   so the set is the same.
 ------------------------------------------------------------------------- */
 
 template<class DeviceType>
 KOKKOS_INLINE_FUNCTION
-void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESComputeNeigh3Body4B, const int& ii) const
+void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESComputeNeigh3Body4B,
+                                               const team3b_member &team) const
 {
-  const int i = d_neighborlist_2mers(ii,0);
-  const int j = d_neighborlist_2mers(ii,1);
+  // One team per owned atom; its 2-mer partners j are found in its own
+  // neighbor list rather than in the 2-mer list, which the team 3-body path
+  // does not build.  The 4-body mask bit is the build's r_ij test.
+  const int i = d_ilist[team.league_rank()];
+  const int jnum = d_numneigh[i];
+  const uint64_t *const mask4_i = &d_mask4[(size_t) i * mask_words];
 
+  Kokkos::parallel_for(Kokkos::TeamThreadRange(team, jnum), [&](const int jj) {
+    if (!((mask4_i[jj >> 6] >> (jj & 63)) & 1)) return;
+    const int j = d_neighbors(i,jj) & NEIGHMASK;
+    if ((j == i) || (tag[j] <= tag[i])) return;
+    seed_4b_item(i, j);
+  });
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+KOKKOS_INLINE_FUNCTION
+void PairCHIMESKokkos<DeviceType>::seed_4b_item(const int i, const int j) const
+{
   const KK_FLOAT skin = mb_skin;
 
+  // neigh_2B_item: (i,j) must be a 2-mer
   const KK_FLOAT distsq_ij = get_distsq(i,j);
+  if (distsq_ij >= maxcut_2b_padded_sq) return;
+  {
+    const int pair_idx = chimes_calculatorKK.c_atom_int_pair_map(
+        d_chimes_type[type[i]-1]*chimes_calculatorKK.natmtyps + d_chimes_type[type[j]-1]);
+    const KK_FLOAT cutoff_ij = chimes_calculatorKK.c_chimes_2b_cutoff(pair_idx,1) + mb_skin;
+    if (distsq_ij >= cutoff_ij*cutoff_ij) return;
+  }
+
   if (distsq_ij >= maxcut_3b_padded_sq) return;
   if (distsq_ij >= maxcut_4b_padded_sq) return;
 
@@ -2338,8 +2364,14 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   ev += ev_tmp;
   ev_tmp = EV_FLOAT();
 
-  //Compute2Body
-  {
+  //Compute2Body, unless the team 3-body kernel evaluates it alongside
+  t3_do2b = 0;
+  if constexpr (!host_flag)
+    t3_do2b = (chimes_calculatorKK.poly_orders[1] > 0) && team3b_usable() ? 1 : 0;
+
+  if (t3_do2b) {
+    ev_tmp = EV_FLOAT();
+  } else {
     if (evflag) {
       if (neighflag == HALF) {
         typename Kokkos::RangePolicy<DeviceType,TagPairCHIMESCompute2Body<HALF,1> > policy_2body(0,size_2mers);
@@ -3001,17 +3033,67 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
 
   // ---- 1. slots: neighbors in the 3-body mask with a larger tag ----
 
+  // The same pass evaluates i's 2-body pairs when this kernel owns the
+  // 2-body term (t3_do2b): the pairs neigh_2B_item would list for i, each
+  // through Compute2Body's code.  j's share goes to f directly, i's to s_Fi.
+  if (rank == 0)
+    for (int n = 0; n < 10; n++) s_Fi[n] = 0.0;
+
+  KK_FLOAT fi0 = 0.0, fi1 = 0.0, fi2 = 0.0, ei = 0.0;
+  KK_FLOAT vi[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
   int ns = 0;
   for (int jbase = 0; jbase < jnum; jbase += T) {
     const int jj = jbase + rank;
     int ok = 0, tj = 0;
 
     if (jj < jnum) {
-      if ((mask_i[jj >> 6] >> (jj & 63)) & 1) {
-        const int j = d_neighbors(i,jj) & NEIGHMASK;
-        if (tag[j] > itag) {
-          ok = 1;
-          tj = d_chimes_type[type[j]-1];
+      const int j = d_neighbors(i,jj) & NEIGHMASK;
+      const bool in3 = (mask_i[jj >> 6] >> (jj & 63)) & 1;
+
+      if ((in3 || t3_do2b) && (j != i) && (tag[j] > itag)) {
+        tj = d_chimes_type[type[j]-1];
+        ok = in3;
+
+        if (t3_do2b) {
+          // neigh_2B_item's tests, then the Compute2Body kernel body.
+          const KK_FLOAT distsq_ij = get_distsq(i,j);
+          const int pair_idx = chimes_calculatorKK.c_atom_int_pair_map(ti*nt + tj);
+          const KK_FLOAT cutoff_ij = chimes_calculatorKK.c_chimes_2b_cutoff(pair_idx,1) + mb_skin;
+
+          if ((distsq_ij < maxcut_2b_padded_sq) && (distsq_ij < cutoff_ij*cutoff_ij)) {
+            KK_FLOAT dr[3];
+            const KK_FLOAT dist = get_dist(i,j,&dr[0]);
+
+            int typ_idxs_2b[2];
+            typ_idxs_2b[0] = ti;
+            typ_idxs_2b[1] = tj;
+
+            KK_FLOAT energy = 0.0;
+            KK_FLOAT force_2b[2*CHDIM];
+            for (int idx = 0; idx < 3; idx++) {
+              force_2b[idx] = 0.0;
+              force_2b[CHDIM+idx] = 0.0;
+            }
+            KK_FLOAT stensor[6];
+            for (int n = 0; n < 6; n++) stensor[n] = 0.0;
+
+            chimes_calculatorKK.compute_2B(dist, dr, typ_idxs_2b, force_2b, stensor, energy);
+
+            fi0 += force_2b[0];
+            fi1 += force_2b[1];
+            fi2 += force_2b[2];
+            a_f(j,0) += force_2b[CHDIM+0];
+            a_f(j,1) += force_2b[CHDIM+1];
+            a_f(j,2) += force_2b[CHDIM+2];
+
+            if (EVFLAG) {
+              int atmidxlst[6][2];
+              atmidxlst[0][0] = i;
+              atmidxlst[0][1] = j;
+              ev_tally_mb<NEIGHFLAG>(2, 1, atmidxlst, energy, stensor, ev);
+            }
+          }
         }
       }
     }
@@ -3027,12 +3109,25 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     ns += nadd;
   }
 
-  if (ns == 0) return;
+  if (ns > 0) {
+    if (rank == 0) Kokkos::atomic_max(&d_t3_cnt(par,1), ns);
+    if ((ns > cap) && (rank == 0)) d_t3_over(Kokkos::atomic_fetch_add(&d_t3_cnt(par,0), 1)) = i;
+  }
 
-  if (rank == 0) Kokkos::atomic_max(&d_t3_cnt(par,1), ns);
-
-  if (ns > cap) {
-    if (rank == 0) d_t3_over(Kokkos::atomic_fetch_add(&d_t3_cnt(par,0), 1)) = i;
+  if ((ns == 0) || (ns > cap)) {
+    // No 3-body work here (or it is the overflow pass's): only i's 2-body
+    // force remains.
+    if (t3_do2b) {
+      Kokkos::atomic_add(&s_Fi[0], fi0);
+      Kokkos::atomic_add(&s_Fi[1], fi1);
+      Kokkos::atomic_add(&s_Fi[2], fi2);
+      team.team_barrier();
+      if (rank == 0) {
+        a_f(i,0) += s_Fi[0];
+        a_f(i,1) += s_Fi[1];
+        a_f(i,2) += s_Fi[2];
+      }
+    }
     return;
   }
 
@@ -3141,9 +3236,6 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     s_tab[4*et+3] = morse;
     s_tabi[et] = (tripidx >= 0) ? type_idx : -1;
   });
-
-  if (rank == 0)
-    for (int n = 0; n < 10; n++) s_Fi[n] = 0.0;
 
   team.team_barrier();
 
@@ -3254,9 +3346,6 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
 
   // Consecutive triplets mostly share a (type_j, type_k) block, so a wave's
   // lanes mostly read the same cube.  No barrier until the force flush.
-  KK_FLOAT fi0 = 0.0, fi1 = 0.0, fi2 = 0.0, ei = 0.0;
-  KK_FLOAT vi[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-
   const int wave = rank >> 6;
   const int lane = rank & 63;
   const int nwave_team = (T + 63) >> 6;
@@ -3641,7 +3730,7 @@ void PairCHIMESKokkos<DeviceType>::eval_3body_global(const int i, const int j, c
 #endif
 
 template<class DeviceType>
-bool PairCHIMESKokkos<DeviceType>::team3b_usable() const
+bool PairCHIMESKokkos<DeviceType>::team3b_usable(const bool before_masks) const
 {
   if (host_flag || !team3b_mode) return false;
 
@@ -3654,7 +3743,10 @@ bool PairCHIMESKokkos<DeviceType>::team3b_usable() const
   if ((ff.dense3_dim < 2) || (ff.dense3_dim > ff.poly_orders[1] + 1) || (ff.dense3_dim > 9))
     return false;
   if (ff.natmtyps > 255) return false;
-  if (!masks_3b || (mask_words <= 0)) return false;
+
+  // The masks are built for any model with a 3-body term, before the cluster
+  // builds; the list build asks before building them.
+  if (!before_masks && (!masks_3b || (mask_words <= 0))) return false;
 
   // The per-team scratch must hold the pair-type tables and at least one slot
   // (team3b_launch_order lowers the slot capacity to what fits).

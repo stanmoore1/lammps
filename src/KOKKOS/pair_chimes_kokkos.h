@@ -203,7 +203,12 @@ class PairCHIMESKokkos : public PairCHIMES
   void operator()(TagPairCHIMESComputeNeigh3Body, const int&) const;
 
   KOKKOS_INLINE_FUNCTION
-  void operator()(TagPairCHIMESComputeNeigh3Body4B, const int&) const;
+  void operator()(TagPairCHIMESComputeNeigh3Body4B,
+                  const typename Kokkos::TeamPolicy<DeviceType>::member_type &team) const;
+
+  // The 3-mers seeded by the 2-mer candidate (i,j) that are 4-body seeds.
+  KOKKOS_INLINE_FUNCTION
+  void seed_4b_item(const int i, const int j) const;
 
   KOKKOS_INLINE_FUNCTION
   void flush_3mers(const int i, const int j, const int *kbuf, const int nbuf,
@@ -342,7 +347,7 @@ class PairCHIMESKokkos : public PairCHIMES
   KOKKOS_INLINE_FUNCTION
   static int team3b_flag_scan(const team3b_member &team, int *s_wsum, const int flag, int &total);
 
-  bool team3b_usable() const;
+  bool team3b_usable(bool before_masks = false) const;
   size_t team3b_shmem(int cap, int eatom, int vatom) const;
   template<int NEIGHFLAG, int EVFLAG> void team3b_launch(EV_FLOAT &ev);
   template<int NEIGHFLAG, int EVFLAG, int ORDER> void team3b_launch_order(EV_FLOAT &ev);
@@ -531,6 +536,7 @@ class PairCHIMESKokkos : public PairCHIMES
   int team3b_cap = 0;           // neighbor slots held in team scratch, 0 = adaptive
   int team3b_check = 0;         // count triplets and compare with size_3mers
   int t3_cap = 0, t3_nwave = 0, t3_eatom = 0, t3_vatom = 0, t3_parity = 0;
+  int t3_do2b = 0;              // the team kernel also evaluates the 2-body term
   bool t3_clean[2];
   typename AT::t_int_1d d_t3_over;              // owners that did not fit
   typename AT::t_int_scalar d_t3_ntrip;
