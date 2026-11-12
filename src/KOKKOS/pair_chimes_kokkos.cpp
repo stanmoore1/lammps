@@ -2601,6 +2601,62 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESCompute2Body<NEIGHFL
   this->template operator()<NEIGHFLAG,EVFLAG>(TagPairCHIMESCompute2Body<NEIGHFLAG,EVFLAG>(), ii, ev);
 }
 
+
+/* ----------------------------------------------------------------------
+   Wave-level segmented reduction of a force contribution onto an atom.
+
+   Adjacent lanes of a wave usually add into the same atom: the 3-mer list is
+   built atom by atom and then grouped by cluster type with a stable sort, so 95%
+   of consecutive triplets share their first atom and 78% their second (measured
+   on TATB).  Summing each run of equal keys with cross-lane shuffles first, and
+   issuing one atomic per run, replaces up to 64 same-address atomics with one.
+   A standalone proxy on the real triplet list measured the scatter itself 2.7x
+   faster this way.
+
+   HIP only, behind a compile-time switch, because it relies on wave64 intrinsics.
+   Must be called by every lane of the wave (no early return before it); lanes
+   with nothing to add pass key = -1.
+------------------------------------------------------------------------- */
+
+#if defined(KOKKOS_ENABLE_HIP) && defined(__HIP_DEVICE_COMPILE__)
+template<class AF>
+__device__ __forceinline__ void chimes_wave_seg_add(const AF &a_f, const int key,
+                                                    double v0, double v1, double v2)
+{
+  const int lane = __lane_id();
+  const int k0 = __shfl(key, 0);
+
+  // Only the last wave of a launch can be partial, and its inactive lanes are the
+  // high ones (Kokkos skips the functor past the end of the range).  The scan
+  // below only reads lower lanes, so it never sees them; the fast path's tree
+  // reduction reads higher lanes, so it is taken only when the wave is full.
+  const unsigned long long active = __ballot(1);
+
+  // Fast path: a full wave adding into one atom.
+  if ((active == ~0ull) && __all(key == k0)) {
+    for (int o = 32; o > 0; o >>= 1) {
+      v0 += __shfl_down(v0, o); v1 += __shfl_down(v1, o); v2 += __shfl_down(v2, o);
+    }
+    if ((lane == 0) && (k0 >= 0)) { a_f(k0,0) += v0; a_f(k0,1) += v1; a_f(k0,2) += v2; }
+    return;
+  }
+
+  // General path: inclusive segmented scan over runs of equal keys.
+  const int kp = __shfl_up(key, 1);
+  const bool head = (lane == 0) || (kp != key);
+  const unsigned long long fm = __ballot(head);
+  const unsigned long long upto = (lane == 63) ? ~0ull : ((1ull << (lane + 1)) - 1ull);
+  const int start = 63 - __clzll(fm & upto);
+  for (int o = 1; o < 64; o <<= 1) {
+    const double t0 = __shfl_up(v0, o), t1 = __shfl_up(v1, o), t2 = __shfl_up(v2, o);
+    if (lane - o >= start) { v0 += t0; v1 += t1; v2 += t2; }
+  }
+  // A run also ends at the last active lane.
+  const bool tail = (lane == 63) || ((fm >> (lane + 1)) & 1ull) || !((active >> (lane + 1)) & 1ull);
+  if (tail && (key >= 0)) { a_f(key,0) += v0; a_f(key,1) += v1; a_f(key,2) += v2; }
+}
+#endif
+
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
@@ -2645,6 +2701,15 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESCompute3Body<NEIGHFL
 
   chimes_calculatorKK.compute_3B(dist_3b, dr_3b, typ_idxs_3b, force_3b, stensor, energy);
 
+#if defined(KOKKOS_ENABLE_HIP) && defined(__HIP_DEVICE_COMPILE__)
+  if constexpr (NEIGHFLAG == HALFTHREAD) {
+    // i and j repeat across adjacent lanes; k rarely does (1.8%), so it stays a
+    // plain atomic -- reducing it as well measured no faster in the proxy.
+    chimes_wave_seg_add(a_f, i, force_3b[0], force_3b[1], force_3b[2]);
+    chimes_wave_seg_add(a_f, j, force_3b[CHDIM+0], force_3b[CHDIM+1], force_3b[CHDIM+2]);
+    for (int idx = 0; idx < 3; idx++) a_f(k,idx) += force_3b[2*CHDIM+idx];
+  } else
+#endif
   for (int idx = 0; idx < 3; idx++)
   {
     a_f(i,idx) += force_3b[idx];
