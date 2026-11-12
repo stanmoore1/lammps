@@ -190,7 +190,8 @@ class PairCHIMESKokkos : public PairCHIMES
   // Threaded cluster build and the threaded counting sort that groups the
   // result by cluster type.
 
-  void host_build_mb_neighlists();
+  int host_build_mb_neighlists(int ilo, int n);
+  int host_chunk_atoms() const;
   void host_build_chunk(const int chunk) const;
   void host_concat_chunk(const int chunk) const;
 
@@ -204,7 +205,7 @@ class PairCHIMESKokkos : public PairCHIMES
   void host_sort_scatter(const int chunk) const;
 
   template<int NEIGHFLAG>
-  void host_launch(EV_FLOAT &ev);
+  void host_launch(EV_FLOAT &ev, bool do2b, bool domb);
 
   template<int NEIGHFLAG>
   void host_2body_chunk(const int chunk, EV_FLOAT &ev) const;
@@ -487,6 +488,13 @@ class PairCHIMESKokkos : public PairCHIMES
   // plus the (block, key) offset table the threaded counting sort walks.
 
   int host_nchunk_build, host_nchunk_sort;
+
+  // The owned atoms (ilist positions host_ilo on) the cluster lists hold.
+  // Lists of all owned atoms are kept between reneighborings (host_lists_all);
+  // past the chunk size, the lists are built and evaluated a chunk at a time
+  // on every step.  host_rate is the list memory per atom of the last build.
+  int host_ilo = 0, host_n = 0, host_lists_all = 0;
+  double host_rate = 0.0;
 
   MBContext mb_ctx;
 

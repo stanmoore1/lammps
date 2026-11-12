@@ -209,7 +209,7 @@ the :doc:`thermo <thermo>` output.
 .. versionadded:: TBD
 
 The *chunksize* keyword limits the memory used by the *chimesFF/kk*
-style on GPUs; the *chimesFF* style accepts and ignores it.  Where the
+style; the *chimesFF* style accepts and ignores it.  Where the
 *chimesFF/kk* style does not use its fastest algorithms for the 3- and
 4-body terms (see below), it stores lists of the pairs, triplets, and
 quadruplets of atoms it evaluates.  These take tens of kilobytes per
@@ -217,8 +217,12 @@ atom, so the lists are built and evaluated for a chunk of at most *N* of
 the atoms owned by a processor at a time.  With the default,
 *chunksize auto*, the size of a chunk is chosen so that its lists take
 at most about 8 GB of GPU memory, or a quarter of the GPU memory that is
-free at the first step if that is less.  A smaller chunk size uses less
-memory for these lists but can be slower.  The chunk size only changes the order in which the forces are summed, so results
+free at the first step if that is less, and at most about 16 GB of
+memory when running on the host.  A smaller chunk size uses less memory
+for these lists but can be slower.  On the host, lists for all owned
+atoms are kept from one neighbor list build to the next; once they are
+split into chunks, they are rebuilt on every step instead.  The chunk
+size only changes the order in which the forces are summed, so results
 for different chunk sizes agree to within round-off.
 
 ----------
@@ -258,8 +262,9 @@ defaults on GPUs are a full neighbor list and newton off.  It picks its
 algorithms for the 3- and 4-body terms automatically.  On GPUs, the
 fastest of them need no lists of triplets and quadruplets; they are not
 available for all parameter files, nor for periodic boxes that are not
-wider than the largest 3- or 4-body cutoff.  The other algorithms use
-the cluster lists described for the *chunksize* keyword.
+wider than the largest 3- or 4-body cutoff.  The other algorithms, and all
+of them on the host, use the cluster lists described for the
+*chunksize* keyword.
 
 ----------
 

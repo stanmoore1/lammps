@@ -320,7 +320,9 @@ template<class DeviceType>
 void PairCHIMESKokkos<DeviceType>::build_mb_neighlists()
 {
   if constexpr (host_flag) {
-    host_build_mb_neighlists();
+    setup_neighlist_ptrs();
+    if (host_build_mb_neighlists(0, nl_inum))
+      error->one(FLERR, "KOKKOS ChIMES: the cluster lists of all owned atoms do not fit at once");
     return;
   }
 
@@ -1760,9 +1762,9 @@ void PairCHIMESKokkos<DeviceType>::setup_neighlist_ptrs()
 template<class DeviceType>
 void PairCHIMESKokkos<DeviceType>::host_build_chunk(const int chunk) const
 {
-  const int sz = (nl_inum + host_nchunk_build - 1) / host_nchunk_build;
-  const int lo = chunk * sz;
-  const int hi = MIN(lo + sz, nl_inum);
+  const int sz = (host_n + host_nchunk_build - 1) / host_nchunk_build;
+  const int lo = host_ilo + chunk * sz;
+  const int hi = MIN(lo + sz, host_ilo + host_n);
 
   auto &out3 = const_cast<std::vector<int> &>(host_out3[chunk]);
   auto &out4 = const_cast<std::vector<int> &>(host_out4[chunk]);
@@ -1927,26 +1929,30 @@ void PairCHIMESKokkos<DeviceType>::host_sort_mers(std::vector<int> &mers, int nm
 }
 
 /* ----------------------------------------------------------------------
-   Threaded replacement for PairCHIMES::build_mb_neighlists on the host.
+   Threaded replacement for PairCHIMES::build_mb_neighlists on the host, for
+   the owned atoms at ilist positions ilo to ilo+n-1.  Returns 0, or a
+   smaller number of atoms to build instead if the lists would exceed 32-bit
+   indices.  Expects setup_neighlist_ptrs() to have been called.
 ------------------------------------------------------------------------- */
 
 template<class DeviceType>
-void PairCHIMESKokkos<DeviceType>::host_build_mb_neighlists()
+int PairCHIMESKokkos<DeviceType>::host_build_mb_neighlists(const int ilo, const int n)
 {
   // Host-only; see host_launch.
   if constexpr (!host_flag) {
-    return;
+    (void) ilo; (void) n;
+    return 0;
   } else {
 
-  if ((chimes_calculator->poly_orders[1] == 0) && (chimes_calculator->poly_orders[2] == 0)) return;
-
-  setup_neighlist_ptrs();
+  if ((chimes_calculator->poly_orders[1] == 0) && (chimes_calculator->poly_orders[2] == 0)) return 0;
 
   mb_ctx = mb_context();
 
   const int nthreads = lmp->kokkos->nthreads;
 
-  host_nchunk_build = MAX(MIN(nthreads * 16, (nl_inum + 7) / 8), 1);
+  host_ilo = ilo;
+  host_n = n;
+  host_nchunk_build = MAX(MIN(nthreads * 16, (n + 7) / 8), 1);
 
   if ((int) host_out3.size() < host_nchunk_build) {
     host_out3.resize(host_nchunk_build);
@@ -1976,6 +1982,25 @@ void PairCHIMESKokkos<DeviceType>::host_build_mb_neighlists()
   const size_t n3 = host_out3_off[host_nchunk_build];
   const size_t n4 = host_out4_off[host_nchunk_build];
 
+  // The clusters are counted and indexed with 32-bit integers.
+  const size_t nmax = MAX(n3 / 3, n4 / 4);
+  if (nmax > (size_t) CHIMES_LIST_MAX) {
+    if (n <= 1)
+      error->one(FLERR, "KOKKOS ChIMES: the clusters of a single atom exceed the size limit "
+                 "of the cluster lists");
+    const int m = MAX(1, MIN(n - 1, (int) (0.75 * (double) CHIMES_LIST_MAX / (double) nmax * n)));
+    if (chunksize > 0) {
+      chunk_cap = m;
+      if (!(chunk_logged & 2))
+        error->warning(FLERR, "Pair style chimesFF/kk: the clusters of {} owned atoms exceed the "
+                       "size limit of the cluster lists; using chunks of at most {} atoms", n, m);
+      chunk_logged |= 2;
+    } else {
+      chunk_cap = m;
+    }
+    return m;
+  }
+
   neighborlist_3mers.resize(n3);
   neighborlist_4mers.resize(n4);
 
@@ -1988,7 +2013,36 @@ void PairCHIMESKokkos<DeviceType>::host_build_mb_neighlists()
   if (mb_ctx.do_3b) host_sort_mers<3>(neighborlist_3mers, n_3mers, mer_type_3b);
 
   if (mb_ctx.do_4b) host_sort_mers<4>(neighborlist_4mers, n_4mers, mer_type_4b);
+
+  // Memory per atom: the list, the per-block build buffers, the sort's copy
+  // and keys, and the cluster types.
+  host_rate = (44.0 * n_3mers + 56.0 * n_4mers) / MAX(n, 1);
+
+  return 0;
   }   // if constexpr (host_flag)
+}
+
+/* ----------------------------------------------------------------------
+   Owned atoms per chunk of the host cluster lists.  Past this the lists are
+   built and evaluated a chunk at a time, on every step, instead of once per
+   reneighboring for all owned atoms.  With chunksize auto, the chunk keeps
+   the lists within chunk_budget bytes, from the list memory per atom of the
+   last build.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+int PairCHIMESKokkos<DeviceType>::host_chunk_atoms() const
+{
+  if ((chimes_calculator->poly_orders[1] == 0) && (chimes_calculator->poly_orders[2] == 0))
+    return MAXSMALLINT;
+
+  int n;
+  if (chunksize > 0) n = chunksize;
+  else if (host_rate > 0.0) n = (int) MAX(1.0, MIN((double) MAXSMALLINT, 0.75 * chunk_budget / host_rate));
+  else n = CHIMES_CHUNK_FIRST;
+  if (chunk_cap > 0) n = MIN(n, chunk_cap);
+
+  return MAX(n, 1);
 }
 
 /* ----------------------------------------------------------------------
@@ -2575,7 +2629,7 @@ void PairCHIMESKokkos<DeviceType>::host_4body_chunk(const int chunk, EV_FLOAT &e
 
 template<class DeviceType>
 template<int NEIGHFLAG>
-void PairCHIMESKokkos<DeviceType>::host_launch(EV_FLOAT &ev)
+void PairCHIMESKokkos<DeviceType>::host_launch(EV_FLOAT &ev, const bool do2b, const bool domb)
 {
   // The cluster functors below call the batched chimesFF evaluators, which are
   // host code: they are not marked KOKKOS_INLINE_FUNCTION and could not be, as
@@ -2586,7 +2640,7 @@ void PairCHIMESKokkos<DeviceType>::host_launch(EV_FLOAT &ev)
   // find a device operator() for the functor.  So the guard has to be here too,
   // where it stops the functor templates being instantiated at all.
   if constexpr (!host_flag) {
-    (void) ev;
+    (void) ev; (void) do2b; (void) domb;
     return;
   } else {
 
@@ -2594,10 +2648,14 @@ void PairCHIMESKokkos<DeviceType>::host_launch(EV_FLOAT &ev)
 
   using policy_t = Kokkos::RangePolicy<DeviceType, Kokkos::Schedule<Kokkos::Dynamic>>;
 
-  PairCHIMESHostClusterFunctor<DeviceType,2,NEIGHFLAG> fn2(this);
-  Kokkos::parallel_reduce("CHIMESHost2Body",
-      policy_t(0,host_nchunk_2b), fn2, ev_tmp);
-  ev += ev_tmp;
+  if (do2b) {
+    PairCHIMESHostClusterFunctor<DeviceType,2,NEIGHFLAG> fn2(this);
+    Kokkos::parallel_reduce("CHIMESHost2Body",
+        policy_t(0,host_nchunk_2b), fn2, ev_tmp);
+    ev += ev_tmp;
+  }
+
+  if (!domb) return;
 
   if (chimes_calculator->poly_orders[1] > 0) {
     PairCHIMESHostClusterFunctor<DeviceType,3,NEIGHFLAG> fn3(this);
@@ -2651,7 +2709,23 @@ void PairCHIMESKokkos<DeviceType>::compute_host(int eflag_in, int vflag_in)
 
   setup_neighlist_ptrs();
 
-  if (neighbor->ago == 0) host_build_mb_neighlists();
+  // The cluster lists of all owned atoms are built at reneighboring and kept;
+  // past the chunk size (see host_chunk_atoms()) they are built and evaluated
+  // a chunk at a time instead, on every step.  The memory a chunk may take
+  // with chunksize auto: 16 GiB (CHIMES_CHUNK_BYTES overrides it, for testing).
+  if (chunk_budget <= 0.0) {
+    chunk_budget = 16.0 * 1024.0 * 1024.0 * 1024.0;
+    if (const char *s = getenv("CHIMES_CHUNK_BYTES")) chunk_budget = MAX(atof(s), 1.0);
+  }
+
+  bool whole = (host_chunk_atoms() >= nl_inum);
+
+  if (whole && ((neighbor->ago == 0) || !host_lists_all)) {
+    host_lists_all = 0;
+    if (host_build_mb_neighlists(0, nl_inum)) whole = false;
+    else host_lists_all = 1;
+  }
+  if (!whole) host_lists_all = 0;
 
   need_dup = lmp->kokkos->need_dup<DeviceType>();
 
@@ -2674,10 +2748,49 @@ void PairCHIMESKokkos<DeviceType>::compute_host(int eflag_in, int vflag_in)
 
   EV_FLOAT ev;
 
-  if (neighflag == HALF)
-    host_launch<HALF>(ev);
-  else
-    host_launch<HALFTHREAD>(ev);
+  if (whole) {
+    if (neighflag == HALF)
+      host_launch<HALF>(ev, true, true);
+    else
+      host_launch<HALFTHREAD>(ev, true, true);
+  } else {
+    // The 1- and 2-body terms for all owned atoms, then the clusters chunk by
+    // chunk, in equal chunks of at most host_chunk_atoms().
+    if (neighflag == HALF)
+      host_launch<HALF>(ev, true, false);
+    else
+      host_launch<HALFTHREAD>(ev, true, false);
+
+    int nchunk = 0, nmax = 0;
+
+    for (int lo = 0; lo < nl_inum;) {
+      const int left = nl_inum - lo;
+      int n = MIN(host_chunk_atoms(), left);
+      if (n < left) {
+        const bigint k = ((bigint) left + n - 1) / n;
+        n = (int) (((bigint) left + k - 1) / k);
+      }
+      while (const int m = host_build_mb_neighlists(lo, n)) n = m;
+
+      host_setup_chunks();
+
+      if (neighflag == HALF)
+        host_launch<HALF>(ev, false, true);
+      else
+        host_launch<HALFTHREAD>(ev, false, true);
+
+      lo += n;
+      nchunk++;
+      nmax = MAX(nmax, n);
+    }
+
+    if ((nchunk > 1) && !(chunk_logged & 1)) {
+      if (comm->me == 0)
+        utils::logmesg(lmp, "ChIMES/kk: evaluating the cluster lists in {} chunks of up to {} "
+                       "owned atoms\n", nchunk, nmax);
+      chunk_logged |= 1;
+    }
+  }
 
   if (need_dup) Kokkos::Experimental::contribute(f, dup_f);
 
