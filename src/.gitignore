@@ -704,6 +704,8 @@
 /bond_table.h
 /cg_cmm_parms.cpp
 /cg_cmm_parms.h
+/chimesFF.cpp
+/chimesFF.h
 /commgrid.cpp
 /commgrid.h
 /compute_ackland_atom.cpp
@@ -1341,6 +1343,8 @@
 /pair_cg_cmm_coul_cut.h
 /pair_cg_cmm_coul_long.cpp
 /pair_cg_cmm_coul_long.h
+/pair_chimes.cpp
+/pair_chimes.h
 /pair_cmm_common.cpp
 /pair_cmm_common.h
 /pair_cg_cmm_coul_msm.cpp

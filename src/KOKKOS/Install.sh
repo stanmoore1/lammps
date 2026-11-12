@@ -85,6 +85,8 @@ action bond_hybrid_kokkos.cpp bond_hybrid.cpp
 action bond_hybrid_kokkos.h bond_hybrid.h
 action bond_quartic_exp_kokkos.cpp bond_quartic_exp.cpp
 action bond_quartic_exp_kokkos.h bond_quartic_exp.h
+action chimesFF_kokkos.h chimesFF.h
+action chimesFF_kokkos_impl.h chimesFF.cpp
 action comm_kokkos.cpp
 action comm_kokkos.h
 action comm_tiled_kokkos.cpp
@@ -366,6 +368,9 @@ action pair_born_kokkos.cpp
 action pair_born_kokkos.h
 action pair_buck_kokkos.cpp
 action pair_buck_kokkos.h
+action pair_chimes_kokkos.cpp pair_chimes.cpp
+action pair_chimes_kokkos.h pair_chimes.h
+action pair_chimes_team4b_kokkos_impl.h pair_chimes.cpp
 action pair_colloid_kokkos.cpp pair_colloid.cpp
 action pair_colloid_kokkos.h pair_colloid.h
 action pair_buck_mdf_kokkos.cpp pair_buck_mdf.cpp
