@@ -589,6 +589,7 @@ class PairCHIMESKokkos : public PairCHIMES
   bool t3_clean[2];
   typename AT::t_int_1d d_t3_over;              // owners that did not fit
   typename AT::t_int_scalar d_t3_ntrip;
+  Kokkos::View<double*,DeviceType> d_t3_epart;  // per-owner energy, energy-only steps
 
   // Per-step counters, double buffered by step parity so that no launch is
   // needed to clear them: [parity][0] owners that did not fit, [parity][1]

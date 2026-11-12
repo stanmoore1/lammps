@@ -3451,12 +3451,39 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     a_f(j,1) += force_2b[CHDIM+1];
     a_f(j,2) += force_2b[CHDIM+2];
 
-    if (EVFLAG) {
+    if (EVFLAG == 2) {
+      ev.evdwl += energy;
+    } else if (EVFLAG) {
       int atmidxlst[6][2];
       atmidxlst[0][0] = i;
       atmidxlst[0][1] = j;
       ev_tally_mb<NEIGHFLAG>(2, 1, atmidxlst, energy, stensor, ev);
     }
+  };
+
+  // Global-energy-only steps (EVFLAG == 2, the usual thermo step: the virial
+  // comes from fdotr, no per-atom tallies) do not use a Kokkos reduction,
+  // whose EV_FLOAT accumulators and the per-atom tally code spill this
+  // kernel.  Each wave sums its threads' energy into s_Fi[3+wave] (unused
+  // without per-atom tallies) before a barrier; after it, rank 0 stores the
+  // team's sum in d_t3_epart, which the host side sums in a fixed order.
+  auto wave_energy = [&]() {
+#if defined(LMP_CHIMES_AMD_WAVE64)
+    KK_FLOAT e = ev.evdwl;
+    for (int d = 32; d >= 1; d >>= 1) e += __shfl_down(e, d, 64);
+    if ((rank & 63) == 0) s_Fi[3 + (rank >> 6)] = e;
+#else
+    Kokkos::atomic_add(&s_Fi[3], ev.evdwl);
+#endif
+  };
+  auto store_energy = [&]() {
+#if defined(LMP_CHIMES_AMD_WAVE64)
+    KK_FLOAT e = 0.0;
+    for (int w = 0; w < t3_nwave; w++) e += s_Fi[3+w];
+    d_t3_epart(ii) = e;
+#else
+    d_t3_epart(ii) = s_Fi[3];
+#endif
   };
 
 #if defined(LMP_CHIMES_AMD_WAVE64)
@@ -3538,12 +3565,16 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
       Kokkos::atomic_add(&s_Fi[0], fi0);
       Kokkos::atomic_add(&s_Fi[1], fi1);
       Kokkos::atomic_add(&s_Fi[2], fi2);
+      if (EVFLAG == 2) wave_energy();
       team.team_barrier();
       if (rank == 0) {
         a_f(i,0) += s_Fi[0];
         a_f(i,1) += s_Fi[1];
         a_f(i,2) += s_Fi[2];
+        if (EVFLAG == 2) store_energy();
       }
+    } else if ((EVFLAG == 2) && (rank == 0)) {
+      d_t3_epart(ii) = 0.0;
     }
     return;
   }
@@ -3608,8 +3639,8 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     s_F[3*pos+0] = 0.0;
     s_F[3*pos+1] = 0.0;
     s_F[3*pos+2] = 0.0;
-    if (EVFLAG && t3_eatom) s_E[pos] = 0.0;
-    if (EVFLAG && t3_vatom)
+    if ((EVFLAG == 1) && t3_eatom) s_E[pos] = 0.0;
+    if ((EVFLAG == 1) && t3_vatom)
       for (int n = 0; n < 6; n++) s_V[6*pos+n] = 0.0;
     s_idx[pos] = j;
     s_tag[pos] = tag[j];
@@ -3806,7 +3837,9 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     Kokkos::atomic_add(&s_F[3*sb+1], force_3b[2*CHDIM+1]);
     Kokkos::atomic_add(&s_F[3*sb+2], force_3b[2*CHDIM+2]);
 
-    if (EVFLAG) {
+    if (EVFLAG == 2) {
+      ev.evdwl += energy;
+    } else if (EVFLAG) {
       // ev_tally_mb(3, 3, ...), with the per-atom shares of j and k
       // gathered per slot and i's per thread.
       if (eflag_global) ev.evdwl += energy;
@@ -4038,13 +4071,17 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
   Kokkos::atomic_add(&s_Fi[0], fi0);
   Kokkos::atomic_add(&s_Fi[1], fi1);
   Kokkos::atomic_add(&s_Fi[2], fi2);
-  if (EVFLAG) {
+  if (EVFLAG == 2) {
+    wave_energy();
+  } else if (EVFLAG) {
     if (eflag_atom) Kokkos::atomic_add(&s_Fi[3], ei);
     if (vflag_atom)
       for (int n = 0; n < 6; n++) Kokkos::atomic_add(&s_Fi[4+n], vi[n]);
   }
 
   team.team_barrier();
+
+  if ((EVFLAG == 2) && (rank == 0)) store_energy();
 
   Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ns + 1), [&](const int s) {
     const KK_FLOAT *const F = (s < ns) ? &s_F[3*s] : s_Fi;
@@ -4056,7 +4093,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
       a_f(j,2) += F[2];
     }
 
-    if (EVFLAG) {
+    if (EVFLAG == 1) {
       if (eflag_atom || vflag_atom) {
         auto v_eatom = ScatterViewHelper<NeedDup_v<NEIGHFLAG,DeviceType>,decltype(dup_eatom),decltype(ndup_eatom)>::get(dup_eatom,ndup_eatom);
         auto a_eatom = v_eatom.template access<AtomicDup_v<NEIGHFLAG,DeviceType>>();
@@ -4383,12 +4420,30 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
 
     const size_t shmem = team3b_shmem(t3_cap, t3_eatom, t3_vatom);
 
-    Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER>,Team3BBounds>
-        policy(inum, tsize, 1);
-    policy.set_scratch_size(0, Kokkos::PerTeam(shmem));
+    // Global energy only (the virial from fdotr, no per-atom tallies): the
+    // EVFLAG == 2 kernel, one partial energy per owner, summed here.
+    const bool eonly = EVFLAG && !eflag_atom && !vflag_either && (t3_nwave <= 7);
 
-    if constexpr (EVFLAG) Kokkos::parallel_reduce("Team3Body", policy, *this, ev_out);
-    else Kokkos::parallel_for("Team3Body", policy, *this);
+    if (eonly) {
+      if ((int) d_t3_epart.extent(0) < inum)
+        LAMMPS_NS::MemKK::realloc_kokkos(d_t3_epart, "pair:t3_epart", inum);
+      Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam3B<NEIGHFLAG,2,ORDER>,Team3BBounds>
+          policy(inum, tsize, 1);
+      policy.set_scratch_size(0, Kokkos::PerTeam(shmem));
+      Kokkos::parallel_for("Team3Body", policy, *this);
+      const auto l_epart = d_t3_epart;
+      double esum = 0.0;
+      Kokkos::parallel_reduce("Team3BodyEnergy", Kokkos::RangePolicy<DeviceType>(0, inum),
+                              KOKKOS_LAMBDA(const int n, double &e) { e += l_epart(n); }, esum);
+      ev_out.evdwl += esum;
+    } else {
+      Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER>,Team3BBounds>
+          policy(inum, tsize, 1);
+      policy.set_scratch_size(0, Kokkos::PerTeam(shmem));
+
+      if constexpr (EVFLAG) Kokkos::parallel_reduce("Team3Body", policy, *this, ev_out);
+      else Kokkos::parallel_for("Team3Body", policy, *this);
+    }
 
     if (may_overflow) {
       Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam3BOverflow<NEIGHFLAG,EVFLAG>>
