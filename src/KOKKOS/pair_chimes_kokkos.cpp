@@ -323,7 +323,11 @@ void PairCHIMESKokkos<DeviceType>::build_mb_neighlists()
     seeds_only = team3b_usable() && (team3b_check != 1) && (chimes_calculatorKK.poly_orders[1] > 0);
   }
 
-  if (seeds_only && (chimes_calculatorKK.poly_orders[2] > 0)) {
+  // The 4-body seed list only feeds ComputeNeigh4Body; the 4-body team kernel
+  // finds its quadruplets from the neighbor masks, so it needs no seeds.
+  const bool need_seeds = (chimes_calculatorKK.poly_orders[2] > 0) && (!t4_on || team4b_debug);
+
+  if (seeds_only && need_seeds) {
     // Same 4-body candidates as the full build below: a 3-mer whose three
     // distances are inside the 4-body maximum.  Since that maximum does not
     // exceed the 3-body one, ij and ik can be prefiltered against it (the ik
