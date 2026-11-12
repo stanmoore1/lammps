@@ -59,6 +59,7 @@ namespace LAMMPS_NS {
 
 static constexpr int T4_SCAP = 64;    // slots per owner: one 64-bit adjacency word each
 static constexpr int T4_UMAX = 3;     // most quadruplets per queued unit (2-bit count)
+static constexpr int T4_UMAX0 = 2;    // the same, tier 0 (see team4b_owner)
 static constexpr int T4_ESTR = 10;    // doubles per entry: (T,T') x 3, fc, fcd, 1/r, A
 static constexpr int T4_NMI = 16;     // shared integer counters
 static constexpr int T4_NDIRECT = 240 * 256;    // Direct kernel threads
@@ -653,8 +654,12 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
   // Queue entries are units: a seed (a,b), a fourth-atom type and up to ug of
   // its fourth atoms l, packed a | b<<6 | (g-1)<<12 | l_0<<14 | l_1<<20 | l_2<<26.
   // The seed-hoisted evaluation shares the seed part across a unit's quads; the
-  // flat one takes one quadruplet per entry.
-  const int ug = t4_hoist ? t4_unit : 1;
+  // flat one takes one quadruplet per entry.  Tier 0 takes fewer quadruplets
+  // per unit (UM): each one's sums stay live through the force tail of the
+  // others, and for tier 0's owners the registers that frees are worth more
+  // than the seed parts shared.
+  constexpr int UM = (TIER == 0) ? T4_UMAX0 : T4_UMAX;
+  const int ug = t4_hoist ? MIN(t4_unit, UM) : 1;
 
   for (int cb0 = 0; cb0 < nc; ) {
     const int cand = cb0 + tr;
@@ -800,8 +805,8 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
       // Entries of the six pairs in compute_4B's order ij, ik, il, jk, jl, kl;
       // il, jl and kl per quadruplet of the unit.
       const int ep3 = pair_entry(sa, sb);
-      int scq[T4_UMAX], ep4q[T4_UMAX], ep5q[T4_UMAX];
-      for (int j = 0; j < T4_UMAX; j++) {
+      int scq[UM], ep4q[UM], ep5q[UM];
+      for (int j = 0; j < UM; j++) {
         const int sc = (j < g) ? (int) ((en >> (14 + 6 * j)) & 63u) : (int) ((en >> 14) & 63u);
         scq[j] = sc;
         ep4q[j] = pair_entry(sa, sc);
@@ -813,8 +818,8 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
       const KK_FLOAT *const b3 = ent + ep3 * ES;
 
       // poly and its six pair derivatives per quadruplet of the unit
-      KK_FLOAT Eq[T4_UMAX], Fq[T4_UMAX][6];
-      for (int j = 0; j < T4_UMAX; j++) {
+      KK_FLOAT Eq[UM], Fq[UM][6];
+      for (int j = 0; j < UM; j++) {
         Eq[j] = 0.0;
         for (int p = 0; p < 6; p++) Fq[j][p] = 0.0;
       }
@@ -832,8 +837,8 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
         const char *const pA = (const char *) b0;
         const char *const pB = (const char *) b1;
         const char *const pAB = (const char *) b3;
-        const char *pC[T4_UMAX], *pAC[T4_UMAX], *pBC[T4_UMAX];
-        for (int j = 0; j < T4_UMAX; j++) {
+        const char *pC[UM], *pAC[UM], *pBC[UM];
+        for (int j = 0; j < UM; j++) {
           pC[j] = (const char *) (ent + scq[j] * ES);
           pAC[j] = (const char *) (ent + ep4q[j] * ES);
           pBC[j] = (const char *) (ent + ep5q[j] * ES);
@@ -869,8 +874,8 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
             seed_read(e2.off_a, ts[1], ds[1]);
 
             const unsigned int wl = hd.off_a;
-            KK_FLOAT tl[T4_UMAX][3], dl[T4_UMAX][3];
-            for (int j = 0; j < T4_UMAX; j++) {
+            KK_FLOAT tl[UM][3], dl[UM][3];
+            for (int j = 0; j < UM; j++) {
               for (int p = 0; p < 3; p++) tl[j][p] = dl[j][p] = 0.0;
               if ((j > 0) && (j >= g)) continue;
               const KK_FLOAT *const q2 = (const KK_FLOAT *) (pC[j] + (wl & 255u));
@@ -896,7 +901,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
               Sjk += ce[m] * t01 * d3;
             }
 
-            for (int j = 0; j < T4_UMAX; j++) {
+            for (int j = 0; j < UM; j++) {
               if ((j > 0) && (j >= g)) continue;
               const KK_FLOAT t45 = tl[j][1] * tl[j][2];
               const KK_FLOAT L = tl[j][0] * t45;
@@ -918,7 +923,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
 #if defined(LMP_CHIMES_AMD_WAVE64)
         // combine the unit's lanes; every lane ends with the full sums
         for (int o = 1; o < nl; o <<= 1)
-          for (int j = 0; j < T4_UMAX; j++) {
+          for (int j = 0; j < UM; j++) {
             if ((j > 0) && (j >= g)) continue;
             Eq[j] += __shfl_xor(Eq[j], o, 64);
             for (int p = 0; p < 6; p++) Fq[j][p] += __shfl_xor(Fq[j][p], o, 64);
@@ -985,7 +990,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
       }
 
       // compute_4B from here on, per quadruplet of the unit.
-      for (int j = 0; j < T4_UMAX; j++) {
+      for (int j = 0; j < UM; j++) {
         if ((j >= g) || ((j & (nl - 1)) != sub)) continue;
 
         const int sc = scq[j];
