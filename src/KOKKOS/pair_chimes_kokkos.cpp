@@ -2004,7 +2004,7 @@ void PairCHIMESKokkos<DeviceType>::host_2body_chunk(const int chunk, EV_FLOAT &e
 
     double energy = 0.0;
 
-    chimes_calculator->compute_1B(atype[i] - 1, energy);
+    chimes_calculator->compute_1B(ichem, energy);
 
     if (evflag) {
       const int alist[1] = {i};
@@ -2847,7 +2847,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESCompute1Body<NEIGHFL
   KK_FLOAT stensor[6];
   for (int n = 0; n < 6; n++) stensor[n] = 0.0;
 
-  chimes_calculatorKK.compute_1B(type[i]-1, energy);
+  chimes_calculatorKK.compute_1B(d_chimes_type[type[i]-1], energy);
 
   int atmidxlst[6][2];
   atmidxlst[0][0] = i;

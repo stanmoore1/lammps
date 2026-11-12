@@ -681,8 +681,9 @@ void PairCHIMES::compute(int eflag, int vflag)
     jlist = firstneigh[i];    // Neighborlist for atom i
     jnum = numneigh[i];       // Number of neighbors of atom i
 
-    // Type (index) of the current atom... subtract 1 to account for chimesFF
-    // vs LAMMPS numbering convention
+    // ChIMES type of the current atom: its element's position in the
+    // parameter file, which need not match the LAMMPS atom type (see
+    // set_chimes_type)
 
     typ_idxs_2b[0] = chimes_type[type[i] - 1];
 
@@ -690,7 +691,7 @@ void PairCHIMES::compute(int eflag, int vflag)
 
     energy = 0.0;
 
-    chimes_calculator->compute_1B(type[i] - 1, energy);
+    chimes_calculator->compute_1B(typ_idxs_2b[0], energy);
 
     atmlist[0] = i;
 
