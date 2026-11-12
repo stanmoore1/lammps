@@ -167,20 +167,13 @@ void PairCHIMESKokkos<DeviceType>::coeff(int narg, char **arg)
   // run are still usable there.
 
   if constexpr (!host_flag) {
-    if (chimes_calculatorKK.poly_orders[0]+1 > MAX_2B_POLY)
-      lmp->error->all(FLERR,"Exceeded maximum poly order for 2-body interactions, "
-                      "increase value of MAX_2B_POLY in src/KOKKOS/chimesFF_kokkos.h "
-                      "and recompile");
+    const std::vector<int> &order = chimes_calculatorKK.poly_orders;
 
-    if (chimes_calculatorKK.poly_orders[1]+1 > MAX_3B_POLY)
-      lmp->error->all(FLERR,"Exceeded maximum poly order for 3-body interactions, "
-                      "increase value of MAX_3B_POLY in src/KOKKOS/chimesFF_kokkos.h "
-                      "and recompile");
-
-    if (chimes_calculatorKK.poly_orders[2]+1 > MAX_4B_POLY)
-      lmp->error->all(FLERR,"Exceeded maximum poly order for 4-body interactions, "
-                      "increase value of MAX_4B_POLY in src/KOKKOS/chimesFF_kokkos.h "
-                      "and recompile");
+    if ((order[0]+1 > MAX_2B_POLY) || (order[1]+1 > MAX_3B_POLY) || (order[2]+1 > MAX_4B_POLY))
+      error->all(FLERR,"Pair style chimesFF/kk supports polynomial orders up to {} (2-body), "
+                 "{} (3-body), and {} (4-body), but ChIMES parameter file {} has orders {}, {}, "
+                 "and {}; use pair style chimesFF for this parameter file", MAX_2B_POLY-1,
+                 MAX_3B_POLY-1, MAX_4B_POLY-1, arg[2], order[0], order[1], order[2]);
   }
 
   // chimes_type
