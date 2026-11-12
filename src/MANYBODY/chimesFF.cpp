@@ -211,6 +211,21 @@ string chimesFF::get_next_line(istream &str)
 
 void chimesFF::read_parameters(string paramfile)
 {
+  // A second parameter file replaces the first one.  Most of the tables below
+  // are filled by appending to them, so start again from a new calculator,
+  // keeping only the settings that are made before a file is read.
+
+  if (natmtyps > 0) {
+    chimesFF fresh;
+
+    fresh.rank = rank;
+    fresh.echo = echo;
+    fresh.close_pairs = close_pairs;
+    fresh.mono_max_growth = mono_max_growth;
+
+    chimesFF::operator=(fresh);
+  }
+
   // Open the parameter file, run sanity checks
 
   ifstream param_file;

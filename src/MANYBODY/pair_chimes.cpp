@@ -1123,21 +1123,24 @@ void PairCHIMES::set_chimes_type()
 {
   if (!atom->mass) error->all(FLERR, "Pair style chimesFF requires per-type masses");
 
+  // Built from scratch: a repeated pair_coeff command calls this again, and
+  // the masses may have changed since.
+
+  chimes_type.assign(atom->ntypes, -1);
+
   for (int i = 1; i <= atom->ntypes; i++)    // Lammps indexing starts at 1
   {
-    int nmatches = 0;
-
     for (int j = 0; j < chimes_calculator->natmtyps; j++)    // ChIMES indexing starts at 0
     {
-      if (abs(atom->mass[i] - chimes_calculator->masses[j]) <
+      if (fabs(atom->mass[i] - chimes_calculator->masses[j]) <
           1e-3)    // Masses should match to at least 3 decimal places
       {
-        chimes_type.push_back(j);
-        nmatches++;
+        chimes_type[i - 1] = j;
+        break;
       }
     }
 
-    if (nmatches == 0) {
+    if (chimes_type[i - 1] < 0) {
       std::string elements;
 
       for (int j = 0; j < chimes_calculator->natmtyps; j++)
