@@ -57,8 +57,14 @@ class chimesFFError : public std::runtime_error {
 // resolver that references clone symbols it cannot see -- while Clang requires
 // it on the declaration, before the first use.  So the definition macro
 // expands for both and the declaration macro expands only for Clang.
+//
+// A HIP or CUDA compile parses this file a second time for the GPU, where
+// the x86 host macros are still defined but the architecture string is not
+// understood (one warning per marked function).  Nothing here runs on the
+// GPU, so the device pass simply drops the attribute; the host pass keeps it.
 
 #if defined(__x86_64__) && defined(__gnu_linux__) && !defined(__AVX2__) &&        \
+    !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__) &&                \
     ((defined(__GNUC__) && !defined(__clang__)) ||                                \
      (defined(__clang__) && (__clang_major__ >= 18)))
 #define CHIMES_VECTOR_CLONES __attribute__((target_clones("arch=x86-64-v3", "default")))
