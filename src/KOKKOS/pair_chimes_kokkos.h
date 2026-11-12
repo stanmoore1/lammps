@@ -68,6 +68,11 @@ class PairCHIMESKokkos : public PairCHIMES
 
   struct TagPairCHIMESComputeNeigh4Body{};
 
+  // The 3-mers and the 4-body seed list with pair style chimesFF's cluster
+  // selection, for the models and boxes where the builds above would select
+  // other clusters (see check_cluster_rules()).
+  struct TagPairCHIMESComputeNeighExact{};
+
   // Mark, for each owned atom, which entries of its neighbor list are inside the
   // 4-body cutoff.  The fourth-atom loop in ComputeNeigh4Body tests exactly that
   // before anything else, and the test depends only on the pair (i,l) -- so every
@@ -221,6 +226,10 @@ class PairCHIMESKokkos : public PairCHIMES
 
   KOKKOS_INLINE_FUNCTION
   void operator() (TagPairCHIMESComputeNeigh4Body,const int& ii) const;
+
+  KOKKOS_INLINE_FUNCTION
+  void operator() (TagPairCHIMESComputeNeighExact,
+                   const typename Kokkos::TeamPolicy<DeviceType>::member_type &team) const;
 
   KOKKOS_INLINE_FUNCTION
   void operator() (TagPairCHIMESBuildMasks,const int& ii) const;
@@ -494,6 +503,17 @@ class PairCHIMESKokkos : public PairCHIMES
   int okey_mode = 1;            // CHIMES_OKEY: 0 = order atoms by their raw IDs
   int okey_valid = 0, okey_built = 0;
   void order_keys();
+
+  // Cluster selection (see check_cluster_rules()).  okey_ok: the model's
+  // energies do not depend on the order of a cluster's atoms, so the ownership
+  // keys may reorder them.  mb_exact_model: the cutoffs of the model are not
+  // nested as the 2-mer-seeded builds need.  mb_exact: this step builds the
+  // clusters with chimesFF's selection (the model, or a box small enough for a
+  // cluster to hold two images of one atom), and the team kernels stand aside.
+  int okey_ok = 1;
+  int mb_exact_model = 0, mb_exact = 0, mb_rules_logged = 0;
+  void check_cluster_rules();
+  bool mb_images_in_cutoff(double &cut, double &width) const;
 
   typedef Kokkos::DualView<KK_FLOAT**, DeviceType> tdual_fparams;
   tdual_fparams k_cutsq, k_scale;

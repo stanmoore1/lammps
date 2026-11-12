@@ -749,6 +749,12 @@ class chimesFFKokkos : public chimesFF
 
   void build_grouped_tables();
 
+  // Model checks behind PairCHIMESKokkos's choice of cluster build and atom
+  // order (see the definitions).  Each returns "" if the model passes, else a
+  // description of the first cluster type that does not.
+  std::string cutoff_nesting_issue() const;
+  std::string order_dependence_issue() const;
+
  private:
 
   // Tools for compute functions

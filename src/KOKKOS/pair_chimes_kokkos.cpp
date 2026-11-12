@@ -33,6 +33,7 @@
 #include "math_const.h"
 #include "math_special.h"
 #include "memory_kokkos.h"
+#include "domain.h"
 #include "error.h"
 #include "pair_chimes_kokkos.h"
 #include "group.h"
@@ -42,6 +43,7 @@
 //#include <iostream>
 //#include <sstream>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 
 using namespace LAMMPS_NS;
@@ -209,6 +211,63 @@ void PairCHIMESKokkos<DeviceType>::coeff(int narg, char **arg)
 
   // Tables of the owner-team 4-body kernel; it is only used if they validate.
   if constexpr (!host_flag) chimes_calculatorKK.build_team4b_tables();
+
+  if constexpr (!host_flag) check_cluster_rules();
+}
+
+/* ----------------------------------------------------------------------
+   Which clusters the device kernels evaluate, and from which atom.
+
+   Pair style chimesFF, for an owned atom i, takes every j with tag[j] >=
+   tag[i] (an image of i included), k with tag[k] >= tag[j] and l with tag[l]
+   >= tag[k] whose pairs are all inside the largest 3-body (4-body) cutoff,
+   and leaves the cutoffs of the cluster's type to compute_3B (compute_4B).
+   The 2-mer-seeded builds and the team kernels reach the same clusters only
+   when
+     - the cutoffs of every cluster type are nested inside those of the pair
+       or triplet it is grown from (chimesFFKokkos::cutoff_nesting_issue), and
+     - no cluster can hold two periodic images of one atom (they take j with
+       tag[j] > tag[i] only), see mb_images_in_cutoff().
+   Otherwise the step uses TagPairCHIMESComputeNeighExact and the flat
+   kernels.  Separately, the ownership keys order a cluster's atoms
+   differently from chimesFF's atom IDs, which changes the energy of models
+   whose terms are not symmetric (chimesFFKokkos::order_dependence_issue);
+   those use the atom IDs.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+void PairCHIMESKokkos<DeviceType>::check_cluster_rules()
+{
+  mb_exact_model = chimes_calculatorKK.cutoff_nesting_issue().empty() ? 0 : 1;
+  okey_ok = chimes_calculatorKK.order_dependence_issue().empty() ? 1 : 0;
+  mb_rules_logged = 0;
+}
+
+/* ----------------------------------------------------------------------
+   Can a many-body cluster hold two periodic images of one atom?  They are a
+   lattice vector apart, and no lattice vector is shorter than the smallest
+   distance between opposite faces of the periodic box, so not if the largest
+   many-body cutoff is below that distance.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+bool PairCHIMESKokkos<DeviceType>::mb_images_in_cutoff(double &cut, double &width) const
+{
+  cut = 0.0;
+  if (chimes_calculatorKK.poly_orders[1] > 0) cut = MAX(cut, maxcut_3b);
+  if (chimes_calculatorKK.poly_orders[2] > 0) cut = MAX(cut, maxcut_4b);
+
+  const double *h_inv = domain->h_inv;
+  width = std::numeric_limits<double>::max();
+  if (domain->xperiodic)
+    width = MIN(width, 1.0 / sqrt(h_inv[0]*h_inv[0] + h_inv[5]*h_inv[5] + h_inv[4]*h_inv[4]));
+  if (domain->yperiodic)
+    width = MIN(width, 1.0 / sqrt(h_inv[1]*h_inv[1] + h_inv[3]*h_inv[3]));
+  if (domain->zperiodic && (domain->dimension == 3))
+    width = MIN(width, 1.0 / fabs(h_inv[2]));
+
+  // image distances are rounded, so a cutoff within rounding of the width counts
+  return (cut > 0.0) && (cut * (1.0 + 1.0e-12) > width);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -258,11 +317,22 @@ void PairCHIMESKokkos<DeviceType>::build_mb_neighlists()
     return;
   }
 
+  // The neighbor list reaches the 2-body cutoffs (plus the skin) only.  A
+  // larger 4-body than 3-body maximum is fine: those models fail the nesting
+  // check and use chimesFF's selection (see check_cluster_rules).
   if (maxcut_3b > maxcut_2b)
     error->all(FLERR,"KOKKOS ChIMES assumes 2-body cutoffs >= 3-body cutoffs");
 
-  if (maxcut_4b > maxcut_3b)
-    error->all(FLERR,"KOKKOS ChIMES assumes 3-body cutoffs >= 4-body cutoffs");
+  if ((comm->me == 0) && !(mb_rules_logged & 1)) {
+    if (mb_exact_model)
+      utils::logmesg(lmp, "ChIMES/kk: {}; selecting clusters as pair style chimesFF does, "
+                     "without the faster cluster kernels\n",
+                     chimes_calculatorKK.cutoff_nesting_issue());
+    if (okey_mode && !okey_ok)
+      utils::logmesg(lmp, "ChIMES/kk: {}; ordering the atoms of each cluster by atom ID, "
+                     "as pair style chimesFF does\n", chimes_calculatorKK.order_dependence_issue());
+  }
+  mb_rules_logged |= 1;
 
   // The many-body (2/3/4-mer) lists are rebuilt from the LAMMPS half list on
   // every step, using the exact cutoffs, so no skin padding is needed here.
@@ -334,7 +404,41 @@ void PairCHIMESKokkos<DeviceType>::build_mb_neighlists()
     build_neigh_masks();
   }
 
-  if (seeds_only && need_seeds) {
+  if (mb_exact && ((chimes_calculatorKK.poly_orders[1] > 0) || (chimes_calculatorKK.poly_orders[2] > 0))) {
+    // chimesFF's selection: 3-mers and 4-body seeds in one pass.  The 3-mer
+    // list may be the shorter one now, so both are sized by their own count.
+    resize = 1;
+    while (resize) {
+      resize = 0;
+
+      if (d_neighborlist_3mers_4b.extent(0) < (size_t) max_3mers_4b)
+        LAMMPS_NS::MemKK::realloc_kokkos(d_neighborlist_3mers_4b,"chimes:neighborlist_3mers_4b",max_3mers_4b);
+      seed4b_cap = max_3mers_4b;
+
+      Kokkos::deep_copy(d_size_3mers,0);
+      Kokkos::deep_copy(d_size_3mers_4b,0);
+
+      Kokkos::TeamPolicy<DeviceType,TagPairCHIMESComputeNeighExact> policy_exact(inum, 64, 1);
+      Kokkos::parallel_for("ComputeNeighExact",policy_exact,*this);
+
+      auto h_size_3mers = Kokkos::create_mirror_view_and_copy(LMPHostType(),d_size_3mers);
+      auto h_size_3mers_4b = Kokkos::create_mirror_view_and_copy(LMPHostType(),d_size_3mers_4b);
+      size_3mers = h_size_3mers();
+      size_3mers_4b = h_size_3mers_4b();
+
+      if (size_3mers > max_3mers) {
+        max_3mers = MAX(max_3mers+MAX(1,max_3mers*0.1),size_3mers);
+        LAMMPS_NS::MemKK::realloc_kokkos(d_neighborlist_3mers,"chimes:neighborlist_3mers",max_3mers);
+        resize = 1;
+      }
+      if (size_3mers_4b > max_3mers_4b) {
+        max_3mers_4b = MAX(max_3mers_4b+MAX(1,max_3mers_4b*0.1),size_3mers_4b);
+        resize = 1;
+      }
+    }
+
+    sort_mers_by_type<3>(size_3mers);
+  } else if (seeds_only && need_seeds) {
     // Same 4-body candidates as the full build below: a 3-mer whose three
     // distances are inside the 4-body maximum.  Since that maximum does not
     // exceed the 3-body one, ij and ik can be prefiltered against it (the ik
@@ -896,6 +1000,101 @@ void PairCHIMESKokkos<DeviceType>::build_neigh_masks()
   Kokkos::parallel_for("BuildNeighMasks",
       Kokkos::RangePolicy<DeviceType,TagPairCHIMESBuildMasks>(0,inum), *this);
 }
+
+/* ----------------------------------------------------------------------
+   The 3-mers and 4-body seeds of one owned atom i with chimesFF's selection
+   (PairCHIMES::mb_clusters_for_atom): every j with tag[j] >= tag[i] (j may be
+   an image of i) and k with tag[k] >= tag[j], all three pairs inside the
+   3-body maximum.  (i,j,k) is a 3-mer if ComputeNeigh3Body's per-type tests,
+   which are compute_3B's, accept it, and a 4-body seed if its three pairs are
+   inside the 4-body maximum, whatever its type: ComputeNeigh4Body then tests
+   the quadruplet's own cutoffs, as compute_4B does.  j and k come from both
+   masks, since either maximum may be the larger.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+KOKKOS_INLINE_FUNCTION
+void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESComputeNeighExact,
+    const typename Kokkos::TeamPolicy<DeviceType>::member_type &team) const
+{
+  const int i = d_ilist[team.league_rank()];
+  const int jnum = d_numneigh[i];
+  const uint64_t *const mask3_i = &d_mask3[(size_t) i * mask_words];
+  const uint64_t *const mask4_i = masks_4b ? &d_mask4[(size_t) i * mask_words] : mask3_i;
+  const int nword = (jnum + 63) >> 6;
+  const bool do3 = (chimes_calculatorKK.d_poly_orders[1] > 0);
+  const KK_FLOAT mbsq = MAX(maxcut_3b_padded_sq, maxcut_4b_padded_sq);
+
+  Kokkos::parallel_for(Kokkos::TeamThreadRange(team, jnum), [&](const int jj) {
+    if (!(((mask3_i[jj >> 6] | mask4_i[jj >> 6]) >> (jj & 63)) & 1)) return;
+    const int j = d_neighbors(i,jj) & NEIGHMASK;
+    if (j == i) return;
+    const tagint itag = tag[i];
+    const tagint jtag = tag[j];
+    if (jtag < itag) return;
+
+    const KK_FLOAT skin = mb_skin;
+    const int natmtyps = chimes_calculatorKK.natmtyps;
+    const auto &d_atom_int_trip_map = chimes_calculatorKK.c_atom_int_trip_map;
+    const auto &d_pair_int_trip_map = chimes_calculatorKK.c_pair_int_trip_map;
+    const auto &d_chimes_3b_cutoff = chimes_calculatorKK.c_chimes_3b_cutoff;
+    const int tij = (d_chimes_type[type[i]-1]*natmtyps + d_chimes_type[type[j]-1])*natmtyps;
+
+    const KK_FLOAT distsq_ij = get_distsq(i,j);
+    const bool ij4 = masks_4b && (distsq_ij < maxcut_4b_padded_sq);
+
+    constexpr int BUF = 64;
+    int kbuf[BUF], kbuf_4b[BUF];
+    int nbuf = 0, nbuf_4b = 0;
+
+    for (int w = 0; w < nword; w++) {
+      uint64_t m = mask3_i[w] | mask4_i[w];
+
+      if (w == nword - 1) {
+        const int rem = jnum - (w << 6);
+        if (rem < 64) m &= ((uint64_t) 1 << rem) - 1;
+      }
+
+      while (m) {
+        const int kk = (w << 6) + __builtin_ctzll(m);
+        m &= m - 1;
+
+        const int k = d_neighbors(i,kk) & NEIGHMASK;
+        if ((k == i) || (k == j)) continue;
+        if (tag[k] < jtag) continue;
+
+        const KK_FLOAT distsq_jk = get_distsq(j,k);
+        if (distsq_jk >= mbsq) continue;
+        const KK_FLOAT distsq_ik = get_distsq(i,k);
+
+        if (ij4 && (distsq_ik < maxcut_4b_padded_sq) && (distsq_jk < maxcut_4b_padded_sq))
+          kbuf_4b[nbuf_4b++] = k;
+
+        // (the per-type cutoffs imply the 3-body maximum)
+        const int type_idx = tij + d_chimes_type[type[k]-1];
+        const int tripidx = do3 ? d_atom_int_trip_map[type_idx] : -1;
+        if (tripidx >= 0) {
+          const KK_FLOAT cutoff_0 = d_chimes_3b_cutoff(tripidx,d_pair_int_trip_map(type_idx,0),1) + skin;
+          const KK_FLOAT cutoff_1 = d_chimes_3b_cutoff(tripidx,d_pair_int_trip_map(type_idx,1),1) + skin;
+          const KK_FLOAT cutoff_2 = d_chimes_3b_cutoff(tripidx,d_pair_int_trip_map(type_idx,2),1) + skin;
+          if ((distsq_ij < cutoff_0*cutoff_0) && (distsq_ik < cutoff_1*cutoff_1) &&
+              (distsq_jk < cutoff_2*cutoff_2))
+            kbuf[nbuf++] = k;
+        }
+
+        if ((nbuf == BUF) || (nbuf_4b == BUF)) {
+          flush_3mers(i,j,kbuf,nbuf,kbuf_4b,nbuf_4b);
+          nbuf = 0;
+          nbuf_4b = 0;
+        }
+      }
+    }
+
+    if ((nbuf > 0) || (nbuf_4b > 0)) flush_3mers(i,j,kbuf,nbuf,kbuf_4b,nbuf_4b);
+  });
+}
+
+/* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
 KOKKOS_INLINE_FUNCTION
@@ -2341,7 +2540,7 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   f = atomKK->k_f.view<DeviceType>();
   type = atomKK->k_type.view<DeviceType>();
   tag = atomKK->k_tag.view<DeviceType>();
-  if (okey_mode) order_keys();
+  if (okey_mode && okey_ok) order_keys();
 
   // Set up vars controlling if energy/pressure (virial) contributions are computed
 
@@ -2403,6 +2602,22 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
     std::cout << "Updating chimesFF neighbor lists..." << std::endl;
 
   team4b_select();
+
+  // chimesFF's cluster selection where the faster builds would differ from it
+  // (see check_cluster_rules); the team kernels stand aside for it.
+  {
+    double cut, width;
+    const bool images = mb_images_in_cutoff(cut, width);
+    mb_exact = (mb_exact_model || images) ? 1 : 0;
+    if (mb_exact) t4_on = false;
+    if (images && !(mb_rules_logged & 2)) {
+      if (comm->me == 0)
+        utils::logmesg(lmp, "ChIMES/kk: the many-body cutoff {} is not smaller than the box "
+                       "width {}, so a cluster can contain two periodic images of one atom; "
+                       "selecting clusters as pair style chimesFF does\n", cut, width);
+      mb_rules_logged |= 2;
+    }
+  }
 
   build_mb_neighlists();
 
@@ -4058,7 +4273,7 @@ void PairCHIMESKokkos<DeviceType>::eval_3body_global(const int i, const int j, c
 template<class DeviceType>
 bool PairCHIMESKokkos<DeviceType>::team3b_usable(const bool before_masks) const
 {
-  if (host_flag || !team3b_mode) return false;
+  if (host_flag || !team3b_mode || mb_exact) return false;
 
   const auto &ff = chimes_calculatorKK;
 

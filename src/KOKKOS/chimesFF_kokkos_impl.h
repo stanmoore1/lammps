@@ -3724,3 +3724,195 @@ void chimesFFKokkos<DeviceType>::build_team4b_tables()
 
   team4b_ok = true;
 }
+
+/* ----------------------------------------------------------------------
+   Do the device cluster builds find every cluster pair style chimesFF finds?
+
+   chimesFF takes every triplet (quadruplet) whose pairs are all inside the
+   largest 3-body (4-body) cutoff and lets compute_3B (compute_4B) apply the
+   cutoffs of its type.  The device builds instead grow a triplet (i,j,k) from
+   a 2-body pair (i,j) and a quadruplet (i,j,k,l) from a valid triplet
+   (i,j,k), testing those with the 2-body and 3-body cutoffs of their types,
+   so they find the same clusters only if, for every ordering of every
+   cluster type's atoms,
+     - the 3-body cutoff of the triplet's pair ij is no larger than the
+       2-body cutoff of that pair, and
+     - the quadruplet's triplet (i,j,k) has 3-body terms, and the
+       quadruplet's cutoffs on ij, ik and jk are no larger than that
+       triplet's.
+   Each ordering can occur, since the atom with the lowest ordering key is i.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+std::string chimesFFKokkos<DeviceType>::cutoff_nesting_issue() const
+{
+  const int n = natmtyps;
+  std::ostringstream os;
+
+  if (poly_orders[1] > 0)
+    for (int a = 0; a < n; a++)
+      for (int b = 0; b < n; b++)
+        for (int c = 0; c < n; c++) {
+          const int idx = (a * n + b) * n + c;
+          const int trip = atom_int_trip_map[idx];
+          if (trip < 0) continue;
+
+          const double c3 = chimes_3b_cutoff[trip][1][pair_int_trip_map[idx][0]];
+          const double c2 = chimes_2b_cutoff[atom_int_pair_map[a * n + b]][1];
+          if (c3 > c2) {
+            os << "the 3-body cutoff " << c3 << " of the " << atmtyps[a] << "-" << atmtyps[b]
+               << " pair in " << atmtyps[a] << " " << atmtyps[b] << " " << atmtyps[c]
+               << " triplets is larger than its 2-body cutoff " << c2;
+            return os.str();
+          }
+        }
+
+  if (poly_orders[2] > 0)
+    for (int a = 0; a < n; a++)
+      for (int b = 0; b < n; b++)
+        for (int c = 0; c < n; c++)
+          for (int d = 0; d < n; d++) {
+            const int idx4 = ((a * n + b) * n + c) * n + d;
+            const int quad = atom_int_quad_map[idx4];
+            if (quad < 0) continue;
+
+            const int idx3 = (a * n + b) * n + c;
+            const int trip = (poly_orders[1] > 0) ? atom_int_trip_map[idx3] : -1;
+            if (trip < 0) {
+              os << "the " << atmtyps[a] << " " << atmtyps[b] << " " << atmtyps[c] << " "
+                 << atmtyps[d] << " quadruplets have 4-body terms but the " << atmtyps[a]
+                 << " " << atmtyps[b] << " " << atmtyps[c] << " triplets have no 3-body terms";
+              return os.str();
+            }
+
+            // quadruplet pairs ij, ik, jk are its pairs 0, 1, 3 and the triplet's 0, 1, 2
+            const int q4[3] = {0, 1, 3};
+            const int pa[3] = {a, a, b};
+            const int pb[3] = {b, c, c};
+            for (int s = 0; s < 3; s++) {
+              const double c4 = chimes_4b_cutoff[quad][1][pair_int_quad_map[idx4][q4[s]]];
+              const double c3 = chimes_3b_cutoff[trip][1][pair_int_trip_map[idx3][s]];
+              if (c4 > c3) {
+                os << "the 4-body cutoff " << c4 << " of the " << atmtyps[pa[s]] << "-"
+                   << atmtyps[pb[s]] << " pair in " << atmtyps[a] << " " << atmtyps[b] << " "
+                   << atmtyps[c] << " " << atmtyps[d]
+                   << " quadruplets is larger than its 3-body cutoff " << c3 << " in "
+                   << atmtyps[a] << " " << atmtyps[b] << " " << atmtyps[c] << " triplets";
+                return os.str();
+              }
+            }
+          }
+
+  return "";
+}
+
+/* ----------------------------------------------------------------------
+   Is the energy of every cluster independent of the order of its atoms?
+
+   chimesFF orders a cluster's atoms by atom ID; the device kernels may order
+   them by another key (PairCHIMESKokkos::order_keys).  That gives the same
+   energy only if, for every cluster type and every reordering of its atoms,
+   each pair of atoms gets the same pair type, the same inner and outer
+   cutoffs, and the coefficients the same powers.  Cutoffs or coefficients
+   that differ between two pairs of the same kind in one cluster type (two
+   C-H pairs of a C C H triplet, say) make it depend on which C is first.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+std::string chimesFFKokkos<DeviceType>::order_dependence_issue() const
+{
+  const int n = natmtyps;
+
+  for (int a = 0; a < n; a++)
+    for (int b = 0; b < n; b++)
+      if (atom_int_pair_map[a * n + b] != atom_int_pair_map[b * n + a])
+        return "the " + atmtyps[a] + "-" + atmtyps[b] + " pair type depends on the order of its atoms";
+
+  for (int nb = 3; nb <= 4; nb++) {
+    if (poly_orders[nb - 2] <= 0) continue;
+
+    const vector<int> &amap = (nb == 3) ? atom_int_trip_map : atom_int_quad_map;
+    const vector<vector<int>> &pmap = (nb == 3) ? pair_int_trip_map : pair_int_quad_map;
+    const vector<vector<vector<double>>> &cut = (nb == 3) ? chimes_3b_cutoff : chimes_4b_cutoff;
+    const vector<vector<vector<int>>> &pows = (nb == 3) ? chimes_3b_powers : chimes_4b_powers;
+    const vector<vector<double>> &pars = (nb == 3) ? chimes_3b_params : chimes_4b_params;
+    const vector<int> &ncf = (nb == 3) ? ncoeffs_3b : ncoeffs_4b;
+    const std::string what = (nb == 3) ? " triplets" : " quadruplets";
+
+    // runtime pair p joins positions pa[p] < pb[p] (ij, ik, jk / ij, ik, il, jk, jl, kl)
+    int np = 0, pa[6], pb[6], pos[4][4];
+    for (int x = 0; x < nb; x++)
+      for (int y = x + 1; y < nb; y++) {
+        pa[np] = x;
+        pb[np] = y;
+        pos[x][y] = pos[y][x] = np;
+        np++;
+      }
+
+    typedef std::pair<std::array<int,6>, double> Term;
+    std::vector<Term> ref, cur;
+
+    const int ntup = (nb == 3) ? n * n * n : n * n * n * n;
+    for (int tup = 0; tup < ntup; tup++) {
+      // one ordering per cluster type: the non-decreasing one
+      int t[4], r = tup;
+      for (int x = nb - 1; x >= 0; x--) {
+        t[x] = r % n;
+        r /= n;
+      }
+      bool sorted = true;
+      for (int x = 1; x < nb; x++) sorted = sorted && (t[x - 1] <= t[x]);
+      if (!sorted) continue;
+
+      const int cl = amap[tup];
+      std::string name;
+      for (int x = 0; x < nb; x++) name += std::string(x ? " " : "") + atmtyps[t[x]];
+
+      if (cl >= 0) {
+        ref.clear();
+        for (int c = 0; c < ncf[cl]; c++) {
+          Term e;
+          e.first.fill(0);
+          for (int p = 0; p < np; p++) e.first[p] = pows[cl][c][pmap[tup][p]];
+          e.second = pars[cl][c];
+          ref.push_back(e);
+        }
+        std::sort(ref.begin(), ref.end());
+      }
+
+      // ordering s puts atom s[x] of the reference ordering at position x
+      int s[4] = {0, 1, 2, 3};
+      do {
+        int idx = 0;
+        for (int x = 0; x < nb; x++) idx = idx * n + t[s[x]];
+        if (amap[idx] != cl)
+          return "the " + name + what + " get different parameters depending on the order of their atoms";
+        if (cl < 0) continue;
+
+        // runtime pair p of this ordering is pair q[p] of the reference one
+        int q[6];
+        for (int p = 0; p < np; p++) {
+          q[p] = pos[s[pa[p]]][s[pb[p]]];
+          const int sl = pmap[idx][p], sl0 = pmap[tup][q[p]];
+          if ((cut[cl][0][sl] != cut[cl][0][sl0]) || (cut[cl][1][sl] != cut[cl][1][sl0]))
+            return "two pairs of the same kind in " + name + what + " have different cutoffs";
+        }
+
+        cur.clear();
+        for (int c = 0; c < ncf[cl]; c++) {
+          Term e;
+          e.first.fill(0);
+          for (int p = 0; p < np; p++) e.first[q[p]] = pows[cl][c][pmap[idx][p]];
+          e.second = pars[cl][c];
+          cur.push_back(e);
+        }
+        std::sort(cur.begin(), cur.end());
+        if (cur != ref)
+          return "the coefficients of " + name + what +
+            " are not symmetric under exchanging atoms of the same kind";
+      } while (std::next_permutation(s, s + nb));
+    }
+  }
+
+  return "";
+}
