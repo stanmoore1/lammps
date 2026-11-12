@@ -556,13 +556,14 @@ class chimesFFKokkos : public chimesFF
   static constexpr int T4_NTYPE = 6;       // most atom types the team kernel supports
   static constexpr int T4_NBUCKET = 64;    // ordering buckets per owner type
 
-  // One permutation-baked coefficient: its value and the six powers, two bits
-  // each in runtime pair order (ij, ik, il, jk, jl, kl from the low bits up).
-  // 16 bytes, so one record is a single 128-bit load.
+  // One permutation-baked coefficient: its value and, per pair in runtime order
+  // (ij, ik, il, jk, jl, kl), the byte offset of its power's (T,T') pair within
+  // the pair's basis entry, one byte each from the low bits up: pairs 0-3 in
+  // off_a, 4-5 in off_b.  16 bytes, so one record is a single 128-bit load.
   struct alignas(16) Team4BRec {
     KK_FLOAT c;
-    unsigned int pw;
-    unsigned int pad;
+    unsigned int off_a;
+    unsigned int off_b;
   };
 
   // Per type pair (t_a*natmtyps + t_b), 4 values: Morse lambda, 4-body inner and

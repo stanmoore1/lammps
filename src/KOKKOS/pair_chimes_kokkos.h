@@ -528,7 +528,7 @@ class PairCHIMESKokkos : public PairCHIMES
   bool t4_on = false;
   int t4_ecap[3] = {0, 0, 0};
   int t4_tsize[3] = {0, 0, 0};
-  int t4_qcap = 0, t4_split = 0, t4_nlist = 0;
+  int t4_qcap = 0, t4_split = 0, t4_nlist = 0, t4_nsdirect = 64;
   Kokkos::View<int*,DeviceType> d_t4_list;
   Kokkos::View<int*,DeviceType> d_t4_stat;
   Kokkos::View<unsigned long long*,DeviceType> d_t4_clk;

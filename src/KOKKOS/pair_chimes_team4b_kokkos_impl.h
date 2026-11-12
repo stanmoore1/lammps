@@ -476,7 +476,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
 
   const int ns = mi[T4_MI_NS];
 
-  if (ns > T4_SCAP) {
+  if (ns > t4_nsdirect) {
     // more slots than an adjacency word: the Direct kernel
     if (tr == 0) {
       const int w = Kokkos::atomic_fetch_add(&d_t4_stat(T4_ST_N3), 1);
@@ -731,47 +731,60 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
       const KK_FLOAT *const b5 = ent + ep5 * ES;
 
       // poly_4B_permuted, with each basis value read from shared memory at the
-      // coefficient's power instead of selected from a register array.  The
-      // next coefficient record is loaded one iteration ahead.
+      // coefficient's power instead of selected from a register array.  Two
+      // coefficients per iteration, so their loads overlap; the sums still run
+      // in coefficient order.
       KK_FLOAT E = 0.0, F0 = 0.0, F1 = 0.0, F2 = 0.0, F3 = 0.0, F4 = 0.0, F5 = 0.0;
+
+      const char *const e0p = (const char *) b0;
+      const char *const e1p = (const char *) b1;
+      const char *const e2p = (const char *) b2;
+      const char *const e3p = (const char *) b3;
+      const char *const e4p = (const char *) b4;
+      const char *const e5p = (const char *) b5;
+
+      auto term = [&](const KK_FLOAT coeff, const unsigned int wa, const unsigned int wb) {
+        const KK_FLOAT *const q0 = (const KK_FLOAT *) (e0p + (wa & 255u));
+        const KK_FLOAT *const q1 = (const KK_FLOAT *) (e1p + ((wa >> 8) & 255u));
+        const KK_FLOAT *const q2 = (const KK_FLOAT *) (e2p + ((wa >> 16) & 255u));
+        const KK_FLOAT *const qq3 = (const KK_FLOAT *) (e3p + (wa >> 24));
+        const KK_FLOAT *const qq4 = (const KK_FLOAT *) (e4p + (wb & 255u));
+        const KK_FLOAT *const qq5 = (const KK_FLOAT *) (e5p + ((wb >> 8) & 255u));
+
+        const KK_FLOAT t0 = q0[0], d0 = q0[1];
+        const KK_FLOAT t1 = q1[0], d1 = q1[1];
+        const KK_FLOAT t2 = q2[0], d2 = q2[1];
+        const KK_FLOAT t3 = qq3[0], d3 = qq3[1];
+        const KK_FLOAT t4 = qq4[0], d4 = qq4[1];
+        const KK_FLOAT t5 = qq5[0], d5 = qq5[1];
+
+        const KK_FLOAT t012 = t0 * t1 * t2;
+        const KK_FLOAT t34 = t3 * t4;
+        const KK_FLOAT t345 = t34 * t5;
+        const KK_FLOAT ct345 = coeff * t345;
+
+        E  += t012 * ct345;
+        F0 += d0 * t1 * t2 * ct345;
+        F1 += d1 * t0 * t2 * ct345;
+        F2 += d2 * t0 * t1 * ct345;
+        F3 += coeff * t012 * d3 * t4 * t5;
+        F4 += coeff * t012 * t3 * d4 * t5;
+        F5 += coeff * t012 * t34 * d5;
+      };
 
       const int c0 = qbeg[q3];
       const int c1 = qend[q3];
 
-      if (c0 < c1) {
-        typename CF::Team4BRec rn = cf.d_t4_rec(c0);
-        for (int cc = c0; cc < c1; cc++) {
-          const KK_FLOAT coeff = rn.c;
-          const unsigned int pw = rn.pw;
-          rn = cf.d_t4_rec((cc + 1 < c1) ? cc + 1 : cc);
-
-          const KK_FLOAT *const q0 = b0 + 2 * (int) ((pw      ) & 3u);
-          const KK_FLOAT *const q1 = b1 + 2 * (int) ((pw >>  2) & 3u);
-          const KK_FLOAT *const q2 = b2 + 2 * (int) ((pw >>  4) & 3u);
-          const KK_FLOAT *const qq3 = b3 + 2 * (int) ((pw >>  6) & 3u);
-          const KK_FLOAT *const qq4 = b4 + 2 * (int) ((pw >>  8) & 3u);
-          const KK_FLOAT *const qq5 = b5 + 2 * (int) ((pw >> 10) & 3u);
-
-          const KK_FLOAT t0 = q0[0], d0 = q0[1];
-          const KK_FLOAT t1 = q1[0], d1 = q1[1];
-          const KK_FLOAT t2 = q2[0], d2 = q2[1];
-          const KK_FLOAT t3 = qq3[0], d3 = qq3[1];
-          const KK_FLOAT t4 = qq4[0], d4 = qq4[1];
-          const KK_FLOAT t5 = qq5[0], d5 = qq5[1];
-
-          const KK_FLOAT t012 = t0 * t1 * t2;
-          const KK_FLOAT t34 = t3 * t4;
-          const KK_FLOAT t345 = t34 * t5;
-          const KK_FLOAT ct345 = coeff * t345;
-
-          E  += t012 * ct345;
-          F0 += d0 * t1 * t2 * ct345;
-          F1 += d1 * t0 * t2 * ct345;
-          F2 += d2 * t0 * t1 * ct345;
-          F3 += coeff * t012 * d3 * t4 * t5;
-          F4 += coeff * t012 * t3 * d4 * t5;
-          F5 += coeff * t012 * t34 * d5;
-        }
+      int cc = c0;
+      for (; cc + 1 < c1; cc += 2) {
+        const typename CF::Team4BRec ra = cf.d_t4_rec(cc);
+        const typename CF::Team4BRec rb = cf.d_t4_rec(cc + 1);
+        term(ra.c, ra.off_a, ra.off_b);
+        term(rb.c, rb.off_a, rb.off_b);
+      }
+      if (cc < c1) {
+        const typename CF::Team4BRec ra = cf.d_t4_rec(cc);
+        term(ra.c, ra.off_a, ra.off_b);
       }
 
       const KK_FLOAT poly = E;
@@ -1158,7 +1171,12 @@ void PairCHIMESKokkos<DeviceType>::team4b_select()
       const int avail = budget[t] - base.total - reserve;
       t4_ecap[t] = MAX(avail / (T4_ESTR * (int) sizeof(KK_FLOAT)) - 1, 2 * T4_SCAP);
     }
-    if ((e = getenv("CHIMES_T4_ECAP0"))) t4_ecap[0] = atoi(e);
+    // Test overrides: smaller tier capacities push owners to the later tiers,
+    // a smaller slot limit pushes them to the Direct kernel.
+    if ((e = getenv("CHIMES_T4_ECAP0"))) t4_ecap[0] = MIN(atoi(e), t4_ecap[0]);
+    if ((e = getenv("CHIMES_T4_ECAP1"))) t4_ecap[1] = MIN(atoi(e), t4_ecap[1]);
+    t4_nsdirect = T4_SCAP;
+    if ((e = getenv("CHIMES_T4_NSDIRECT"))) t4_nsdirect = MIN(MAX(atoi(e), 2), T4_SCAP);
     t4_ecap[2] = T4_GCAP;
     t4_split = (t4_ecap[0] + t4_ecap[1]) / 2;
 

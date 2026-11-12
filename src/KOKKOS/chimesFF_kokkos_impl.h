@@ -3272,17 +3272,19 @@ void chimesFFKokkos<DeviceType>::build_team4b_tables()
     for (int c = h_beg(t); c < h_end(t); c++) used[c] = 1;
   }
 
+  const unsigned int qbytes = 2 * sizeof(KK_FLOAT);     // one (T,T') pair
+
   for (int c = 0; c < nrec; c++) {
-    unsigned int pw = 0;
+    unsigned int off[6] = {0, 0, 0, 0, 0, 0};
     if (used[c])
       for (int p = 0; p < 6; p++) {
         const int q = h_pow(c, p);
         if ((q < 0) || (q >= T4_NB)) return;
-        pw |= ((unsigned int) q) << (2 * p);
+        off[p] = (unsigned int) q * qbytes;
       }
     h_rec(c).c = used[c] ? h_c(c) : 0.0;
-    h_rec(c).pw = pw;
-    h_rec(c).pad = 0;
+    h_rec(c).off_a = off[0] | (off[1] << 8) | (off[2] << 16) | (off[3] << 24);
+    h_rec(c).off_b = off[4] | (off[5] << 8);
   }
 
   // Per type pair: Morse lambda and cutoffs, the same doubles the flat path reads.
