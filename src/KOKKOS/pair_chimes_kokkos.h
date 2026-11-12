@@ -563,7 +563,8 @@ class PairCHIMESKokkos : public PairCHIMES
   // by team4b_select, before the cluster build.  Per tier: t4_ecap slot+pair
   // entries and t4_tsize threads per team; t4_qcap queued quadruplets.
   // d_t4_list holds three lists of t4_nlist owners (tier 1, tier 2, Direct),
-  // d_t4_stat their counters, d_t4_gent tier 2's tables in global memory.
+  // d_t4_stat their counters, d_t4_gent tier 2's tables in global memory,
+  // d_t4_epart each owner's energy on energy-only steps (index: atom).
   int team4b_mode = -1;
   int team4b_debug = 0;
   bool t4_on = false;
@@ -577,6 +578,7 @@ class PairCHIMESKokkos : public PairCHIMES
   Kokkos::View<int*,DeviceType> d_t4_stat;
   Kokkos::View<unsigned long long*,DeviceType> d_t4_clk;
   Kokkos::View<KK_FLOAT*,DeviceType> d_t4_gent;
+  Kokkos::View<KK_ACC_FLOAT*,DeviceType> d_t4_epart;
 
   // Owner-atom team 3-body path.  team3b_mode is CHIMES_TEAM3B (default 1; 0 = the
   // triplet-list path); the rest is per-launch state the kernel reads.

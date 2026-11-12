@@ -62,12 +62,13 @@ static constexpr int T4_NMI = 16;     // shared integer counters
 static constexpr int T4_NDIRECT = 240 * 256;    // Direct kernel threads
 static constexpr int T4_GCAP = T4_SCAP + T4_SCAP * (T4_SCAP - 1) / 2;   // tier 2 entries
 static constexpr int T4_TPN = 8;      // doubles per type pair, chimesFFKokkos::T4P_N
+static constexpr int T4_VV_E = 3 * T4_SCAP + 4;    // flush region: energy partials after the slot vectors
 
 enum { T4_MI_NS = 0, T4_MI_NP, T4_MI_NC, T4_MI_M, T4_MI_QN, T4_MI_NB, T4_MI_FETCH };
 enum { T4_MU_LIVE = 0, T4_MU_J };
 enum { T4_ST_N1F = 0, T4_ST_N1B, T4_ST_N2, T4_ST_N3, T4_ST_F1, T4_ST_F2, T4_ST_NQUAD,
        T4_ST_MAXNS, T4_ST_MAXNP, T4_ST_NT0, T4_ST_NU = T4_ST_NT0 + 3,
-       T4_ST_N = T4_ST_NU + 2 * T4_UMAX };
+       T4_ST_N = T4_ST_NU + 3 * T4_UMAX };
 
 // Shared-memory layout of one team, byte offsets.  Every region starts on a
 // 16-byte boundary so that a (T,T') pair is one 128-bit read.
@@ -116,6 +117,12 @@ PairCHIMEST4Layout pair_chimes_t4_layout(const int ecap, const int qcap, const i
   L.total = o;
   return L;
 }
+
+// The flush region (sr2, adjl, ge and cbase, see above) also holds one energy
+// partial per wave, for teams of up to 512 threads, after the slot vectors.
+static_assert(T4_VV_E * sizeof(KK_FLOAT) + 8 * sizeof(KK_ACC_FLOAT) <=
+              ((T4_SCAP * sizeof(KK_FLOAT) + 15) & ~15) + 2 * T4_SCAP * 8 +
+              (((T4_SCAP + 1) * 4 + 15) & ~15), "team 4-body flush region too small");
 
 // Position of the k-th (0-based) set bit of m; m must have more than k bits set.
 KOKKOS_INLINE_FUNCTION
@@ -265,7 +272,11 @@ void PairCHIMESKokkos<DeviceType>::team4b_run(const t4_member_type &team, EV_FLO
   char *const shm = (char *) team.team_shmem().get_shmem_aligned(lay.total, 16);
 
   if (TIER == 0) {
-    team4b_owner<NEIGHFLAG,EVFLAG,TIER>(team, ev, d_ilist[team.league_rank()], shm, lay);
+    const int i = d_ilist[team.league_rank()];
+    // energy-only steps: every owner's partial is written, 0 until a tier evaluates it
+    if constexpr (EVFLAG == 2)
+      if (team.team_rank() == 0) d_t4_epart(i) = 0.0;
+    team4b_owner<NEIGHFLAG,EVFLAG,TIER>(team, ev, i, shm, lay);
     return;
   }
 
@@ -1013,7 +1024,9 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
         Kokkos::atomic_add(const_cast<KK_FLOAT *>(b4 + EO_A), force_scalar[4]);
         Kokkos::atomic_add(const_cast<KK_FLOAT *>(b5 + EO_A), force_scalar[5]);
 
-        if (EVFLAG) {
+        if (EVFLAG == 2) {
+          if (cf.eflag) ev.evdwl += poly * fcut_all;
+        } else if (EVFLAG) {
           KK_FLOAT energy = 0.0;
           if (cf.eflag) energy += poly * fcut_all;
 
@@ -1089,6 +1102,21 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
     }
   }
 
+  // Energy-only steps: this owner's energy, one partial per wave after the
+  // slot vectors, summed in wave order once the barrier below has passed.
+  [[maybe_unused]] KK_ACC_FLOAT eown = 0.0;
+  if constexpr (EVFLAG == 2) {
+#if defined(LMP_CHIMES_AMD_WAVE64)
+    KK_ACC_FLOAT e = ev.evdwl;
+    for (int d = 32; d >= 1; d >>= 1) e += __shfl_down(e, d, 64);
+    if ((tr & 63) == 0) ((KK_ACC_FLOAT *) (vv + T4_VV_E))[tr >> 6] = e;
+#else
+    eown = ev.evdwl;
+    team.team_reduce(Kokkos::Sum<KK_ACC_FLOAT>(eown));
+#endif
+    ev.evdwl = 0.0;
+  }
+
   team.team_barrier();
 
   auto slot_flush = [&](const int s, KK_FLOAT &fi0, KK_FLOAT &fi1, KK_FLOAT &fi2) {
@@ -1127,6 +1155,12 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
       a_f(i,1) += fi1;
       a_f(i,2) += fi2;
       if (team4b_debug) Kokkos::atomic_add(&d_t4_stat(T4_ST_NQUAD), mi[T4_MI_NB]);
+      if constexpr (EVFLAG == 2) {
+        const KK_ACC_FLOAT *const ew = (const KK_ACC_FLOAT *) (vv + T4_VV_E);
+        KK_ACC_FLOAT e = 0.0;
+        for (int w = 0; w < (ts + 63) / 64; w++) e += ew[w];
+        d_t4_epart(i) = e;
+      }
     }
   }
 #else
@@ -1145,6 +1179,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
     a_f(i,1) += vv[3*T4_SCAP+1];
     a_f(i,2) += vv[3*T4_SCAP+2];
     if (team4b_debug) Kokkos::atomic_add(&d_t4_stat(T4_ST_NQUAD), mi[T4_MI_NB]);
+    if constexpr (EVFLAG == 2) d_t4_epart(i) = eown;
   }
 #endif
   tick(7);
@@ -1194,7 +1229,9 @@ void PairCHIMESKokkos<DeviceType>::team4b_quad(const int i, const int j, const i
     a_f(l,idx) += force_4b[3*CHDIM+idx];
   }
 
-  if (EVFLAG) {
+  if (EVFLAG == 2) {
+    Kokkos::atomic_add(&d_t4_epart(i), (KK_ACC_FLOAT) energy);
+  } else if (EVFLAG) {
     int atmidxlst[6][2];
     atmidxlst[0][0] = i;
     atmidxlst[0][1] = j;
@@ -1458,16 +1495,25 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
   Kokkos::deep_copy(exec_space(), d_t4_stat, 0);
   if (team4b_debug > 1) Kokkos::deep_copy(exec_space(), d_t4_clk, 0);
 
+  // Steps that need the global energy alone (most thermo steps: the virial
+  // comes from fdotr) run the EVFLAG == 2 kernels, which do not reduce: each
+  // owner's energy goes to d_t4_epart and is summed below in a fixed order.
+  const bool eonly = evflag && !eflag_atom && !vflag_either;
+  const bool reduce = evflag && !eonly;
+  if (eonly && ((int) d_t4_epart.extent(0) < MAX(nlocal,1)))
+    d_t4_epart = Kokkos::View<KK_ACC_FLOAT*,DeviceType>(
+        Kokkos::view_alloc("chimes:t4_epart", Kokkos::WithoutInitializing), MAX(nlocal,1));
+
   // Kokkos may allow fewer threads per team for the reducing (energy/virial)
   // variants; the layout only shrinks with the team size, so clamping is safe.
   int tsz[3] = {t4_tsize[0], t4_tsize[1], t4_tsize[2]};
-  if (evflag)
+  if (reduce)
     for (int t = 0; t < 3; t++) tsz[t] = MIN(tsz[t], 256);
 
   // The kernels read t4_ecap from their copy of this object, so the
   // energy/virial capacity is swapped in for this launch and restored below.
   const int ecap0 = t4_ecap[0];
-  if (evflag) t4_ecap[0] = t4_ecap0_ev;
+  if (reduce) t4_ecap[0] = t4_ecap0_ev;
 
   size_t shmem[3];
   for (int t = 0; t < 3; t++)
@@ -1486,7 +1532,25 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
 
   EV_FLOAT ev;
 
-  if (evflag) {
+  if (eonly) {
+    Kokkos::parallel_for("CHIMESTeam4B_0",
+        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,2,0>,B0>(inum, tsz[0])
+        .set_scratch_size(0, Kokkos::PerTeam(shmem[0])), *this);
+    Kokkos::parallel_for("CHIMESTeam4B_1",
+        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,2,1>,B1>(nteam1, tsz[1])
+        .set_scratch_size(0, Kokkos::PerTeam(shmem[1])), *this);
+    Kokkos::parallel_for("CHIMESTeam4B_2",
+        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,2,2>,B2>(nteam2, tsz[2])
+        .set_scratch_size(0, Kokkos::PerTeam(shmem[2])), *this);
+    Kokkos::parallel_for("CHIMESTeam4BDirect",
+        Kokkos::RangePolicy<DeviceType,TagPairCHIMESTeam4BDirect<NEIGHFLAG,2>>(0, T4_NDIRECT), *this);
+    const auto l_epart = d_t4_epart;
+    const auto l_ilist = d_ilist;
+    KK_ACC_FLOAT esum = 0.0;
+    Kokkos::parallel_reduce("CHIMESTeam4BEnergy", Kokkos::RangePolicy<DeviceType>(0, inum),
+        KOKKOS_LAMBDA(const int ii, KK_ACC_FLOAT &e) { e += l_epart(l_ilist(ii)); }, esum);
+    ev.evdwl += esum;
+  } else if (evflag) {
     EV_FLOAT e0, e1, e2, e3;
     Kokkos::parallel_reduce("CHIMESTeam4B_0",
         Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,1,0>,B0>(inum, tsz[0])
@@ -1531,8 +1595,8 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
                      h_stat(T4_ST_N1B), h_stat(T4_ST_N2), h_stat(T4_ST_F1), h_stat(T4_ST_F2),
                      h_stat(T4_ST_MAXNS), h_stat(T4_ST_MAXNP), ncu);
     if (comm->me == 0) {
-      std::string u = "ChIMES/kk team4b queued units by size (1..3), tier 0 / tier 1:";
-      for (int t = 0; t < 2; t++)
+      std::string u = "ChIMES/kk team4b queued units by size (1..3), tier 0 / 1 / 2:";
+      for (int t = 0; t < 3; t++)
         for (int g = 0; g < T4_UMAX; g++) u += fmt::format(" {}", h_stat(T4_ST_NU + T4_UMAX * t + g));
       utils::logmesg(lmp, u + "\n");
     }
