@@ -1213,6 +1213,11 @@ void PairCHIMESKokkos<DeviceType>::team4b_select()
     t4_ecap[2] = T4_GCAP;
     t4_split = (t4_ecap[0] + t4_ecap[1]) / 2;
 
+    // The energy/virial variant's reduction takes a little more shared memory
+    // (measured 512 bytes at 256 threads), which would leave room for only one
+    // tier-0 team per CU; give it its own, slightly smaller capacity.
+    t4_ecap0_ev = MAX(t4_ecap[0] - (1024 / (T4_ESTR * (int) sizeof(KK_FLOAT)) + 1), 2 * T4_SCAP);
+
     if ((comm->me == 0) && team4b_mode)
       utils::logmesg(lmp, "ChIMES/kk: 4-body owner-team kernel {} (entries {} / {} / {}, "
                      "queue {}, team sizes {} / {} / {}){}\n",
@@ -1268,6 +1273,11 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
   if (evflag)
     for (int t = 0; t < 3; t++) tsz[t] = MIN(tsz[t], 256);
 
+  // The kernels read t4_ecap from their copy of this object, so the
+  // energy/virial capacity is swapped in for this launch and restored below.
+  const int ecap0 = t4_ecap[0];
+  if (evflag) t4_ecap[0] = t4_ecap0_ev;
+
   size_t shmem[3];
   for (int t = 0; t < 3; t++)
     shmem[t] = (size_t) pair_chimes_t4_layout((t == 2) ? 0 : t4_ecap[t], t4_qcap, tsz[t], nt,
@@ -1317,6 +1327,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
   }
 
   ev_out = ev;
+  t4_ecap[0] = ecap0;
 
   if (team4b_debug) {
     auto h_stat = Kokkos::create_mirror_view_and_copy(LMPHostType(), d_t4_stat);
