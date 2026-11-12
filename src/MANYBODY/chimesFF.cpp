@@ -80,6 +80,15 @@ int chimesFF::get_proper_pair(string ty1, string ty2)
   exit(0);
 }
 
+chimesFF::chimesFF(const chimesFF &o, LeanCopy) :
+    rank(o.rank), natmtyps(o.natmtyps), poly_orders(o.poly_orders),
+    mono_max_growth(o.mono_max_growth), dense_coeffs(o.dense_coeffs), fcut_type(o.fcut_type),
+    fcut_var(o.fcut_var), inner_smooth_distance(o.inner_smooth_distance),
+    n_pair_maps(o.n_pair_maps), n_trip_maps(o.n_trip_maps), n_quad_maps(o.n_quad_maps),
+    pair_type_idx(o.pair_type_idx), trip_type_idx(o.trip_type_idx), quad_type_idx(o.quad_type_idx)
+{
+}
+
 chimesFF::chimesFF()
 {
   natmtyps = 0;

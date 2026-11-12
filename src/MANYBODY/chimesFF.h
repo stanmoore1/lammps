@@ -341,6 +341,16 @@ class chimesFF {
   ////////////////////////
 
   chimesFF();
+
+  // Copies of a chimesFF are deep by default.  A lean copy keeps only the scalar
+  // configuration and poly_orders, and leaves every parameter table and lookup
+  // map empty.  It exists for chimesFFKokkos, which is copied on every kernel
+  // launch (see its copy constructor); the device kernels read none of these
+  // host containers.
+  struct LeanCopy {};
+  chimesFF(const chimesFF &other, LeanCopy);
+  chimesFF(const chimesFF &) = default;
+  chimesFF &operator=(const chimesFF &) = default;
   ~chimesFF();
 
   void init(int mpi_rank);

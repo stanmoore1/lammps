@@ -29,6 +29,146 @@ chimesFFKokkos<DeviceType>::chimesFFKokkos() : chimesFF()
 
 /* ---------------------------------------------------------------------- */
 
+/* ----------------------------------------------------------------------
+   Lean copy.  This object is a by-value member of PairCHIMESKokkos, which Kokkos
+   copies on every kernel launch.  The base chimesFF holds ~45 host vectors, maps
+   and strings (the parsed parameter file, lookup maps and the host-path
+   evaluator tables) that no device kernel reads; deep-copying them cost ~300 us
+   of host time per launch -- measured -- during which the GPU sat idle, ~20
+   launches per step.  So the base is copied with chimesFF::LeanCopy, which keeps
+   only its scalar configuration and poly_orders, and every member of this class
+   (the Views and device scalars the kernels read) is copied as usual.
+
+   Every data member of chimesFFKokkos must appear in this list.  A member left
+   out would silently be default-constructed in the copies the kernels run on.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+chimesFFKokkos<DeviceType>::chimesFFKokkos(const chimesFFKokkos &o) :
+  chimesFF(o, chimesFF::LeanCopy()),
+  eflag(o.eflag),
+  vflag(o.vflag),
+  d_morse_var(o.d_morse_var),
+  c_morse_var(o.c_morse_var),
+  d_energy_offsets(o.d_energy_offsets),
+  c_energy_offsets(o.c_energy_offsets),
+  d_atom_int_pair_map(o.d_atom_int_pair_map),
+  c_atom_int_pair_map(o.c_atom_int_pair_map),
+  d_atom_int_trip_map(o.d_atom_int_trip_map),
+  c_atom_int_trip_map(o.c_atom_int_trip_map),
+  d_pair_int_trip_map(o.d_pair_int_trip_map),
+  c_pair_int_trip_map(o.c_pair_int_trip_map),
+  d_atom_int_quad_map(o.d_atom_int_quad_map),
+  c_atom_int_quad_map(o.c_atom_int_quad_map),
+  d_pair_int_quad_map(o.d_pair_int_quad_map),
+  c_pair_int_quad_map(o.c_pair_int_quad_map),
+  d_ncoeffs_2b(o.d_ncoeffs_2b),
+  c_ncoeffs_2b(o.c_ncoeffs_2b),
+  d_chimes_2b_pows(o.d_chimes_2b_pows),
+  c_chimes_2b_pows(o.c_chimes_2b_pows),
+  d_chimes_2b_params(o.d_chimes_2b_params),
+  c_chimes_2b_params(o.c_chimes_2b_params),
+  d_chimes_2b_cutoff(o.d_chimes_2b_cutoff),
+  c_chimes_2b_cutoff(o.c_chimes_2b_cutoff),
+  d_ncoeffs_3b(o.d_ncoeffs_3b),
+  c_ncoeffs_3b(o.c_ncoeffs_3b),
+  d_chimes_3b_powers(o.d_chimes_3b_powers),
+  c_chimes_3b_powers(o.c_chimes_3b_powers),
+  d_chimes_3b_params(o.d_chimes_3b_params),
+  c_chimes_3b_params(o.c_chimes_3b_params),
+  d_chimes_3b_cutoff(o.d_chimes_3b_cutoff),
+  c_chimes_3b_cutoff(o.c_chimes_3b_cutoff),
+  d_ncoeffs_4b(o.d_ncoeffs_4b),
+  c_ncoeffs_4b(o.c_ncoeffs_4b),
+  d_chimes_4b_powers(o.d_chimes_4b_powers),
+  c_chimes_4b_powers(o.c_chimes_4b_powers),
+  d_chimes_4b_params(o.d_chimes_4b_params),
+  c_chimes_4b_params(o.c_chimes_4b_params),
+  d_chimes_4b_cutoff(o.d_chimes_4b_cutoff),
+  c_chimes_4b_cutoff(o.c_chimes_4b_cutoff),
+  d_g3_l0_beg(o.d_g3_l0_beg),
+  d_g3_l0_end(o.d_g3_l0_end),
+  c_g3_l0_beg(o.c_g3_l0_beg),
+  c_g3_l0_end(o.c_g3_l0_end),
+  d_g3_l0_pow(o.d_g3_l0_pow),
+  d_g3_l0_cbeg(o.d_g3_l0_cbeg),
+  d_g3_l0_cend(o.d_g3_l0_cend),
+  c_g3_l0_pow(o.c_g3_l0_pow),
+  c_g3_l0_cbeg(o.c_g3_l0_cbeg),
+  c_g3_l0_cend(o.c_g3_l0_cend),
+  d_g3_l1_pow(o.d_g3_l1_pow),
+  d_g3_l1_cbeg(o.d_g3_l1_cbeg),
+  d_g3_l1_cend(o.d_g3_l1_cend),
+  c_g3_l1_pow(o.c_g3_l1_pow),
+  c_g3_l1_cbeg(o.c_g3_l1_cbeg),
+  c_g3_l1_cend(o.c_g3_l1_cend),
+  d_g3_leaf_pow(o.d_g3_leaf_pow),
+  c_g3_leaf_pow(o.c_g3_leaf_pow),
+  d_g3_leaf_c(o.d_g3_leaf_c),
+  c_g3_leaf_c(o.c_g3_leaf_c),
+  d_dense3_params(o.d_dense3_params),
+  c_dense3_params(o.c_dense3_params),
+  dense3_dim(o.dense3_dim),
+  d_dense3_mono(o.d_dense3_mono),
+  c_dense3_mono(o.c_dense3_mono),
+  dense3_mono_ok(o.dense3_mono_ok),
+  d_slot_2b(o.d_slot_2b),
+  c_slot_2b(o.c_slot_2b),
+  slot_tables_ok(o.slot_tables_ok),
+  d_perm4_beg(o.d_perm4_beg),
+  d_perm4_end(o.d_perm4_end),
+  c_perm4_beg(o.c_perm4_beg),
+  c_perm4_end(o.c_perm4_end),
+  d_perm4_pow(o.d_perm4_pow),
+  c_perm4_pow(o.c_perm4_pow),
+  d_perm4_c(o.d_perm4_c),
+  c_perm4_c(o.c_perm4_c),
+  perm4_built(o.perm4_built),
+  d_g4_l0_beg(o.d_g4_l0_beg),
+  d_g4_l0_end(o.d_g4_l0_end),
+  c_g4_l0_beg(o.c_g4_l0_beg),
+  c_g4_l0_end(o.c_g4_l0_end),
+  d_g4_l0_pow(o.d_g4_l0_pow),
+  d_g4_l0_cbeg(o.d_g4_l0_cbeg),
+  d_g4_l0_cend(o.d_g4_l0_cend),
+  c_g4_l0_pow(o.c_g4_l0_pow),
+  c_g4_l0_cbeg(o.c_g4_l0_cbeg),
+  c_g4_l0_cend(o.c_g4_l0_cend),
+  d_g4_l1_pow(o.d_g4_l1_pow),
+  d_g4_l1_cbeg(o.d_g4_l1_cbeg),
+  d_g4_l1_cend(o.d_g4_l1_cend),
+  c_g4_l1_pow(o.c_g4_l1_pow),
+  c_g4_l1_cbeg(o.c_g4_l1_cbeg),
+  c_g4_l1_cend(o.c_g4_l1_cend),
+  d_g4_l2_pow(o.d_g4_l2_pow),
+  d_g4_l2_cbeg(o.d_g4_l2_cbeg),
+  d_g4_l2_cend(o.d_g4_l2_cend),
+  c_g4_l2_pow(o.c_g4_l2_pow),
+  c_g4_l2_cbeg(o.c_g4_l2_cbeg),
+  c_g4_l2_cend(o.c_g4_l2_cend),
+  d_g4_l3_pow(o.d_g4_l3_pow),
+  d_g4_l3_cbeg(o.d_g4_l3_cbeg),
+  d_g4_l3_cend(o.d_g4_l3_cend),
+  c_g4_l3_pow(o.c_g4_l3_pow),
+  c_g4_l3_cbeg(o.c_g4_l3_cbeg),
+  c_g4_l3_cend(o.c_g4_l3_cend),
+  d_g4_l4_pow(o.d_g4_l4_pow),
+  d_g4_l4_cbeg(o.d_g4_l4_cbeg),
+  d_g4_l4_cend(o.d_g4_l4_cend),
+  c_g4_l4_pow(o.c_g4_l4_pow),
+  c_g4_l4_cbeg(o.c_g4_l4_cbeg),
+  c_g4_l4_cend(o.c_g4_l4_cend),
+  d_g4_leaf_pow(o.d_g4_leaf_pow),
+  c_g4_leaf_pow(o.c_g4_leaf_pow),
+  d_g4_leaf_c(o.d_g4_leaf_c),
+  c_g4_leaf_c(o.c_g4_leaf_c)
+{
+  for (int i = 0; i < 3; i++) d_poly_orders[i] = o.d_poly_orders[i];
+  for (int i = 0; i < 2; i++) d_penalty_params[i] = o.d_penalty_params[i];
+}
+
+/* ---------------------------------------------------------------------- */
+
 template<class DeviceType>
 chimesFFKokkos<DeviceType>::~chimesFFKokkos()
 {

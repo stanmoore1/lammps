@@ -59,6 +59,10 @@ class chimesFFKokkos : public chimesFF
   chimesFFKokkos();
   ~chimesFFKokkos();
 
+  // Lean copy: see the definition.  Kokkos copies this object on every launch.
+  chimesFFKokkos(const chimesFFKokkos &other);
+  chimesFFKokkos &operator=(const chimesFFKokkos &) = delete;
+
   void read_parameters(string paramfile) override;
 
   KOKKOS_INLINE_FUNCTION
