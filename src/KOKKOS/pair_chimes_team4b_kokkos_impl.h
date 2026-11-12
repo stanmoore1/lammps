@@ -1446,7 +1446,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_select()
     // tier-0 team per CU; give it its own, slightly smaller capacity.
     t4_ecap0_ev = MAX(t4_ecap[0] - (1024 / (T4_ESTR * (int) sizeof(KK_FLOAT)) + 1), 2 * T4_SCAP);
 
-    if ((comm->me == 0) && team4b_mode)
+    if ((comm->me == 0) && team4b_mode && team4b_debug)
       utils::logmesg(lmp, "ChIMES/kk: 4-body owner-team kernel {} (entries {} / {} / {}, "
                      "queue {}, team sizes {} / {} / {}){}\n",
                      chimes_calculatorKK.team4b_ok ? "on" : "unavailable", t4_ecap[0], t4_ecap[1],
