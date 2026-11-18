@@ -266,6 +266,26 @@ wider than the largest 3- or 4-body cutoff.  The other algorithms, and all
 of them on the host, use the cluster lists described for the
 *chunksize* keyword.
 
+The *chimesFF/kk* style also runs in a LAMMPS executable built with
+mixed precision for the KOKKOS package (``-D KOKKOS_PREC=mixed`` in the
+CMake build, see the :ref:`KOKKOS build options <kokkos>`).  The
+energy, forces, and virial are then computed in single precision and
+summed in double precision; the atom positions on the GPU are also
+stored in single precision.  On one AMD MI300A GPU this made the TATB
+example (24,576 atoms) about 13 percent faster than the default double
+precision build.  Compared to double precision, the forces on the atoms
+of TATB differ by about 3e-5 of their magnitude on average, 1e-3 at
+most (excluding forces smaller than 1 kcal/mol/Angstrom), and the total
+potential energy by about 1e-5 of its value.  In runs with :doc:`fix
+nve <fix_nve>` at 3700 K (1 ps with a 0.1 fs timestep, 10 ps with a
+0.2 fs timestep) the total energy drifted as much as in double
+precision, about 0.15 kcal/mol per atom and nanosecond at 0.2 fs.  With mixed precision, the *chimesFF/kk*
+style rewrites the 3-body Chebyshev series as ordinary polynomials only
+for models where this costs little accuracy (not for TATB), regardless
+of the *exact* keyword.  Mixed precision makes no difference for runs on
+the host, and a test with your own model and its typical configurations
+is recommended before using it for production runs.
+
 ----------
 
 Restrictions
