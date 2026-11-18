@@ -69,6 +69,7 @@ static constexpr int T4_TMID = 3;     // the middle tier's TIER (see the overvie
 static constexpr int T4_UMAXM = 2;    // its quadruplets per queued unit
 static constexpr int T4_MIDMIN = 48;  // owners per CU below which it is skipped
 static constexpr int T4_UMAX = 3;     // most quadruplets per queued unit (2-bit count)
+static constexpr int T4_LLOG = 3;     // most lanes per unit: 2^T4_LLOG (AMD GPUs)
 // Tier 0: quadruplets per unit (see team4b_owner) and teams per CU.  Three
 // teams need the kernel at <= 168 VGPRs, which leaves room for one quadruplet
 // per unit only.
@@ -87,7 +88,10 @@ static constexpr int T4_NDIRECT = 240 * 256;    // Direct kernel threads
 static constexpr int T4_GCAP = T4_SCAP + T4_SCAP * (T4_SCAP - 1) / 2;   // tier 2 entries
 static constexpr int T4_VV_E = 3 * T4_SCAP + 4;    // flush region: energy partials after the slot vectors
 
-enum { T4_MI_NS = 0, T4_MI_NP, T4_MI_NC, T4_MI_M, T4_MI_QN, T4_MI_NB, T4_MI_FETCH };
+// T4_MI_UL + k - 1: queued units with at least 2^k lanes, k = 1..T4_LLOG
+enum { T4_MI_NS = 0, T4_MI_NP, T4_MI_NC, T4_MI_M, T4_MI_QN, T4_MI_NB, T4_MI_FETCH, T4_MI_UL,
+       T4_MI_END = T4_MI_UL + T4_LLOG };
+static_assert(T4_MI_END <= T4_NMI, "team 4-body shared counters");
 enum { T4_MU_LIVE = 0, T4_MU_J };
 enum { T4_ST_N1F = 0, T4_ST_N1B, T4_ST_N2, T4_ST_N3, T4_ST_F1, T4_ST_F2, T4_ST_NM, T4_ST_FM,
        T4_ST_MAXNS, T4_ST_MAXNP, T4_ST_NT0, T4_ST_NU = T4_ST_NT0 + 4,
@@ -191,6 +195,31 @@ int pair_chimes_t4_row(const int *base, const int n, const int p)
     else hi = mid - 1;
   }
   return lo;
+}
+
+// The queued unit q, its sub-lane sub and lane count nl at virtual lane w,
+// and the number of virtual lanes (see the lanes per unit in team4b_owner);
+// ul[k-1] are the units with at least 2^k lanes (k = 1..T4_LLOG), the first
+// in the queue, qn all units.  w past the last lane leaves q, sub, nl unset.
+KOKKOS_INLINE_FUNCTION
+int pair_chimes_t4_lane(const int *ul, const int qn, const int w, int &q, int &sub, int &nl)
+{
+  int l0 = 0, u0 = 0;    // first virtual lane and first unit with 2^k lanes
+  bool found = false;
+  for (int k = T4_LLOG; k >= 0; k--) {
+    const int uk = (k > 0) ? ul[k - 1] : qn;
+    const int l1 = l0 + ((uk - u0) << k);
+    if (!found && (w < l1)) {
+      const int d = w - l0;
+      q = u0 + (d >> k);
+      sub = d & ((1 << k) - 1);
+      nl = 1 << k;
+      found = true;
+    }
+    l0 = l1;
+    u0 = uk;
+  }
+  return l0;
 }
 
 // Exclusive prefix sum of one int per thread in team-rank order, plus the
@@ -656,6 +685,12 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
   const int ug = t4_hoist ? MIN(t4_unit, UM) : 1;
 
   for (int cb0 = 0; cb0 < nc; ) {
+#if defined(LMP_CHIMES_AMD_WAVE64)
+    // wave 0, lane b: coefficient groups per unit of queue bucket b, for the
+    // lanes per unit (loaded here, used after the seeds are formed)
+    static_assert(NBKT == 64, "team 4-body lanes per unit: one bucket per lane of a wave");
+    const int bgrp = (tr < NBKT) ? d_t4_bng(ti * NBKT + tr) : 0;
+#endif
     const int cand = cb0 + tr;
     int a = 0, b = 0, k3 = 0, ecnt = 0;
     uint64_t lv = 0, lmask = 0;
@@ -712,11 +747,34 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
     team.team_barrier();
 
     {
-      int hv = (tr < NBKT) ? hist[tr] : 0, dummy = 0;
+      int hv = (tr < NBKT) ? hist[tr] : 0;
       const int h0 = hv;
-      pair_chimes_t4_scan64(team, hv, dummy);
+#if defined(LMP_CHIMES_AMD_WAVE64)
+      int gv = h0 * bgrp;    // the coefficient groups of the bucket's units
+#else
+      int gv = 0;
+#endif
+      pair_chimes_t4_scan64(team, hv, gv);
       if (tr < NBKT) hist[tr] = hv - h0;
       if (tr == NBKT - 1) mi[T4_MI_QN] = hv;
+#if defined(LMP_CHIMES_AMD_WAVE64)
+      // The lanes per unit (see below), wave 0 with lane b on bucket b: a unit
+      // of G groups gets at least 2^k lanes if G >= 2^k * tau, where tau is the
+      // groups per lane when every unit takes one lane of the fewest passes
+      // of the team, and so does every unit queued before one that does.
+      if (t4_hoist && (t4_lanes > 1) && (tr < 64) && ((ts & 63) == 0)) {
+        const int nq = __builtin_amdgcn_readlane(hv, 63);
+        const int ng = __builtin_amdgcn_readlane(gv, 63);
+        const int glanes = bgrp * ((nq + ts - 1) / ts) * ts;
+        for (int k = 1; k <= T4_LLOG; k++) {
+          const uint64_t m = __ballot((h0 > 0) && ((1 << k) <= t4_lanes) && (bgrp >= (1 << k)) &&
+                                      (glanes >= (ng << k)));
+          const int nb = m ? 64 - Kokkos::Experimental::countl_zero_builtin(m) : 0;
+          const int u = __builtin_amdgcn_readlane(hv, nb ? nb - 1 : 0);
+          if (tr == 0) mi[T4_MI_UL + k - 1] = nb ? u : 0;
+        }
+      }
+#endif
     }
 
     team.team_barrier();
@@ -751,38 +809,23 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
     if (cb0 + macc >= nc)
       for (int m = tr; m < 3 * T4_SCAP + 4; m += ts) vv[m] = 0.0;
 
-    // Lanes per unit: when the chunk holds fewer units than threads, a unit's
-    // coefficient groups are spread over nl adjacent lanes of one wave (every
-    // nl-th group each), their partial sums combined by shuffles, and the
-    // unit's quadruplets finished by different lanes.  Light owners otherwise
-    // leave half of their team idle here.
-    // When the chunk fits one pass of the team, the spare lanes go to the
-    // units at the front of the queue (the types with the most coefficients):
-    // first n4 units get four lanes, the next n2 two, the rest one.
-    int n4 = 0, n2 = 0;
-#if defined(LMP_CHIMES_AMD_WAVE64)
-    if (t4_hoist && (t4_lanes > 1) && (qn <= ts)) {
-      const int spare = ts - qn;
-      if ((spare >= qn) && (t4_lanes > 2)) {
-        n4 = MIN(qn, (spare - qn) / 2);
-        n2 = qn - n4;
-      } else {
-        n2 = MIN(qn, spare);
-      }
-    }
-#endif
-    const int nw = (n4 || n2) ? ts : qn;
+    // Lanes per unit: a unit's coefficient groups are spread over nl adjacent
+    // lanes of one wave (every nl-th group each), their partial sums combined
+    // by shuffles, and the unit's quadruplets finished by different lanes.  A
+    // wave takes as long as its slowest lane and the chunk as its slowest
+    // wave, so nl, a power of two, follows the unit's groups (set per bucket
+    // on AMD GPUs above; one lane elsewhere).  The units are laid out over
+    // virtual lanes in queue order with nl non-increasing, so a unit's lanes
+    // are aligned within one wave; the passes over the team alternate
+    // direction, so the waves that took the heaviest units of one pass take
+    // the lightest of the next.
+    int q = 0, sub = 0, nl = 1;
+    const int nvl = pair_chimes_t4_lane(mi + T4_MI_UL, qn, 0, q, sub, nl);
 
-    for (int w = tr; w < nw; w += ts) {
-      int q, sub, nl;
-      if (w < 4 * n4) {
-        q = w >> 2; sub = w & 3; nl = 4;
-      } else if (w < 4 * n4 + 2 * n2) {
-        q = n4 + ((w - 4 * n4) >> 1); sub = (w - 4 * n4) & 1; nl = 2;
-      } else {
-        q = n4 + n2 + (w - 4 * n4 - 2 * n2); sub = 0; nl = 1;
-      }
-      if (q >= qn) continue;
+    for (int pass = 0; pass * ts < nvl; pass++) {
+      const int w = pass * ts + ((pass & 1) ? ts - 1 - tr : tr);
+      if (w >= nvl) continue;
+      pair_chimes_t4_lane(mi + T4_MI_UL, qn, w, q, sub, nl);
       const unsigned int en = queue[q];
       const int sa = (int) (en & 63u);
       const int sb = (int) ((en >> 6) & 63u);
@@ -1409,7 +1452,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_select()
     t4_qcap = 512;
     t4_hoist = 1;
     t4_unit = T4_UMAX;
-    t4_lanes = 4;
+    t4_lanes = 1 << T4_LLOG;
 
     // Entries per tier: the most that fit the shared memory a team may use
     // (tier 0 a share that leaves room for teams0 teams per CU, tier 1 the
@@ -1447,6 +1490,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_select()
     // bytes at 256 threads); give it its own capacity.
     t4_ecap0_ev = MAX(ecap2 - (1024 / (T4_ESTR * (int) sizeof(KK_FLOAT)) + 1), 2 * T4_SCAP);
 
+
     if ((comm->me == 0) && team4b_mode && team4b_debug)
       utils::logmesg(lmp, "ChIMES/kk: 4-body owner-team kernel {} (entries tier 0 / middle / 1 / 2 "
                      "{} / {} / {} / {}, queue {}, team sizes {} / {} / {} / {}){}\n",
@@ -1457,6 +1501,29 @@ void PairCHIMESKokkos<DeviceType>::team4b_select()
 
   t4_on = (team4b_mode != 0) && (chimes_calculatorKK.poly_orders[2] > 0) &&
           chimes_calculatorKK.team4b_ok;
+
+  // Per owner type and queue bucket: the coefficient groups of a unit (the
+  // seed-hoisted layout's groups of the bucket's type; the most, if types
+  // share the bucket), from which the lanes per unit are chosen.  Rebuilt
+  // with the coefficient tables.
+  const auto &cf = chimes_calculatorKK;
+  const int nt = cf.natmtyps;
+  if (t4_on && ((t4_bng_of != cf.d_t4_hbeg.data()) ||
+                (d_t4_bng.extent(0) != (size_t) nt * CF::T4_NBUCKET))) {
+    d_t4_bng = Kokkos::View<int*,DeviceType>("chimes:t4_bng", (size_t) nt * CF::T4_NBUCKET);
+    auto h_bkt = Kokkos::create_mirror_view_and_copy(LMPHostType(), cf.d_t4_bkt);
+    auto h_hbeg = Kokkos::create_mirror_view_and_copy(LMPHostType(), cf.d_t4_hbeg);
+    auto h_hend = Kokkos::create_mirror_view_and_copy(LMPHostType(), cf.d_t4_hend);
+    auto h_bng = Kokkos::create_mirror_view(d_t4_bng);
+    for (int m = 0; m < (int) h_bng.extent(0); m++) h_bng(m) = 0;
+    const int nt3 = nt * nt * nt;
+    for (int idx = 0; idx < nt3 * nt; idx++) {
+      const int m = (idx / nt3) * CF::T4_NBUCKET + h_bkt(idx);
+      h_bng(m) = MAX(h_bng(m), (h_hend(idx) - h_hbeg(idx)) / 3);
+    }
+    Kokkos::deep_copy(d_t4_bng, h_bng);
+    t4_bng_of = cf.d_t4_hbeg.data();
+  }
 }
 
 /* ----------------------------------------------------------------------
