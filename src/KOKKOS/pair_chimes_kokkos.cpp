@@ -87,6 +87,38 @@ void chimes_presize_hip_scratch()
 }
 #endif
 
+/* ----------------------------------------------------------------------
+   Internal debug switches, read from the environment.  They are meant for
+   checking the fallback paths of the faster kernels against the cluster-list
+   kernels, not for production runs, so the manual does not list them:
+
+     CHIMES_TEAM3B=0        3-body term from the triplet list, not the
+                            owner-atom team kernel
+     CHIMES_TEAM4B=0        4-body term from the quadruplet list, not the
+                            owner-atom team kernels
+     CHIMES_OKEY=0          order the atoms of a cluster by their atom IDs,
+                            not by the ownership keys (see order_keys())
+     CHIMES_TEAM4B_DEBUG=1  count the quadruplets of the team 4-body kernels
+                            on every step and print them with those of the
+                            quadruplet list, which is then built as well
+
+   Each takes 0 or 1; any other value is ignored with a warning.
+------------------------------------------------------------------------- */
+
+static int chimes_debug_switch(LAMMPS *lmp, const char *name, const int def)
+{
+  const char *env = getenv(name);
+  if (!env) return def;
+
+  const std::string val = utils::trim(env);
+  if ((val == "0") || (val == "1")) return (val == "1") ? 1 : 0;
+
+  if (lmp->comm->me == 0)
+    lmp->error->warning(FLERR, "Ignoring environment variable {} with value \"{}\": it must be "
+                        "0 or 1", name, env);
+  return def;
+}
+
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
@@ -113,25 +145,11 @@ PairCHIMESKokkos<DeviceType>::PairCHIMESKokkos(LAMMPS *lmp) : PairCHIMES(lmp)
   max_3mers = 1;
   max_4mers = 1;
 
-  // Owner-atom team 3-body path (see TagPairCHIMESTeam3B).  CHIMES_TEAM3B=0
-  // selects the triplet-list path instead.  CHIMES_TEAM3B_T sets the team size
-  // (128) and CHIMES_TEAM3B_CAP a fixed slot capacity (default: adaptive),
-  // CHIMES_TEAM3B_CHECK=1 counts the team path's triplets every step and
-  // compares them with the triplet list (which it then also builds), and
-  // CHIMES_TEAM3B_CHECK=2 prints the counts without the list, for comparing
-  // the 4-body seed list the two builds produce.
-  if (const char *s = getenv("CHIMES_TEAM3B")) team3b_mode = atoi(s);
-  if (const char *s = getenv("CHIMES_TEAM3B_T")) team3b_tsize = atoi(s);
-  if (const char *s = getenv("CHIMES_TEAM3B_CAP")) team3b_cap = atoi(s);
-  if (const char *s = getenv("CHIMES_TEAM3B_CHECK")) team3b_check = atoi(s);
-  if (const char *s = getenv("CHIMES_OKEY")) okey_mode = atoi(s);
-  if (const char *s = getenv("CHIMES_CHUNK_DEBUG")) chunk_debug = atoi(s);
+  // Owner-atom team 3-body path (see TagPairCHIMESTeam3B) and ownership keys
+  // (see order_keys()), unless switched off for debugging.
+  team3b_mode = chimes_debug_switch(lmp, "CHIMES_TEAM3B", 1);
+  okey_mode = chimes_debug_switch(lmp, "CHIMES_OKEY", 1);
 
-  if ((team3b_tsize < 64) || (team3b_tsize % 64)) team3b_tsize = 128;
-  if (team3b_cap < 0) team3b_cap = 0;
-  if (team3b_cap > 1024) team3b_cap = 1024;
-
-  d_t3_ntrip = Kokkos::View<unsigned long long,DeviceType>("pair:t3_ntrip");
   d_t4_nquad = Kokkos::View<unsigned long long,DeviceType>("pair:t4_nquad");
   d_t3_cnt = Kokkos::View<int[2][2],DeviceType>("pair:t3_cnt");
   h_t3_maxns = Kokkos::View<int,Kokkos::SharedHostPinnedSpace>("pair:t3_maxns");
@@ -383,13 +401,12 @@ void PairCHIMESKokkos<DeviceType>::mb_setup()
 
   // The team 3-body kernel enumerates its own triplets and pairs, and the
   // 4-body seed list is then built per owner, so in that mode no 2-mer or
-  // 3-mer list is built (unless the per-step triplet count check wants the
-  // full lists to compare against).  The seed list itself is only needed by
+  // 3-mer list is built.  The seed list itself is only needed by
   // the 4-mer list build, which the 4-body team kernel does not use.  The team
   // kernel takes the 2-body pairs only with the dense 2-body rows; without
   // them Compute2Body runs and reads the 2-mer list.
   const bool team_mode = team3b_usable(true) && (order3 > 0);
-  const bool seeds_only = team_mode && (team3b_check != 1);
+  const bool seeds_only = team_mode;
   const bool need_seeds = (order4 > 0) && (!t4_on || team4b_debug);
 
   mb_2mers = (!seeds_only || !chimes_calculatorKK.dense2_ok) ? 1 : 0;
@@ -411,7 +428,7 @@ void PairCHIMESKokkos<DeviceType>::mb_setup()
 
   // The list memory a chunk may take with chunksize auto: 8 GiB, or a
   // quarter of the device memory free at the first step if that is less.
-  // (CHIMES_CHUNK_BYTES overrides it, for testing.)  Each chunk costs about
+  // Each chunk costs about
   // 2.3 ms more than its share of one pass over all atoms -- the 2-mer scan
   // and the sorts' prefix kernel take a fixed time, and the host waits for
   // the list sizes three times -- which is 1% of a TATB chunk of 200k atoms
@@ -426,7 +443,6 @@ void PairCHIMESKokkos<DeviceType>::mb_setup()
     size_t mfree = 0, mtotal = 0;
     if (cudaMemGetInfo(&mfree, &mtotal) == cudaSuccess) chunk_budget = MIN(chunk_budget, 0.25 * mfree);
 #endif
-    if (const char *s = getenv("CHIMES_CHUNK_BYTES")) chunk_budget = MAX(atof(s), 1.0);
   }
 }
 
@@ -506,10 +522,6 @@ int PairCHIMESKokkos<DeviceType>::mb_chunk_limit(const int n, const bigint c2, c
 
   const int m = MAX(1, MIN(n - 1, (int) (scale * n)));
 
-  if (chunk_debug && (comm->me == 0))
-    utils::logmesg(lmp, "ChIMES/kk chunk step {}: {} atoms need lists of {} / {} / {} / {} "
-                   "entries; retrying with {}\n", update->ntimestep, n, c2, c3, cs, c4, m);
-
   if (chunksize > 0) {
     chunk_cap = m;
     if (!(chunk_logged & 2))
@@ -539,7 +551,6 @@ int PairCHIMESKokkos<DeviceType>::mb_build_chunk(const int ilo, const int n)
 
   chunk_offset = ilo;
   size_2mers = size_3mers = size_3mers_4b = size_4mers = 0;
-  int nretry = 0;     // builds repeated after growing a list
 
   // A list too small for a build is grown by a tenth, or to 5% more than it
   // needs, within 32-bit indices.  Each reallocation is costly -- the new
@@ -580,7 +591,6 @@ int PairCHIMESKokkos<DeviceType>::mb_build_chunk(const int ilo, const int n)
       if (const int m = mb_chunk_limit(n, size_2mers, max_3mers, max_3mers_4b, max_4mers)) return m;
 
       max_2mers = grow(max_2mers, size_2mers);
-      nretry++;
       LAMMPS_NS::MemKK::realloc_kokkos(d_neighborlist_2mers,"chimes:neighborlist_2mers",max_2mers);
     }
   }
@@ -640,7 +650,6 @@ int PairCHIMESKokkos<DeviceType>::mb_build_chunk(const int ilo, const int n)
         LAMMPS_NS::MemKK::realloc_kokkos(d_neighborlist_3mers,"chimes:neighborlist_3mers",max_3mers);
       }
       if (ns > max_3mers_4b) max_3mers_4b = grow(max_3mers_4b, ns);
-      nretry++;
     }
 
     // Same type grouping as the 4-mer list below; worth 20% of Compute3Body.
@@ -674,7 +683,6 @@ int PairCHIMESKokkos<DeviceType>::mb_build_chunk(const int ilo, const int n)
       if (const int m = mb_chunk_limit(n, max_2mers, max_3mers, max_3mers_4b, n4)) return m;
 
       max_4mers = grow(max_4mers, n4);
-      nretry++;
       LAMMPS_NS::MemKK::realloc_kokkos(d_neighborlist_4mers,"chimes:neighborlist_4mers",max_4mers);
     }
 
@@ -685,14 +693,6 @@ int PairCHIMESKokkos<DeviceType>::mb_build_chunk(const int ilo, const int n)
   tot_3mers += size_3mers;
   tot_3mers_4b += size_3mers_4b;
   tot_4mers += size_4mers;
-
-  if (chunk_debug && (comm->me == 0))
-    utils::logmesg(lmp, "ChIMES/kk chunk step {}: atoms {}..{} of {}; 2-mers {} / {}, 3-mers {} / {}, "
-                   "seeds {} / {}, 4-mers {} / {}; list memory {:.3f} GB (budget {:.3f}), {} rebuilds\n",
-                   update->ntimestep, ilo, ilo + n - 1, inum, size_2mers, max_2mers, size_3mers,
-                   max_3mers, size_3mers_4b, max_3mers_4b, size_4mers, max_4mers,
-                   chimes_list_bytes(max_2mers, max_3mers, max_3mers_4b, max_4mers) / 1.0e9,
-                   chunk_budget / 1.0e9, nretry);
 
   if (n > 0) {
     mb_rate[0] = (double) size_2mers / n;
@@ -2707,11 +2707,8 @@ void PairCHIMESKokkos<DeviceType>::compute_host(int eflag_in, int vflag_in)
   // The cluster lists of all owned atoms are built at reneighboring and kept;
   // past the chunk size (see host_chunk_atoms()) they are built and evaluated
   // a chunk at a time instead, on every step.  The memory a chunk may take
-  // with chunksize auto: 16 GiB (CHIMES_CHUNK_BYTES overrides it, for testing).
-  if (chunk_budget <= 0.0) {
-    chunk_budget = 16.0 * 1024.0 * 1024.0 * 1024.0;
-    if (const char *s = getenv("CHIMES_CHUNK_BYTES")) chunk_budget = MAX(atof(s), 1.0);
-  }
+  // with chunksize auto: 16 GiB.
+  if (chunk_budget <= 0.0) chunk_budget = 16.0 * 1024.0 * 1024.0 * 1024.0;
 
   bool whole = (host_chunk_atoms() >= nl_inum);
 
@@ -4427,8 +4424,6 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
       }
     }
   });
-
-  if (team3b_check && (rank == 0)) Kokkos::atomic_add(&d_t3_ntrip(), (unsigned long long) ntrip);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -4477,9 +4472,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3BOverflow<NEIGH
     const uint64_t *const mask_i = &d_mask3[(size_t) i * mask_words];
     const int nword = (jnum + 63) >> 6;
 
-    int ntrip = 0;
-
-    Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, jnum), [&](const int jj, int &nt3) {
+    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, jnum), [&](const int jj) {
       // neigh_2B_item
       const int j = d_neighbors(i,jj) & NEIGHMASK;
       const tagint jtag = tag[j];
@@ -4537,15 +4530,11 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3BOverflow<NEIGH
             const KK_FLOAT cutoff_2 = d_chimes_3b_cutoff(tripidx,d_pair_int_trip_map(type_idx,2),1) + skin;
             if (distsq_jk >= cutoff_2*cutoff_2) continue;
 
-            nt3++;
             this->template eval_3body_global<NEIGHFLAG,EVFLAG>(i,j,k,ev);
           }
         }
       }
-    }, ntrip);
-
-    if (team3b_check && (team.team_rank() == 0))
-      Kokkos::atomic_add(&d_t3_ntrip(), (unsigned long long) ntrip);
+    });
   }
 }
 
@@ -4698,19 +4687,15 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
     const int nt = chimes_calculatorKK.natmtyps;
     const int tsize = MIN(team3b_tsize, CHIMES_T3B_LB_T);
 
-    // Slot capacity: CHIMES_TEAM3B_CAP if set, else the largest slot count of
-    // the previous step plus 4, rounded up to a multiple of 4 -- team scratch,
+    // Slot capacity: the largest slot count of the previous step plus 4, rounded up to a multiple of 4 -- team scratch,
     // and so how many teams fit on a CU, scales with it (on TATB the capacity
     // of 100 is what lets four teams share a CU's 64 KB).  An owner above the capacity is still
     // evaluated exactly, by the overflow pass, and raises the next step's.
     // No owner can have more slots than its neighbor list has entries, so
     // the overflow pass is only needed when the capacity is below that.
     const int maxrow = (int) d_neighbors.extent(1);
-    int cap = team3b_cap;
-    if (cap <= 0) {
-      const int seen = h_t3_maxns();
-      cap = (seen > 0) ? ((seen + 4 + 3) & ~3) : 128;
-    }
+    const int seen = h_t3_maxns();
+    const int cap = (seen > 0) ? ((seen + 4 + 3) & ~3) : 128;
     t3_cap = MIN(MIN(cap, 1024), MAX(maxrow, 1));
     // (stage 2 keeps row segment indices, up to cap * natmtyps, in 16 bits)
     t3_cap = MIN(t3_cap, MAX(1, 65535 / MAX(nt, 1)));
@@ -4733,7 +4718,6 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
     // when there was none (or it ran for the other parity) clear them here.
     if (!t3_clean[par])
       Kokkos::deep_copy(Kokkos::subview(d_t3_cnt, par, Kokkos::ALL), 0);
-    if (team3b_check) Kokkos::deep_copy(d_t3_ntrip, 0ULL);
 
     const size_t shmem = team3b_shmem(t3_cap, t3_eatom, t3_vatom);
 
@@ -4784,18 +4768,6 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
     // synchronizes with the device anyway.
     Kokkos::deep_copy(typename DeviceType::execution_space(), h_t3_maxns,
                       Kokkos::subview(d_t3_cnt, par, 1));
-
-    if (team3b_check) {
-      auto h_n = Kokkos::create_mirror_view_and_copy(LMPHostType(), d_t3_ntrip);
-      auto h_c = Kokkos::create_mirror_view_and_copy(LMPHostType(), d_t3_cnt);
-      const int nover = may_overflow ? h_c(par,0) : 0;
-      if (comm->me == 0)
-        utils::logmesg(lmp, "CHIMES_TEAM3B_CHECK step {}: team triplets {} list triplets {} "
-                       "{} overflow owners, cap {} (max slots {}), max row {}, 4-body seeds {} "
-                       "4-mers {}\n", update->ntimestep, h_n(),
-                       (team3b_check == 1) ? tot_3mers : -1, nover, t3_cap, h_c(par,1), maxrow,
-                       tot_3mers_4b, tot_4mers);
-    }
 
     t3_parity ^= 1;
   }

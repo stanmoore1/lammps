@@ -589,7 +589,7 @@ class PairCHIMESKokkos : public PairCHIMES
   // counts sum the chunks of a step, for the debug output of the team
   // kernels.
   int chunk_offset = 0;
-  int chunk_auto = 0, chunk_cap = 0, chunk_logged = 0, chunk_debug = 0;
+  int chunk_auto = 0, chunk_cap = 0, chunk_logged = 0;
   double chunk_budget = 0.0;
   double mb_rate[4] = {0.0, 0.0, 0.0, 0.0};   // 2-mers, 3-mers, seeds, 4-mers per atom, last chunk
   bigint tot_3mers = 0, tot_3mers_4b = 0, tot_4mers = 0;
@@ -605,11 +605,10 @@ class PairCHIMESKokkos : public PairCHIMES
   // middle tier, which is tier index 3),
   // d_t4_stat their counters, d_t4_gent tier 2's tables in global memory,
   // d_t4_epart each owner's energy on energy-only steps (index: atom).
-  int team4b_mode = -1;
-  int team4b_debug = 0;
+  int team4b_mode = -1;                         // CHIMES_TEAM4B, -1 until read
+  int team4b_debug = 0;                         // CHIMES_TEAM4B_DEBUG
   bool t4_on = false;
   int t4_ecap[4] = {0, 0, 0, 0};                // t4_ecap[3] 0: no middle tier
-  int t4_midmode = 1;                           // CHIMES_T4_MID: 0 off, 1 by size, 2 on
   int t4_tsize[4] = {0, 0, 0, 0};
   int t4_qcap = 0, t4_split = 0, t4_nlist = 0, t4_nsdirect = 64;
   int t4_ecap0_ev = 0;                          // tier 0 entries, energy/virial variant
@@ -618,22 +617,18 @@ class PairCHIMESKokkos : public PairCHIMES
   Kokkos::View<int*,DeviceType> d_t4_list;
   Kokkos::View<int*,DeviceType> d_t4_stat;
   Kokkos::View<unsigned long long,DeviceType> d_t4_nquad;    // debug: quadruplets evaluated
-  Kokkos::View<unsigned long long*,DeviceType> d_t4_clk;
   Kokkos::View<KK_FLOAT*,DeviceType> d_t4_gent;
   Kokkos::View<KK_ACC_FLOAT*,DeviceType> d_t4_epart;
 
   // Owner-atom team 3-body path.  team3b_mode is CHIMES_TEAM3B (default 1; 0 = the
   // triplet-list path); the rest is per-launch state the kernel reads.
   int team3b_mode = 1;
-  int team3b_tsize = 128;       // team size, a multiple of 64
-  int team3b_cap = 0;           // neighbor slots held in team scratch, 0 = adaptive
-  int team3b_check = 0;         // count triplets and compare with size_3mers
+  static constexpr int team3b_tsize = 128;      // team size, a multiple of 64
   int t3_cap = 0, t3_nwave = 0, t3_eatom = 0, t3_vatom = 0, t3_parity = 0;
   int t3_do2b = 0;              // the team kernel also evaluates the 2-body term
   int t3_team = 0;              // this step evaluates the 3-body term with the team kernel
   bool t3_clean[2];
   typename AT::t_int_1d d_t3_over;              // owners that did not fit
-  Kokkos::View<unsigned long long,DeviceType> d_t3_ntrip;
   Kokkos::View<double*,DeviceType> d_t3_epart;  // per-owner energy, energy-only steps
 
   // Per-step counters, double buffered by step parity so that no launch is

@@ -391,22 +391,6 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
   const int *const qbeg = (t4_hoist ? cf.d_t4_hbeg.data() : cf.c_perm4_beg.data()) + ti * nt3;
   const int *const qend = (t4_hoist ? cf.d_t4_hend.data() : cf.c_perm4_end.data()) + ti * nt3;
 
-  // Debug phase timer (CHIMES_TEAM4B_DEBUG=2): thread 0 adds the cycles since
-  // its previous tick to counter k.
-  long long t4_t0 = 0;
-  auto tick = [&](const int k) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    if ((team4b_debug > 1) && (tr == 0)) {
-      const long long t1 = (long long) clock64();
-      if (k >= 0) Kokkos::atomic_add(&d_t4_clk(TIER * 10 + k), (unsigned long long) (t1 - t4_t0));
-      t4_t0 = t1;
-    }
-#else
-    (void) k;
-#endif
-  };
-  tick(-1);
-
   for (int m = tr; m < T4_NMI; m += ts)
     if (m != T4_MI_FETCH) mi[m] = 0;
   for (int m = tr; m < 4; m += ts) mu[m] = 0;
@@ -419,7 +403,6 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
   }
 
   team.team_barrier();
-  tick(0);
 
   // A: slots.  The mask bit is ComputeNeigh4Body's first filter on l and the
   // 4-body seed test on j and k; the tag and per-type cutoff tests are the
@@ -510,7 +493,6 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
   }
 
   team.team_barrier();
-  tick(1);
 
   const int ns = mi[T4_MI_NS];
 
@@ -565,7 +547,6 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
   }
 
   team.team_barrier();
-  tick(2);
 
   // D: index the adjacent slot pairs (upper triangle, row-major) and the seed
   // candidates (j, k): j a j-candidate, k adjacent with tag[k] >= tag[j].
@@ -590,7 +571,6 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
   }
 
   team.team_barrier();
-  tick(3);
 
   const int np = mi[T4_MI_NP];
   const int nc = mi[T4_MI_NC];
@@ -653,7 +633,6 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
   }
 
   team.team_barrier();
-  tick(4);
 
   // F: seeds and quadruplets, in chunks of one seed candidate per thread.  A
   // chunk's quadruplets are bucketed by type into the queue (heaviest types
@@ -761,7 +740,6 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
     }
 
     team.team_barrier();
-    tick(5);
 
     const int qn = mi[T4_MI_QN];
     const int macc = mi[T4_MI_M];
@@ -1087,7 +1065,6 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
     }
 
     team.team_barrier();
-    tick(6);
 
     if (tr <= NBKT) hist[tr] = 0;
     if (tr == 0) mi[T4_MI_M] = 0;
@@ -1202,7 +1179,6 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
     if constexpr (EVFLAG == 2) d_t4_epart(i) = eown;
   }
 #endif
-  tick(7);
 }
 
 /* ----------------------------------------------------------------------
@@ -1420,26 +1396,18 @@ void PairCHIMESKokkos<DeviceType>::team4b_select()
   using CF = chimesFFKokkos<DeviceType>;
 
   if (team4b_mode < 0) {
-    const char *s = getenv("CHIMES_TEAM4B");
-    team4b_mode = s ? atoi(s) : 1;
-    const char *d = getenv("CHIMES_TEAM4B_DEBUG");
-    team4b_debug = d ? atoi(d) : 0;
+    // internal debug switches, see chimes_debug_switch()
+    team4b_mode = chimes_debug_switch(lmp, "CHIMES_TEAM4B", 1);
+    team4b_debug = chimes_debug_switch(lmp, "CHIMES_TEAM4B_DEBUG", 0);
 
-    const char *e;
-    t4_tsize[0] = ((e = getenv("CHIMES_T4_TS0"))) ? atoi(e) : 256;
+    t4_tsize[0] = 256;
     t4_tsize[1] = 512;
     t4_tsize[2] = 256;
     t4_tsize[3] = 256;
-    t4_qcap = ((e = getenv("CHIMES_T4_QCAP"))) ? atoi(e) : 512;
-    t4_hoist = ((e = getenv("CHIMES_T4_HOIST"))) ? atoi(e) : 1;
-    t4_unit = ((e = getenv("CHIMES_T4_UNIT"))) ? atoi(e) : T4_UMAX;
-    t4_unit = MAX(1, MIN(t4_unit, T4_UMAX));
-    t4_lanes = ((e = getenv("CHIMES_T4_LANES"))) ? atoi(e) : 4;
-    t4_lanes = (t4_lanes >= 4) ? 4 : ((t4_lanes >= 2) ? 2 : 1);
-    if (t4_tsize[0] < 64) t4_tsize[0] = 64;
-    if (t4_tsize[0] > 256) t4_tsize[0] = 256;
-    t4_tsize[0] = (t4_tsize[0] / 64) * 64;
-    if (t4_qcap < 64) t4_qcap = 64;
+    t4_qcap = 512;
+    t4_hoist = 1;
+    t4_unit = T4_UMAX;
+    t4_lanes = 4;
 
     // Entries per tier: the most that fit the shared memory a team may use
     // (tier 0 a share that leaves room for teams0 teams per CU, tier 1 the
@@ -1447,8 +1415,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_select()
     // and what Kokkos reserves (8 * (team size + 2) bytes).  Shared memory is
     // allocated in 512-byte granules.
     const int nt = chimes_calculatorKK.natmtyps;
-    const int teams0 = ((e = getenv("CHIMES_T4_TEAMS0"))) ? atoi(e) : T4_TEAMS0;
-    const int budget[2] = {(65536 / MAX(teams0,1)) & ~511, 65536};
+    const int budget[2] = {(65536 / T4_TEAMS0) & ~511, 65536};
     int ecap2 = 0;                              // tier 0 at two teams per CU
     for (int t = 0; t < 2; t++) {
       const PairCHIMEST4Layout base = pair_chimes_t4_layout(0, t4_qcap, t4_tsize[t], nt, CF::T4_NBUCKET);
@@ -1458,23 +1425,15 @@ void PairCHIMESKokkos<DeviceType>::team4b_select()
       if (t == 0) ecap2 = MAX((32768 - base.total - reserve) / (T4_ESTR * (int) sizeof(KK_FLOAT)), 2 * T4_SCAP);
     }
     // The middle tier: two teams per CU.  It takes the owners tier 0 hands on
-    // that fit its layout; off where tier 0 runs at that occupancy already, or
-    // with CHIMES_T4_MID=0 (1: depending on the owner count, see
-    // team4b_compute; 2: always).
+    // that fit its layout, depending on the owner count (see team4b_compute);
+    // off where tier 0 runs at that occupancy already.
     {
       const PairCHIMEST4Layout base = pair_chimes_t4_layout(0, t4_qcap, t4_tsize[3], nt, CF::T4_NBUCKET);
       const int reserve = 16 + 8 * (t4_tsize[3] + 2);
       t4_ecap[3] = MAX((32768 - base.total - reserve) / (T4_ESTR * (int) sizeof(KK_FLOAT)), 2 * T4_SCAP);
     }
-    // Test overrides: smaller tier capacities push owners to the later tiers,
-    // a smaller slot limit pushes them to the Direct kernel.
-    if ((e = getenv("CHIMES_T4_ECAP0"))) t4_ecap[0] = MIN(atoi(e), t4_ecap[0]);
-    if ((e = getenv("CHIMES_T4_ECAP1"))) t4_ecap[1] = MIN(atoi(e), t4_ecap[1]);
-    if ((e = getenv("CHIMES_T4_ECAP3"))) t4_ecap[3] = MIN(atoi(e), t4_ecap[3]);
-    if ((e = getenv("CHIMES_T4_MID"))) t4_midmode = atoi(e);
-    if ((t4_midmode == 0) || (t4_ecap[3] <= t4_ecap[0])) t4_ecap[3] = 0;
+    if (t4_ecap[3] <= t4_ecap[0]) t4_ecap[3] = 0;
     t4_nsdirect = T4_SCAP;
-    if ((e = getenv("CHIMES_T4_NSDIRECT"))) t4_nsdirect = MIN(MAX(atoi(e), 2), T4_SCAP);
     t4_ecap[2] = T4_GCAP;
     t4_split = (MAX(t4_ecap[0], t4_ecap[3]) + t4_ecap[1]) / 2;
 
@@ -1482,7 +1441,6 @@ void PairCHIMESKokkos<DeviceType>::team4b_select()
     // live), and its reduction takes a little more shared memory (measured 512
     // bytes at 256 threads); give it its own capacity.
     t4_ecap0_ev = MAX(ecap2 - (1024 / (T4_ESTR * (int) sizeof(KK_FLOAT)) + 1), 2 * T4_SCAP);
-    if ((e = getenv("CHIMES_T4_ECAP0"))) t4_ecap0_ev = MIN(atoi(e), t4_ecap0_ev);
 
     if ((comm->me == 0) && team4b_mode && team4b_debug)
       utils::logmesg(lmp, "ChIMES/kk: 4-body owner-team kernel {} (entries tier 0 / middle / 1 / 2 "
@@ -1517,8 +1475,6 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
   }
   if (d_t4_stat.extent(0) < T4_ST_N)
     d_t4_stat = Kokkos::View<int*,DeviceType>("chimes:t4_stat", T4_ST_N);
-  if (d_t4_clk.extent(0) < 40)
-    d_t4_clk = Kokkos::View<unsigned long long*,DeviceType>("chimes:t4_clk", 40);
 
   // persistent teams: tier 1 one per CU (its layout takes the whole shared
   // memory), tier 2 two per CU, each with its own slice of the global table
@@ -1535,7 +1491,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
   // then its owners stay with tier 1; the kernels read t4_ecap from their copy
   // of this object.
   const int ecapm = t4_ecap[T4_TMID];
-  const bool mid = (ecapm > 0) && ((t4_midmode == 2) || (inum >= T4_MIDMIN * ncu));
+  const bool mid = (ecapm > 0) && (inum >= T4_MIDMIN * ncu);
   if (!mid) t4_ecap[T4_TMID] = 0;
   if (d_t4_gent.extent(0) < (size_t) nteam2 * T4_GCAP * T4_ESTR)
     d_t4_gent = Kokkos::View<KK_FLOAT*,DeviceType>(
@@ -1544,7 +1500,6 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
 
   Kokkos::deep_copy(exec_space(), d_t4_stat, 0);
   if (team4b_debug) Kokkos::deep_copy(exec_space(), d_t4_nquad, 0ULL);
-  if (team4b_debug > 1) Kokkos::deep_copy(exec_space(), d_t4_clk, 0);
 
   // Steps that need the global energy alone (most thermo steps: the virial
   // comes from fdotr) run the EVFLAG == 2 kernels, which do not reduce: each
@@ -1670,12 +1625,6 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
       for (int t = 0; t < 4; t++)
         for (int g = 0; g < T4_UMAX; g++) u += fmt::format(" {}", h_stat(T4_ST_NU + T4_UMAX * t + g));
       utils::logmesg(lmp, u + "\n");
-    }
-    if (team4b_debug > 1) {
-      auto h_clk = Kokkos::create_mirror_view_and_copy(LMPHostType(), d_t4_clk);
-      std::string line = "ChIMES/kk team4b tier 0 cycles per owner (init A C D E Fq Feval G):";
-      for (int k = 0; k < 8; k++) line += fmt::format(" {:.0f}", (double) h_clk(k) / MAX(inum,1));
-      if (comm->me == 0) utils::logmesg(lmp, line + "\n");
     }
   }
 }

@@ -695,10 +695,6 @@ void chimesFFKokkos<DeviceType>::build_grouped_tables()
 {
   const int n = natmtyps;
 
-  // Setting CHIMES_NO_TREE forces the flat poly_3B/4B paths (for A/B comparison
-  // and per-atom force validation): every type_idx keeps l0_beg = -1.
-  const bool disable_tree = (getenv("CHIMES_NO_TREE") != nullptr);
-
   // Cost model constants, matching the CPU build_grouped.
   const double NODE_COST = 6.0;
 
@@ -801,7 +797,6 @@ void chimesFFKokkos<DeviceType>::build_grouped_tables()
       const double nacc = nlevels - d + 1;
       grouped_cost += (double) level_pow[d].size() * (2.0 * nacc + NODE_COST);
     }
-    if (disable_tree) return;                        // forced flat path
     if (grouped_cost * 1.25 > flat_cost) return;     // leave flat, beg stays -1
 
     // Emit deepest-first so each level points at absolute child ranges: leaves
