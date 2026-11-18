@@ -43,8 +43,9 @@
    Shared memory per team bounds the slots and pairs an owner may have, and
    owners vary ~5x, so there are three tiers, each correct for any owner it
    accepts:
-     tier 0  one team per owner, sized for the typical owner; owners that do not
-             fit are listed for tier 1 (heaviest first).  On AMD GPUs three
+     tier 0  persistent teams, each taking every league_size-th owner, sized
+             for the typical owner; owners that do not fit are listed for
+             tier 1 (heaviest first).  On AMD GPUs three
              teams share a CU (at most 168 VGPRs and ~21 KB of shared memory
              per team): the kernel is latency-bound, and a third wave per SIMD
              takes 30% off it.  The owners it hands on that fit the two-teams-
@@ -314,8 +315,11 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam4B<NEIGHFLAG,EVF
 }
 
 /* ----------------------------------------------------------------------
-   Tier 0 takes owner league_rank; the middle tier and tiers 1 and 2 are
-   persistent and fetch listed owners until their list is exhausted.
+   All tiers run persistent teams.  Tier 0 takes owners league_rank,
+   league_rank + league_size, ...; the middle tier and tiers 1 and 2 fetch
+   listed owners until their list is exhausted.  An owner's last phase reads
+   shared memory that the next one's first phase writes, so a barrier
+   separates them.
 ------------------------------------------------------------------------- */
 
 template<class DeviceType>
@@ -329,11 +333,14 @@ void PairCHIMESKokkos<DeviceType>::team4b_run(const t4_member_type &team, EV_FLO
   char *const shm = (char *) team.team_shmem().get_shmem_aligned(lay.total, 16);
 
   if (TIER == 0) {
-    const int i = d_ilist[team.league_rank()];
-    // energy-only steps: every owner's partial is written, 0 until a tier evaluates it
-    if constexpr (EVFLAG == 2)
-      if (team.team_rank() == 0) d_t4_epart(i) = 0.0;
-    team4b_owner<NEIGHFLAG,EVFLAG,TIER>(team, ev, i, shm, lay);
+    for (int ii = team.league_rank(); ii < inum; ii += team.league_size()) {
+      const int i = d_ilist[ii];
+      // energy-only steps: every owner's partial is written, 0 until a tier evaluates it
+      if constexpr (EVFLAG == 2)
+        if (team.team_rank() == 0) d_t4_epart(i) = 0.0;
+      team4b_owner<NEIGHFLAG,EVFLAG,TIER>(team, ev, i, shm, lay);
+      team.team_barrier();
+    }
     return;
   }
 
@@ -1559,8 +1566,10 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
   if (d_t4_stat.extent(0) < T4_ST_N)
     d_t4_stat = Kokkos::View<int*,DeviceType>("chimes:t4_stat", T4_ST_N);
 
-  // persistent teams: tier 1 one per CU (its layout takes the whole shared
-  // memory), tier 2 two per CU, each with its own slice of the global table
+  // persistent teams: tier 0 as many per CU as its layout and launch bounds
+  // allow (T4_TEAMS0, two for the energy/virial reduction), tier 1 one per CU
+  // (its layout takes the whole shared memory), tier 2 two per CU, each with
+  // its own slice of the global table
   const int ncu = MAX(1, (int) (exec_space().concurrency() / 2048));
   const int nteam1 = ncu;
   const int nteam2 = 2 * ncu;
@@ -1603,6 +1612,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
   // energy/virial capacity is swapped in for this launch and restored below.
   const int ecap0 = t4_ecap[0];
   if (reduce) t4_ecap[0] = t4_ecap0_ev;
+  const int nteam0 = MAX(1, MIN(inum, (reduce ? 2 : T4_TEAMS0) * ncu));
 
   size_t shmem[4];
   for (int t = 0; t < 4; t++)
@@ -1627,7 +1637,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
 
   if (eonly) {
     chimes_for("CHIMESTeam4B_0",
-        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,2,0>,B0>(inum, tsz[0])
+        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,2,0>,B0>(nteam0, tsz[0])
         .set_scratch_size(0, Kokkos::PerTeam(shmem[0])));
     if (mid)
       chimes_for("CHIMESTeam4B_M",
@@ -1650,7 +1660,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
   } else if (evflag) {
     EV_FLOAT e0, e1, e2, e3, em;
     Kokkos::parallel_reduce("CHIMESTeam4B_0",
-        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,1,0>,B0R>(inum, tsz[0])
+        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,1,0>,B0R>(nteam0, tsz[0])
         .set_scratch_size(0, Kokkos::PerTeam(shmem[0])), *this, e0);
     if (mid)
       Kokkos::parallel_reduce("CHIMESTeam4B_M",
@@ -1671,7 +1681,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
     ev += e3;
   } else {
     chimes_for("CHIMESTeam4B_0",
-        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,0,0>,B0>(inum, tsz[0])
+        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,0,0>,B0>(nteam0, tsz[0])
         .set_scratch_size(0, Kokkos::PerTeam(shmem[0])));
     if (mid)
       chimes_for("CHIMESTeam4B_M",
