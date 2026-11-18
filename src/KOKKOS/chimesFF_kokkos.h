@@ -256,6 +256,17 @@ class chimesFFKokkos : public chimesFF
   typename AT::t_kkfloat_2d_const_um c_dense3_mono;
   bool dense3_mono_ok = false;
 
+  // The cube with both of its last two axes (ik and jk) rewritten as plain
+  // polynomials, for stage 2 of the team kernel: there the ij axis is
+  // contracted once per row segment, and each triplet then only needs
+  // sum_bc G_bc y^b z^c, taken by Horner's rule in z.  Same layout as
+  // d_dense3_params and the same gate as d_dense3_mono, applied to the growth
+  // of both rewrites together; where it is refused (or with "exact yes")
+  // stage 2 reads d_dense3_params as before.
+  typename AT::t_kkfloat_2d d_dense3_mono2;        // [ntypes3][dim^3]
+  typename AT::t_kkfloat_2d_const_um c_dense3_mono2;
+  bool dense3_mono2_ok = false;
+
   // Dense evaluator over the permutation-baked table: no pointer indirection, and
   // the basis arrays are passed by reference so their address does not escape.
   template<int ORDER, int NARR>
@@ -540,10 +551,11 @@ class chimesFFKokkos : public chimesFF
   // group rows r and r+4 of
   //   G_bc  = sum_a Tn_ij[a]  C_abc,   Gd_bc = sum_a Tnd_ij[a] C_abc
   // (zero for a row past ORDER), loading each coefficient row one a ahead and
-  // sharing the ij recurrence between the two rows.
+  // sharing the ij recurrence between the two rows.  C is d_dense3_mono2 if
+  // mono is set, else d_dense3_params.
   template<int ORDER>
   KOKKOS_INLINE_FUNCTION
-  void team3_build_G2(const int type_idx, const int r, const ChebyAxis &ax_ij,
+  void team3_build_G2(const int type_idx, const int r, const bool mono, const ChebyAxis &ax_ij,
                       KK_FLOAT (&G0)[MAX_3B_POLY], KK_FLOAT (&Gd0)[MAX_3B_POLY],
                       KK_FLOAT (&G1)[MAX_3B_POLY], KK_FLOAT (&Gd1)[MAX_3B_POLY]) const;
 

@@ -2937,6 +2937,7 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   t3_team = 0;
   if constexpr (!host_flag) {
     t3_team = ((chimes_calculatorKK.poly_orders[1] > 0) && team3b_usable()) ? 1 : 0;
+    t3_mono = chimes_calculatorKK.dense3_mono2_ok ? 1 : 0;
     t3_do2b = (t3_team && chimes_calculatorKK.dense2_ok) ? 1 : 0;
   }
 
@@ -3509,7 +3510,8 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESCompute4Body<NEIGHFL
    (j,k) = (a,b), which reproduces the tag order and its periodic-image ties.
 
    Per triplet the arithmetic is compute_3B's (stage 2 re-associates the
-   polynomial sum, nothing else): the ij and ik Chebyshev axes
+   polynomial sum and by default rewrites it in the monomial basis, see
+   there; nothing else): the ij and ik Chebyshev axes
    and cutoff functions depend only on the pair (i,slot) once the 3-body
    cutoffs are per pair type (chimesFFKokkos::team3_ok), so they are formed
    once per slot by the same functions; the jk setup, the evaluator and the
@@ -3629,6 +3631,96 @@ __device__ __forceinline__ void team3b_s2_step(const FF &ff, const typename FF::
       dpoly_dx[1] = f1;
       dpoly_dx[2] = f2;
     }
+  }
+}
+
+// team3b_s2_step with the cube rewritten as plain polynomials in both the ik
+// and the jk coordinate (chimesFFKokkos::d_dense3_mono2), so that
+//   E = sum_b y^b sum_c G_bc z^c,  y = x_ik, z = x_jk.
+// The group takes y, z and the two inner-cutoff damping slopes
+// a = damp_add*dx_dr of lane kk's triplet; lane r forms the powers of y for
+// its rows r and r+4 and takes each row by Horner's rule in z, the value and
+// its z derivative as two chains.  The damping is affine in the raw basis
+// (T~ = T + a dT/dx), so it folds in exactly: per row S = V + a_z D, and the
+// ik powers get y^b + a_y b y^(b-1).  The remaining slopes damp_fac*dx_dr
+// multiply the ik and jk derivatives only, and lane kk applies them after
+// the quad sum.
+template<int ORDER>
+__device__ __forceinline__ void team3b_s2_step_mono(const double y, const double ay,
+                                                    const double z, const double az,
+                                                    const int kk, const int r,
+                                                    const double (&G0)[MAX_3B_POLY],
+                                                    const double (&Gd0)[MAX_3B_POLY],
+                                                    const double (&G1)[MAX_3B_POLY],
+                                                    const double (&Gd1)[MAX_3B_POLY],
+                                                    double &poly, double (&dpoly_dx)[3])
+{
+  constexpr int DIM = ORDER + 1;
+  constexpr int X1 = 0xB1;                 // quad_perm [1,0,3,2]
+  constexpr int X2 = 0x4E;                 // quad_perm [2,3,0,1]
+
+  // powers of y for rows r and r+4, and their y derivatives
+  const double y2 = y * y;
+  const double y3 = y2 * y;
+  const double y4 = y2 * y2;
+  const double p0 = (r == 0) ? 1.0 : (r == 1) ? y : (r == 2) ? y2 : y3;
+  const double q0 = (r == 0) ? 0.0 : (r == 1) ? 1.0 : (r == 2) ? 2.0 * y : 3.0 * y2;
+  const double p1 = p0 * y4;
+  const double q1 = (double) (r + 4) * (p0 * y3);
+  const double u0 = p0 + ay * q0;
+  const double u1 = p1 + ay * q1;
+
+  // Horner in z: values (w, sg) and the z derivative of w (wd), whose chain
+  // trails the value's by one step
+  double wd0 = G0[DIM-1], wd1 = G1[DIM-1];
+  double w0 = wd0 * z + G0[DIM-2], w1 = wd1 * z + G1[DIM-2];
+  double sg0 = Gd0[DIM-1] * z + Gd0[DIM-2], sg1 = Gd1[DIM-1] * z + Gd1[DIM-2];
+#pragma unroll
+  for (int c = DIM - 3; c >= 0; c--) {
+    wd0 = wd0 * z + w0;
+    wd1 = wd1 * z + w1;
+    w0  = w0 * z + G0[c];
+    w1  = w1 * z + G1[c];
+    sg0 = sg0 * z + Gd0[c];
+    sg1 = sg1 * z + Gd1[c];
+  }
+
+  // inner-cutoff damping of the jk axis (rare): sg needs its z derivative too
+  if (az != 0.0) {
+    double sd0 = Gd0[DIM-1], sd1 = Gd1[DIM-1];
+    double v0 = sd0 * z + Gd0[DIM-2], v1 = sd1 * z + Gd1[DIM-2];
+#pragma unroll
+    for (int c = DIM - 3; c >= 0; c--) {
+      sd0 = sd0 * z + v0;
+      sd1 = sd1 * z + v1;
+      v0 = v0 * z + Gd0[c];
+      v1 = v1 * z + Gd1[c];
+    }
+    sg0 += az * sd0;
+    sg1 += az * sd1;
+  }
+  const double s0 = w0 + az * wd0;
+  const double s1 = w1 + az * wd1;
+
+  double e = u0 * s0 + u1 * s1;
+  double f0 = u0 * sg0 + u1 * sg1;
+  double f1 = q0 * s0 + q1 * s1;
+  double f2 = u0 * wd0 + u1 * wd1;
+
+  e  += team3b_dpp<X1>(e);
+  f0 += team3b_dpp<X1>(f0);
+  f1 += team3b_dpp<X1>(f1);
+  f2 += team3b_dpp<X1>(f2);
+  e  += team3b_dpp<X2>(e);
+  f0 += team3b_dpp<X2>(f0);
+  f1 += team3b_dpp<X2>(f1);
+  f2 += team3b_dpp<X2>(f2);
+
+  if (r == kk) {
+    poly = e;
+    dpoly_dx[0] = f0;
+    dpoly_dx[1] = f1;
+    dpoly_dx[2] = f2;
   }
 }
 #endif
@@ -4235,6 +4327,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
 
 #if defined(LMP_CHIMES_AMD_WAVE64)
   if constexpr (ORDER <= 7) {
+    const bool mono = t3_mono;
 
     // Stage 2: the cube contracted over the ij axis once per row segment
     // (j slot, k type), by a 4-lane group whose lane r holds rows r and r+4
@@ -4252,6 +4345,14 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     // Chebyshev value, cutoff and force expression is unchanged.  The lane
     // that set up a k then does that triplet's force formation.  Segments run
     // largest first, so the groups of a wave have similar lengths.
+    //
+    // Unless "pair_style chimesFF exact yes" or the coefficient growth refuses
+    // it (t3_mono, chimesFFKokkos::dense3_mono2_ok), the cube is instead read
+    // with its ik and jk axes in the monomial basis (team3b_s2_step_mono).
+    // Then a k needs only its two transformed distances and their damping
+    // slopes, which each lane forms for its own k once per batch and the
+    // group receives in one round of ds_bpermute -- no Chebyshev recurrence
+    // per k, and no LDS read of the k slot that waits on a ds_bpermute.
 
     int *const s_hist = (int *) (base + L.seg);
     int *const s_cur = s_hist + 32;
@@ -4298,7 +4399,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
       const int ia = s_info[sa];
 
       KK_FLOAT G0[MAX_3B_POLY], Gd0[MAX_3B_POLY], G1[MAX_3B_POLY], Gd1[MAX_3B_POLY];
-      chimes_calculatorKK.template team3_build_G2<ORDER>(s_tabi[et], r, load_axis(sa),
+      chimes_calculatorKK.template team3_build_G2<ORDER>(s_tabi[et], r, mono, load_axis(sa),
                                                          G0, Gd0, G1, Gd1);
 
       for (int bt = 0; bt < K; bt += 4) {
@@ -4331,12 +4432,28 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
 
         // ds_bpermute addresses of the group's lanes
         const int gbase = (rank & 0x3c) << 2;
+        if (mono) {
+          // this lane's triplet: ik and jk coordinates and damping slopes
+          const ChebyAxis axik = load_axis(sb);
+          const KK_FLOAT own_y = axik.x, own_ay = axik.damp_add * axik.dx_dr;
+          const KK_FLOAT own_z = axjk.x, own_az = axjk.damp_add * axjk.dx_dr;
 #pragma unroll 1
-        for (int kk = 0; kk < nk; kk++) {
-          const int src = gbase + (kk << 2);
-          const int sbk = __builtin_amdgcn_ds_bpermute(src, sb);
-          team3b_s2_step<ORDER>(chimes_calculatorKK, load_axis(sbk), kk, src, r, axjk,
-                                G0, Gd0, G1, Gd1, poly, dpoly_dx);
+          for (int kk = 0; kk < nk; kk++) {
+            const int src = gbase + (kk << 2);
+            team3b_s2_step_mono<ORDER>(team3b_bperm(src, own_y), team3b_bperm(src, own_ay),
+                                       team3b_bperm(src, own_z), team3b_bperm(src, own_az),
+                                       kk, r, G0, Gd0, G1, Gd1, poly, dpoly_dx);
+          }
+          dpoly_dx[1] *= axik.damp_fac * axik.dx_dr;
+          dpoly_dx[2] *= axjk.damp_fac * axjk.dx_dr;
+        } else {
+#pragma unroll 1
+          for (int kk = 0; kk < nk; kk++) {
+            const int src = gbase + (kk << 2);
+            const int sbk = __builtin_amdgcn_ds_bpermute(src, sb);
+            team3b_s2_step<ORDER>(chimes_calculatorKK, load_axis(sbk), kk, src, r, axjk,
+                                  G0, Gd0, G1, Gd1, poly, dpoly_dx);
+          }
         }
 
         if ((kidx < K) && valid) finish_triplet(sa, sb, et, r_jk, poly, dpoly_dx);

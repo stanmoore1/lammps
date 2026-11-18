@@ -110,6 +110,9 @@ chimesFFKokkos<DeviceType>::chimesFFKokkos(const chimesFFKokkos &o) :
   d_dense3_mono(o.d_dense3_mono),
   c_dense3_mono(o.c_dense3_mono),
   dense3_mono_ok(o.dense3_mono_ok),
+  d_dense3_mono2(o.d_dense3_mono2),
+  c_dense3_mono2(o.c_dense3_mono2),
+  dense3_mono2_ok(o.dense3_mono2_ok),
   d_slot_2b(o.d_slot_2b),
   c_slot_2b(o.c_slot_2b),
   slot_tables_ok(o.slot_tables_ok),
@@ -988,6 +991,42 @@ void chimesFFKokkos<DeviceType>::build_grouped_tables()
           h_mview(t, q) = h_mono[(size_t) t * cube + q];
       Kokkos::deep_copy(d_dense3_mono, h_mview);
       c_dense3_mono = d_dense3_mono;
+    }
+
+    // The same rewrite applied to the ik axis of the jk-rewritten cube, for the
+    // team kernel's stage 2, which then needs no Chebyshev values of the k
+    // slot at all.  Its growth is that of both rewrites together.
+    {
+      std::vector<double> h_mono2((size_t) ntypes3 * cube, 0.0);
+      double amp2_num = 0.0;
+
+      for (int t = 0; t < ntypes3; t++)
+        for (int a = 0; a < dim; a++)
+          for (int c = 0; c < dim; c++) {
+            const size_t col = ((size_t) t * cube) + (size_t) a * dim * dim + c;
+
+            for (int p = 0; p < dim; p++) {
+              const double v = h_mono[col + (size_t) p * dim];
+
+              if (v == 0.0) continue;
+
+              for (int k = 0; k <= p; k++) h_mono2[col + (size_t) k * dim] += v * M[(size_t) p * dim + k];
+            }
+
+            for (int k = 0; k < dim; k++) amp2_num += fabs(h_mono2[col + (size_t) k * dim]);
+          }
+
+      dense3_mono2_ok = (mono_max_growth > 0.0) && (amp2_num <= mono_max_growth * amp_den);
+
+      if (dense3_mono2_ok) {
+        LAMMPS_NS::MemKK::realloc_kokkos(d_dense3_mono2, "chimes:dense3_mono2", ntypes3, cube);
+        auto h_m2view = Kokkos::create_mirror_view(d_dense3_mono2);
+        for (int t = 0; t < ntypes3; t++)
+          for (size_t q = 0; q < cube; q++)
+            h_m2view(t, q) = h_mono2[(size_t) t * cube + q];
+        Kokkos::deep_copy(d_dense3_mono2, h_m2view);
+        c_dense3_mono2 = d_dense3_mono2;
+      }
     }
 
     // The Horner evaluator is selected at compile time, so it cannot fall back
@@ -1970,7 +2009,7 @@ void chimesFFKokkos<DeviceType>::poly_3B_dense_streamed_pf(KK_FLOAT &e, KK_FLOAT
 template<class DeviceType>
 template<int ORDER>
 KOKKOS_INLINE_FUNCTION
-void chimesFFKokkos<DeviceType>::team3_build_G2(const int type_idx, const int r,
+void chimesFFKokkos<DeviceType>::team3_build_G2(const int type_idx, const int r, const bool mono,
                                                 const ChebyAxis &ax_ij,
                                                 KK_FLOAT (&G0)[MAX_3B_POLY],
                                                 KK_FLOAT (&Gd0)[MAX_3B_POLY],
@@ -1993,7 +2032,7 @@ void chimesFFKokkos<DeviceType>::team3_build_G2(const int type_idx, const int r,
   const int r1 = has1 ? r + 4 : r;
   if (r >= DIM) return;
 
-  auto coeffs = Kokkos::subview(c_dense3_params, type_idx, Kokkos::ALL);
+  auto coeffs = Kokkos::subview(mono ? c_dense3_mono2 : c_dense3_params, type_idx, Kokkos::ALL);
 
   KK_FLOAT cur0[DIM], cur1[DIM], nxt0[DIM], nxt1[DIM];
 #pragma unroll

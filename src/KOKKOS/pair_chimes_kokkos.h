@@ -625,6 +625,7 @@ class PairCHIMESKokkos : public PairCHIMES
   int team3b_mode = 1;
   static constexpr int team3b_tsize = 128;      // team size, a multiple of 64
   int t3_cap = 0, t3_nwave = 0, t3_eatom = 0, t3_vatom = 0, t3_parity = 0;
+  int t3_mono = 0;                              // stage 2 in the monomial basis (dense3_mono2)
   int t3_do2b = 0;              // the team kernel also evaluates the 2-body term
   int t3_team = 0;              // this step evaluates the 3-body term with the team kernel
   bool t3_clean[2];
