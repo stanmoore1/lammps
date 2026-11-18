@@ -28,9 +28,9 @@ PairStyle(chimesFF,PairCHIMES);
 
 #include "pair.h"
 
-#include <array>
-
 #include "chimesFF.h"
+
+#include <array>
 #include <cstdint>
 #include <vector>
 

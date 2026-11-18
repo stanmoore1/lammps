@@ -16,26 +16,19 @@
 ------------------------------------------------------------------------- */
 
 #include "pair_chimes.h"
+
 #include "atom.h"
 #include "comm.h"
 #include "domain.h"
 #include "error.h"
 #include "force.h"
-#include "group.h"
-#include "math.h"
-#include "math_const.h"
-#include "math_special.h"
 #include "memory.h"
-#include "mpi.h"
-#include "my_page.h"
 #include "neigh_list.h"
-#include "neigh_request.h"
 #include "neighbor.h"
-#include "stdio.h"
-#include "stdlib.h"
-#include "string.h"
 #include "update.h"
 
+#include <cmath>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -340,10 +333,9 @@ double PairCHIMES::min_periodic_width() const
 
 double PairCHIMES::init_one(int i, int j)
 {
-  // Sets the cutoff for each pair interaction.
-  // The maximum of the returned values are used to set outer cutoff for neighbor lists
-  // WARNING: This means linking won't work properly if 2-b interactions do not have larger cutoffs than all other
-  // higher bodied interactions!!
+  // The 2-body outer cutoff of the pair.  The neighbor list reaches the
+  // largest of them, so the clusters are found in it only if the 3- and
+  // 4-body cutoffs are not larger (coeff() warns if they are).
 
   if (setflag[i][j] == 0) error->all(FLERR, "All pair coeffs are not set");
 
@@ -811,9 +803,9 @@ void PairCHIMES::compute(int eflag, int vflag)
       j = jlist[jj] & NEIGHMASK;    // Index of the jj atom, extra bits stripped
       jtag = tag[j];                // Get j's global atom index (sort of like its "parent")
 
-      if (jtag <=
-          itag)    // only allow calculation for j<i, since we've requested a full neighbor list
-        continue;
+      // each pair once, from the atom with the lower ID, since the list is full
+
+      if (jtag <= itag) continue;
 
       // Get distance using ghost atoms... don't need MIC since we're using ghost atoms
 
@@ -1237,7 +1229,6 @@ void PairCHIMES::ev_tally_mb(int ninteractionatoms, const int *atmlist, double e
                              const double *stress)
 {
   // Assumes newton pair is always true
-  // Assumes a full neighbor list is always true (hard coded in pair_chimes.cpp)
   // Modeled after ev_tally_full and ev_tally3 (to get MB handling)
   // atmlist holds the ninteractionatoms local atom indices of the cluster.
 
