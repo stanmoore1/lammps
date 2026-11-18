@@ -3280,11 +3280,8 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESCompute2Body<NEIGHFL
   // Compute pressure, (in contrast to chimes_md) AFTER penalty has been added
 
   int atmidxlst[6][2];
-  if (EVFLAG && (eflag_atom || vflag_atom))
-  {
-    atmidxlst[0][0] = i;
-    atmidxlst[0][1] = j;
-  }
+  atmidxlst[0][0] = i;
+  atmidxlst[0][1] = j;
 
   if (EVFLAG)
     ev_tally_mb<NEIGHFLAG>(2, 1, atmidxlst, energy, stensor, ev);
@@ -3417,16 +3414,12 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESCompute3Body<NEIGHFL
   }
 
   int atmidxlst[6][2];
-
-  if (EVFLAG && (eflag_atom || vflag_atom))
-  {
-    atmidxlst[0][0] = i;
-    atmidxlst[0][1] = j;
-    atmidxlst[1][0] = i;
-    atmidxlst[1][1] = k;
-    atmidxlst[2][0] = j;
-    atmidxlst[2][1] = k;
-  }
+  atmidxlst[0][0] = i;
+  atmidxlst[0][1] = j;
+  atmidxlst[1][0] = i;
+  atmidxlst[1][1] = k;
+  atmidxlst[2][0] = j;
+  atmidxlst[2][1] = k;
 
   if (EVFLAG)
     ev_tally_mb<NEIGHFLAG>(3, 3, atmidxlst, energy, stensor, ev);
@@ -3499,21 +3492,18 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESCompute4Body<NEIGHFL
   }
 
   int atmidxlst[6][2];
-
-  if (EVFLAG && (eflag_atom || vflag_atom)) {
-    atmidxlst[0][0] = i;
-    atmidxlst[0][1] = j;
-    atmidxlst[1][0] = i;
-    atmidxlst[1][1] = k;
-    atmidxlst[2][0] = i;
-    atmidxlst[2][1] = l;
-    atmidxlst[3][0] = j;
-    atmidxlst[3][1] = k;
-    atmidxlst[4][0] = j;
-    atmidxlst[4][1] = l;
-    atmidxlst[5][0] = k;
-    atmidxlst[5][1] = l;
-  }
+  atmidxlst[0][0] = i;
+  atmidxlst[0][1] = j;
+  atmidxlst[1][0] = i;
+  atmidxlst[1][1] = k;
+  atmidxlst[2][0] = i;
+  atmidxlst[2][1] = l;
+  atmidxlst[3][0] = j;
+  atmidxlst[3][1] = k;
+  atmidxlst[4][0] = j;
+  atmidxlst[4][1] = l;
+  atmidxlst[5][0] = k;
+  atmidxlst[5][1] = l;
 
   if (EVFLAG)
     ev_tally_mb<NEIGHFLAG>(4, 6, atmidxlst, energy, stensor, ev);
@@ -4649,15 +4639,12 @@ void PairCHIMESKokkos<DeviceType>::eval_3body_global(const int i, const int j, c
   }
 
   int atmidxlst[6][2];
-
-  if (EVFLAG && (eflag_atom || vflag_atom)) {
-    atmidxlst[0][0] = i;
-    atmidxlst[0][1] = j;
-    atmidxlst[1][0] = i;
-    atmidxlst[1][1] = k;
-    atmidxlst[2][0] = j;
-    atmidxlst[2][1] = k;
-  }
+  atmidxlst[0][0] = i;
+  atmidxlst[0][1] = j;
+  atmidxlst[1][0] = i;
+  atmidxlst[1][1] = k;
+  atmidxlst[2][0] = j;
+  atmidxlst[2][1] = k;
 
   if (EVFLAG)
     ev_tally_mb<NEIGHFLAG>(3, 3, atmidxlst, energy, stensor, ev);
