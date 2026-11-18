@@ -986,7 +986,14 @@ void chimesFFKokkos<DeviceType>::build_grouped_tables()
 
     // Same gate the host uses, and the same member, so "pair_style chimesFF
     // exact yes" (which sets mono_max_growth to zero) reaches the device path too.
-    dense3_mono_ok = (mono_max_growth > 0.0) && (amp_num <= mono_max_growth * amp_den);
+    // With single-precision device arithmetic (KOKKOS_PREC mixed or single) the
+    // growth is paid against a 2^-24 unit round-off rather than 2^-53: the
+    // TATB model (growth near 1000) then loses a factor of 25 in force accuracy
+    // (|dF|/|F| up to 2e-3), so the device path takes the rewrite only for well
+    // conditioned models there.
+    const double max_growth = (sizeof(KK_FLOAT) < sizeof(double)) ?
+      std::min(mono_max_growth, CHIMES_MONO_MAX_GROWTH_SP) : mono_max_growth;
+    dense3_mono_ok = (max_growth > 0.0) && (amp_num <= max_growth * amp_den);
 
     if (dense3_mono_ok) {
       LAMMPS_NS::MemKK::realloc_kokkos(d_dense3_mono, "chimes:dense3_mono", ntypes3, cube);
@@ -1021,7 +1028,7 @@ void chimesFFKokkos<DeviceType>::build_grouped_tables()
             for (int k = 0; k < dim; k++) amp2_num += fabs(h_mono2[col + (size_t) k * dim]);
           }
 
-      dense3_mono2_ok = (mono_max_growth > 0.0) && (amp2_num <= mono_max_growth * amp_den);
+      dense3_mono2_ok = (max_growth > 0.0) && (amp2_num <= max_growth * amp_den);
 
       if (dense3_mono2_ok) {
         LAMMPS_NS::MemKK::realloc_kokkos(d_dense3_mono2, "chimes:dense3_mono2", ntypes3, cube);

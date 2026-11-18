@@ -36,6 +36,11 @@ constexpr int MAX_4B_POLY = 4;
 
 #define CHDIM 3 // The number of spatial dimensions.
 
+// Largest growth of the monomial rewrite of the 3-body cube (see
+// build_grouped_tables) the device path accepts with single-precision
+// arithmetic.
+constexpr double CHIMES_MONO_MAX_GROWTH_SP = 32.0;
+
 // The coefficients of get_fcut's Tersoff ramp series, a[k] and b[k] interleaved
 // (the same values), for team4b_fcut, which reads them from this table one pair
 // per step of a rolled loop instead of holding all twenty in registers.

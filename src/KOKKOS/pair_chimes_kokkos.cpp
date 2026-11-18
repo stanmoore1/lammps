@@ -4834,8 +4834,13 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
     // No owner can have more slots than its neighbor list has entries, so
     // the overflow pass is only needed when the capacity is below that.
     const int maxrow = (int) d_neighbors.extent(1);
+    // With single-precision arithmetic (KOKKOS_PREC mixed or single) a slot is
+    // half the size, and a margin of one slot is what lets six teams share a
+    // CU on TATB (four with the double-precision layout and its margin).
     const int seen = h_t3_maxns();
-    const int cap = (seen > 0) ? ((seen + 4 + 3) & ~3) : 128;
+    const int margin = (sizeof(KK_FLOAT) == 4) ? 1 : 4;
+    int cap = 128;
+    if (seen > 0) cap = (sizeof(KK_FLOAT) == 4) ? seen + margin : ((seen + margin + 3) & ~3);
     t3_cap = MIN(MIN(cap, 1024), MAX(maxrow, 1));
     // (stage 2 keeps row segment indices, up to cap * natmtyps, in 16 bits)
     t3_cap = MIN(t3_cap, MAX(1, 65535 / MAX(nt, 1)));

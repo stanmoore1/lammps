@@ -74,7 +74,9 @@ static constexpr int T4_UMAX = 3;     // most quadruplets per queued unit (2-bit
 // per unit only.
 #if defined(LMP_CHIMES_AMD_WAVE64_ARCH)
 static constexpr int T4_UMAX0 = 1;
-static constexpr int T4_TEAMS0 = 3;
+// With single-precision arithmetic the kernel fits four teams per CU in
+// registers (about 120 VGPRs) and its entries take half the shared memory.
+static constexpr int T4_TEAMS0 = (sizeof(KK_FLOAT) == 4) ? 4 : 3;
 #else
 static constexpr int T4_UMAX0 = 2;
 static constexpr int T4_TEAMS0 = 2;
@@ -1415,7 +1417,10 @@ void PairCHIMESKokkos<DeviceType>::team4b_select()
     // and what Kokkos reserves (8 * (team size + 2) bytes).  Shared memory is
     // allocated in 512-byte granules.
     const int nt = chimes_calculatorKK.natmtyps;
-    const int budget[2] = {(65536 / T4_TEAMS0) & ~511, 65536};
+    // At four teams per CU the share is one granule less than a quarter: the
+    // allocation is a few bytes over the layout total and would round up.
+    const int share0 = (T4_TEAMS0 >= 4) ? (65536 / T4_TEAMS0) - 512 : (65536 / T4_TEAMS0);
+    const int budget[2] = {share0 & ~511, 65536};
     int ecap2 = 0;                              // tier 0 at two teams per CU
     for (int t = 0; t < 2; t++) {
       const PairCHIMEST4Layout base = pair_chimes_t4_layout(0, t4_qcap, t4_tsize[t], nt, CF::T4_NBUCKET);
