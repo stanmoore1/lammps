@@ -656,7 +656,7 @@ void PairCHIMES::compute(int eflag, int vflag)
   int *type =
       atom->type;    // Acces to system atom types (countng starts from 1, chimesFF class expects counting from 0!)
   tagint *tag = atom->tag;    // Access to global atom indices (sort of like "parent" indices)
-  int itag, jtag;             // holds tags
+  tagint itag, jtag;          // holds tags
   double energy;              // pair energy
 
   // Set up vars controlling if energy/pressure (virial) contributions are computed
