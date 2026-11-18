@@ -18,6 +18,7 @@
 #include "pair_chimes.h"
 #include "atom.h"
 #include "comm.h"
+#include "domain.h"
 #include "error.h"
 #include "force.h"
 #include "group.h"
@@ -35,6 +36,7 @@
 #include "string.h"
 #include "update.h"
 
+#include <limits>
 #include <vector>
 
 using namespace LAMMPS_NS;
@@ -304,6 +306,36 @@ void PairCHIMES::init_style()
   // the atoms in the box.
 
   neighbor->add_request(this, NeighConst::REQ_FULL);
+
+  // The 2-body loop takes each pair from the atom with the lower ID, which
+  // leaves out the pairs of an atom with its own periodic images.  There are
+  // none within the cutoff if the box is wider than the largest 2-body cutoff.
+
+  const double width = min_periodic_width();
+
+  if (maxcut_2b >= width)
+    error->all(FLERR, Error::NOLASTLINE, "Pair style chimesFF requires a periodic box that is "
+               "wider than the largest 2-body cutoff {} of the ChIMES model in every periodic "
+               "direction, but it is only {} wide", maxcut_2b, width);
+}
+
+/* ----------------------------------------------------------------------
+   Smallest distance between opposite faces of the box in a periodic
+   direction, the largest double if there is none.  No two periodic images
+   of an atom are closer than this.
+------------------------------------------------------------------------- */
+
+double PairCHIMES::min_periodic_width() const
+{
+  const double *h_inv = domain->h_inv;
+  double width = std::numeric_limits<double>::max();
+
+  if (domain->xperiodic)
+    width = MIN(width, 1.0 / sqrt(h_inv[0] * h_inv[0] + h_inv[5] * h_inv[5] + h_inv[4] * h_inv[4]));
+  if (domain->yperiodic) width = MIN(width, 1.0 / sqrt(h_inv[1] * h_inv[1] + h_inv[3] * h_inv[3]));
+  if (domain->zperiodic && (domain->dimension == 3)) width = MIN(width, 1.0 / fabs(h_inv[2]));
+
+  return width;
 }
 
 double PairCHIMES::init_one(int i, int j)

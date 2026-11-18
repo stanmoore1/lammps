@@ -293,7 +293,8 @@ larger than the largest 2-body cutoff.
 
 The interaction of an atom with its own periodic images is not
 included, so the periodic box must be longer than the largest 2-body
-outer cutoff in every periodic direction.
+outer cutoff in every periodic direction.  LAMMPS stops with an error at
+the start of a run if it is not.
 
 When running on GPUs, the *chimesFF/kk* style supports polynomial
 orders of at most 12 for the 2-body terms, 8 for the 3-body terms, and

@@ -303,14 +303,7 @@ bool PairCHIMESKokkos<DeviceType>::mb_images_in_cutoff(double &cut, double &widt
   if (chimes_calculatorKK.poly_orders[1] > 0) cut = MAX(cut, maxcut_3b);
   if (chimes_calculatorKK.poly_orders[2] > 0) cut = MAX(cut, maxcut_4b);
 
-  const double *h_inv = domain->h_inv;
-  width = std::numeric_limits<double>::max();
-  if (domain->xperiodic)
-    width = MIN(width, 1.0 / sqrt(h_inv[0]*h_inv[0] + h_inv[5]*h_inv[5] + h_inv[4]*h_inv[4]));
-  if (domain->yperiodic)
-    width = MIN(width, 1.0 / sqrt(h_inv[1]*h_inv[1] + h_inv[3]*h_inv[3]));
-  if (domain->zperiodic && (domain->dimension == 3))
-    width = MIN(width, 1.0 / fabs(h_inv[2]));
+  width = min_periodic_width();
 
   // image distances are rounded, so a cutoff within rounding of the width counts
   return (cut > 0.0) && (cut * (1.0 + 1.0e-12) > width);

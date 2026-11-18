@@ -224,6 +224,7 @@ class PairCHIMES : public Pair {
     return dx * dx + dy * dy + dz * dz;
   }
   void set_chimes_type();
+  double min_periodic_width() const;
   void ev_tally_mb(int ninteractionatoms, const int *atmlist, double evdwl, const double *stress);
 
   // Neighbor list access used by build_mb_neighlists() and the 2-body loop.
