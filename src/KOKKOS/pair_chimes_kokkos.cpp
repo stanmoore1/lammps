@@ -3736,6 +3736,13 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
   // The same pass evaluates i's 2-body pairs when this kernel owns the
   // 2-body term (t3_do2b): the pairs neigh_2B_item would list for i, each
   // through Compute2Body's code.  j's share goes to f directly, i's to s_Fi.
+  // The reducing launch (EVFLAG == 1, a Kokkos parallel_reduce) may run
+  // several owners in turn on one team, with no barrier between them: a wave
+  // that has finished the previous owner must not clear s_Fi (rank 0, below)
+  // while another wave still flushes that owner's force, energy and virial
+  // from it.
+  if constexpr (EVFLAG == 1) team.team_barrier();
+
   if (rank == 0)
     for (int n = 0; n < 10; n++) s_Fi[n] = 0.0;
 
