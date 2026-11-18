@@ -152,8 +152,6 @@ void PairCHIMES::coeff(int narg, char **arg)
     error->all(FLERR, "Incorrect args for pair coefficients: pair style chimesFF expects "
                "\"pair_coeff * * <parameter file>\"");
 
-  chimesFF_paramfile = arg[2];
-
   // Look for the parameter file like for any other potential file: as
   // given, then in the folder named by the LAMMPS_POTENTIALS environment
   // variable.  Report its DATE and check its UNITS, if the file has them.

@@ -47,8 +47,6 @@ class PairCHIMES : public Pair {
 
   chimesCloseCount *close_count;
 
-  char *chimesFF_paramfile;    // ChIMES parameter file
-
   std::vector<int>
       chimes_type;    // For i = LMP atom type indx, chimes_type[i-1] gives the ChIMES parameter file type idx
 
