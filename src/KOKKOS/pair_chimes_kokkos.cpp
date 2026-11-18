@@ -3018,6 +3018,8 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   if (vflag_fdotr) pair_virial_fdotr_compute(this);
 
   if (eflag_atom) {
+    if (need_dup)
+      Kokkos::Experimental::contribute(d_eatom, dup_eatom);
     k_eatom.template modify<DeviceType>();
     k_eatom.sync_host();
   }
@@ -3037,6 +3039,7 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
 
   if (need_dup) {
     dup_f     = {};
+    dup_eatom = {};
     dup_vatom = {};
   }
 }
