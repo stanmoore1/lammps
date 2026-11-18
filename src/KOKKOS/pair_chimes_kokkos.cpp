@@ -2939,11 +2939,6 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
     ndup_vatom = Kokkos::Experimental::create_scatter_view<Kokkos::Experimental::ScatterSum, Kokkos::Experimental::ScatterNonDuplicated>(d_vatom);
   }
 
-  // Build the ChIMES many-body neighbor lists.. only do so when LAMMPS neighborlist has been updated
-
-  if (0 && chimes_calculatorKK.rank == 0)
-    std::cout << "Updating chimesFF neighbor lists..." << std::endl;
-
   team4b_select();
 
   // chimesFF's cluster selection where the faster builds would differ from it
