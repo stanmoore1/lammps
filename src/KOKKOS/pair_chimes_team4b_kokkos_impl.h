@@ -477,7 +477,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
       }
       e[EO_FC] = fc;
       e[EO_FC+1] = fcd;
-      e[EO_R] = 1.0 / r;
+      e[EO_R] = static_cast<KK_FLOAT>(1.0) / r;
       e[EO_A] = 0.0;
 
       const uint64_t bit = 1ull << s;
@@ -628,7 +628,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
     }
     e[EO_FC] = fc;
     e[EO_FC+1] = fcd;
-    e[EO_R] = 1.0 / r;
+    e[EO_R] = static_cast<KK_FLOAT>(1.0) / r;
     e[EO_A] = 0.0;
   }
 
@@ -1089,7 +1089,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
 
   for (int p = tr; p < np; p += ts) {
     const KK_FLOAT A = ent[(ns + p) * ES + EO_A];
-    if (A == 0.0) continue;
+    if (A == static_cast<KK_FLOAT>(0.0)) continue;
     const int u = pair_chimes_t4_row(pbase, ns, p);
     const int v = pair_chimes_t4_select(adjb[u] & pair_chimes_t4_above(u), p - pbase[u]);
     for (int d = 0; d < 3; d++) {
@@ -1125,7 +1125,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
     const KK_FLOAT f0 = vv[3*s+0] - A * dr[0];
     const KK_FLOAT f1 = vv[3*s+1] - A * dr[1];
     const KK_FLOAT f2 = vv[3*s+2] - A * dr[2];
-    if ((f0 != 0.0) || (f1 != 0.0) || (f2 != 0.0)) {
+    if ((f0 != static_cast<KK_FLOAT>(0.0)) || (f1 != static_cast<KK_FLOAT>(0.0)) || (f2 != static_cast<KK_FLOAT>(0.0))) {
       const int n = sidx[s];
       a_f(n,0) += f0;
       a_f(n,1) += f1;

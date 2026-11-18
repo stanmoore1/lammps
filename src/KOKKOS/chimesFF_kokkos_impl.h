@@ -48,6 +48,8 @@ chimesFFKokkos<DeviceType>::chimesFFKokkos(const chimesFFKokkos &o) :
   vflag(o.vflag),
   d_morse_var(o.d_morse_var),
   c_morse_var(o.c_morse_var),
+  smooth_kk(o.smooth_kk),
+  fcut_var_kk(o.fcut_var_kk),
   d_energy_offsets(o.d_energy_offsets),
   c_energy_offsets(o.c_energy_offsets),
   d_atom_int_pair_map(o.d_atom_int_pair_map),
@@ -225,6 +227,9 @@ void chimesFFKokkos<DeviceType>::read_parameters(std::string paramfile)
 
   d_penalty_params[0] = penalty_params[0];
   d_penalty_params[1] = penalty_params[1];
+
+  smooth_kk = inner_smooth_distance;
+  fcut_var_kk = fcut_var;
 
 
   // ncoeffs_2b
@@ -1169,12 +1174,12 @@ void chimesFFKokkos<DeviceType>::set_polys_out_of_range(KK_FLOAT* Tn, KK_FLOAT* 
   // Start the derivative setup. Set the first two 1st-kind Cheby's equal to the first two of the 2nd-kind
 
   Tnd[0] = 1.0;
-  Tnd[1] = 2.0 * x;
+  Tnd[1] = static_cast<KK_FLOAT>(2.0) * x;
 
   // Use recursion to set up the higher n-value Tn and Tnd's
   for (int i = 2; i <= poly_order; i++) {
-    Tn[i] = 2.0 * x * Tn[i-1] - Tn[i-2];
-    Tnd[i] = 2.0 * x * Tnd[i-1] - Tnd[i-2];
+    Tn[i] = static_cast<KK_FLOAT>(2.0) * x * Tn[i-1] - Tn[i-2];
+    Tnd[i] = static_cast<KK_FLOAT>(2.0) * x * Tnd[i-1] - Tnd[i-2];
   }
 
   // Now multiply by n to convert Tnd's to actual derivatives of Tn
@@ -1185,11 +1190,11 @@ void chimesFFKokkos<DeviceType>::set_polys_out_of_range(KK_FLOAT* Tn, KK_FLOAT* 
   Tnd[0] = 0.0;
 
   // Exponential damping of the derivative.
-  const KK_FLOAT damp_fac = exp((dx-inner_cutoff) / inner_smooth_distance);
+  const KK_FLOAT damp_fac = exp((dx-inner_cutoff) / smooth_kk);
 
   // Correct Tn outside of the range using the damping factor.
   for (int i = 0 ; i <= poly_order ; i++) {
-    Tn[i] += inner_smooth_distance * (damp_fac-1.0)  * Tnd[i];
+    Tn[i] += smooth_kk * (damp_fac-static_cast<KK_FLOAT>(1.0))  * Tnd[i];
     Tnd[i] *= damp_fac;
   }
 }
@@ -1330,7 +1335,7 @@ void chimesFFKokkos<DeviceType>::compute_2B(const KK_FLOAT dx, const KK_FLOAT* d
   KK_FLOAT E_penalty = 0.0;
   get_penalty(dx, pair_idx, E_penalty, force_scalar);
 
-  if (E_penalty > 0.0 )
+  if (E_penalty > static_cast<KK_FLOAT>(0.0) )
   {
     if (eflag)
       energy += E_penalty;
@@ -1768,17 +1773,17 @@ void chimesFFKokkos<DeviceType>::compute_2B_dense(const KK_FLOAT dx, const KK_FL
     const KK_FLOAT inner_cutoff = c_chimes_2b_cutoff(pair_idx,0);
     const KK_FLOAT outer_cutoff = c_chimes_2b_cutoff(pair_idx,1);
 
-    const KK_FLOAT inv_morse = 1.0 / morse;
+    const KK_FLOAT inv_morse = static_cast<KK_FLOAT>(1.0) / morse;
 
     const KK_FLOAT x_min = exp(-inner_cutoff * inv_morse);
     const KK_FLOAT x_max = exp(-outer_cutoff * inv_morse);
 
-    const KK_FLOAT x_avg   = 0.5 * (x_max + x_min);
-    KK_FLOAT x_diff  = 0.5 * (x_max - x_min);
+    const KK_FLOAT x_avg   = static_cast<KK_FLOAT>(0.5) * (x_max + x_min);
+    KK_FLOAT x_diff  = static_cast<KK_FLOAT>(0.5) * (x_max - x_min);
 
     x_diff *= -1.0; // Special for Morse style
 
-    const KK_FLOAT inv_x_diff = 1.0 / x_diff;
+    const KK_FLOAT inv_x_diff = static_cast<KK_FLOAT>(1.0) / x_diff;
 
     KK_FLOAT dxc = dx;
     const bool out_of_range = (dxc < inner_cutoff);
@@ -1791,13 +1796,13 @@ void chimesFFKokkos<DeviceType>::compute_2B_dense(const KK_FLOAT dx, const KK_FL
     Tn[0] = 1.0;
     Tn[1] = x;
     Tnd[0] = 1.0;
-    Tnd[1] = 2.0 * x;
+    Tnd[1] = static_cast<KK_FLOAT>(2.0) * x;
 
 #pragma unroll
     for (int i = 2; i < NP; i++) {
       if (i <= order) {
-        Tn[i]  = 2.0 * x *  Tn[i-1] -  Tn[i-2];
-        Tnd[i] = 2.0 * x * Tnd[i-1] - Tnd[i-2];
+        Tn[i]  = static_cast<KK_FLOAT>(2.0) * x *  Tn[i-1] -  Tn[i-2];
+        Tnd[i] = static_cast<KK_FLOAT>(2.0) * x * Tnd[i-1] - Tnd[i-2];
       } else {
         Tn[i] = 0.0;
         Tnd[i] = 0.0;
@@ -1812,12 +1817,12 @@ void chimesFFKokkos<DeviceType>::compute_2B_dense(const KK_FLOAT dx, const KK_FL
 
     if (out_of_range) {
       // set_polys_out_of_range's damping, dx being the undamped distance
-      const KK_FLOAT damp_fac = exp((dx-inner_cutoff) / inner_smooth_distance);
+      const KK_FLOAT damp_fac = exp((dx-inner_cutoff) / smooth_kk);
 
 #pragma unroll
       for (int i = 0; i < NP; i++) {
         if (i <= order) {
-          Tn[i] += inner_smooth_distance * (damp_fac-1.0)  * Tnd[i];
+          Tn[i] += smooth_kk * (damp_fac-static_cast<KK_FLOAT>(1.0))  * Tnd[i];
           Tnd[i] *= damp_fac;
         }
       }
@@ -1862,7 +1867,7 @@ void chimesFFKokkos<DeviceType>::compute_2B_dense(const KK_FLOAT dx, const KK_FL
   KK_FLOAT E_penalty = 0.0;
   get_penalty(dx, pair_idx, E_penalty, force_scalar);
 
-  if (E_penalty > 0.0 )
+  if (E_penalty > static_cast<KK_FLOAT>(0.0) )
   {
     if (eflag)
       energy += E_penalty;
@@ -1911,14 +1916,14 @@ void chimesFFKokkos<DeviceType>::fill_cheby_from_axis(KK_FLOAT (&Tn)[NARR], KK_F
 
   if constexpr (ORDER >= 1) {
     Tn[1] = x;
-    Tnd[1] = 2.0 * x;
+    Tnd[1] = static_cast<KK_FLOAT>(2.0) * x;
   }
 
   if constexpr (ORDER >= 2) {
 #pragma unroll
     for (int i = 2; i <= ORDER; i++) {
-      Tn[i]  = 2.0 * x *  Tn[i-1] -  Tn[i-2];
-      Tnd[i] = 2.0 * x * Tnd[i-1] - Tnd[i-2];
+      Tn[i]  = static_cast<KK_FLOAT>(2.0) * x *  Tn[i-1] -  Tn[i-2];
+      Tnd[i] = static_cast<KK_FLOAT>(2.0) * x * Tnd[i-1] - Tnd[i-2];
     }
   }
 
@@ -1928,7 +1933,7 @@ void chimesFFKokkos<DeviceType>::fill_cheby_from_axis(KK_FLOAT (&Tn)[NARR], KK_F
 
   Tnd[0] = 0.0;
 
-  if (ax.damp_fac != 1.0) {
+  if (ax.damp_fac != static_cast<KK_FLOAT>(1.0)) {
 #pragma unroll
     for (int i = 0; i <= ORDER; i++) {
       Tn[i] += ax.damp_add * Tnd[i];
@@ -2100,13 +2105,13 @@ void chimesFFKokkos<DeviceType>::team3_cheby_elem(const ChebyAxis &ax, const int
   // (tp, tc) = (Tn[i-1], Tn[i]) and (up, uc) = the second-kind values the
   // derivative array holds before its conversion, after step i.
   KK_FLOAT tp = 1.0, tc = x;
-  KK_FLOAT up = 1.0, uc = 2.0 * x;
+  KK_FLOAT up = static_cast<KK_FLOAT>(1.0), uc = static_cast<KK_FLOAT>(2.0) * x;
 
 #pragma unroll
   for (int i = 2; i < DIM; i++) {
     if (i <= r) {
-      const KK_FLOAT tn_new = 2.0 * x * tc - tp;
-      const KK_FLOAT un_new = 2.0 * x * uc - up;
+      const KK_FLOAT tn_new = static_cast<KK_FLOAT>(2.0) * x * tc - tp;
+      const KK_FLOAT un_new = static_cast<KK_FLOAT>(2.0) * x * uc - up;
       tp = tc;  tc = tn_new;
       up = uc;  uc = un_new;
     }
@@ -2115,7 +2120,7 @@ void chimesFFKokkos<DeviceType>::team3_cheby_elem(const ChebyAxis &ax, const int
   tn = (r == 0) ? 1.0 : tc;
   tnd = (r == 0) ? 0.0 : r * ax.dx_dr * up;
 
-  if (ax.damp_fac != 1.0) {
+  if (ax.damp_fac != static_cast<KK_FLOAT>(1.0)) {
     tn += ax.damp_add * tnd;
     tnd *= ax.damp_fac;
   }
@@ -3101,7 +3106,7 @@ void chimesFFKokkos<DeviceType>::poly_3B_dense_template(KK_FLOAT &e, KK_FLOAT &f
 
       for (int k = 0; k < MAX_POLY; k++) {
         const KK_FLOAT coeff = c_chimes_3b_params_tripidx[count];
-        if (coeff != 0.0) {
+        if (coeff != static_cast<KK_FLOAT>(0.0)) {
           const KK_FLOAT tn_jk = Tn_jk[k];
           const KK_FLOAT tnd_jk = Tnd_jk[k];
 
@@ -3201,7 +3206,7 @@ void chimesFFKokkos<DeviceType>::poly_3B_dense_loop1(int max_poly, KK_FLOAT &e, 
     int n = count % max_poly;
 
     const KK_FLOAT coeff = c_chimes_3b_params_tripidx[count];
-    if (coeff != 0.0) {
+    if (coeff != static_cast<KK_FLOAT>(0.0)) {
       const KK_FLOAT tn_ij = Tn_ij[l];
       const KK_FLOAT tnd_ij = Tnd_ij[l];
       const KK_FLOAT tn_ik = Tn_ik[m];
@@ -3241,7 +3246,7 @@ void chimesFFKokkos<DeviceType>::poly_3B_dense_loop2(int max_poly, KK_FLOAT &e, 
 
       for (int k = 0; k < max_poly; k++) {
         const KK_FLOAT coeff = c_chimes_3b_params_tripidx[count];
-        if (coeff != 0.0) {
+        if (coeff != static_cast<KK_FLOAT>(0.0)) {
           const KK_FLOAT tn_jk = Tn_jk[k];
           const KK_FLOAT tnd_jk = Tnd_jk[k];
 

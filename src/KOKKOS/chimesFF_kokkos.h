@@ -114,6 +114,11 @@ class chimesFFKokkos : public chimesFF
   typename AT::t_kkfloat_1d_const_um c_morse_var;
 
   KK_FLOAT d_penalty_params[2]; // [2];  Second dimension: [0] = A_pen, [1] = d_pen
+
+  // inner_smooth_distance and fcut_var in the device arithmetic's precision
+  // (the base class keeps them in double), so a mixed-precision build does
+  // not evaluate the expressions that use them in double
+  KK_FLOAT smooth_kk = 0.0, fcut_var_kk = 0.0;
   typename AT::t_kkfloat_1d d_energy_offsets; // [natmtyps]; Single atom ChIMES energies
   typename AT::t_kkfloat_1d_const_um c_energy_offsets;
 
@@ -512,8 +517,8 @@ class chimesFFKokkos : public chimesFF
   void team3_damp(const KK_FLOAT r, const int pair_idx, ChebyAxis &ax) const
   {
     const KK_FLOAT inner_cutoff = c_team3_cut(pair_idx,0);
-    ax.damp_fac = exp((r - inner_cutoff) / inner_smooth_distance);
-    ax.damp_add = inner_smooth_distance * (ax.damp_fac - 1.0);
+    ax.damp_fac = exp((r - inner_cutoff) / smooth_kk);
+    ax.damp_add = smooth_kk * (ax.damp_fac - static_cast<KK_FLOAT>(1.0));
   }
 
   // Fill the stored Chebyshev arrays from a cached axis.  Every expression is
@@ -690,12 +695,12 @@ class chimesFFKokkos : public chimesFF
   void team4b_axis(const KK_FLOAT morse, const KK_FLOAT inner, const KK_FLOAT outer,
                    KK_FLOAT &inv_morse, KK_FLOAT &x_avg, KK_FLOAT &inv_x_diff)
   {
-    inv_morse = 1.0 / morse;
+    inv_morse = static_cast<KK_FLOAT>(1.0) / morse;
     const KK_FLOAT x_min = exp(-inner * inv_morse);
     const KK_FLOAT x_max = exp(-outer * inv_morse);
-    x_avg = 0.5 * (x_max + x_min);
-    const KK_FLOAT x_diff = -0.5 * (x_max - x_min);   // negated: special for Morse style
-    inv_x_diff = 1.0 / x_diff;
+    x_avg = static_cast<KK_FLOAT>(0.5) * (x_max + x_min);
+    const KK_FLOAT x_diff = -static_cast<KK_FLOAT>(0.5) * (x_max - x_min);   // negated: special for Morse style
+    inv_x_diff = static_cast<KK_FLOAT>(1.0) / x_diff;
   }
 
   template<int NB>
@@ -720,14 +725,14 @@ class chimesFFKokkos : public chimesFF
 
     if constexpr (ORDER >= 1) {
       Tn[1] = x;
-      Tnd[1] = 2.0 * x;
+      Tnd[1] = static_cast<KK_FLOAT>(2.0) * x;
     }
 
     if constexpr (ORDER >= 2) {
 #pragma unroll
       for (int i = 2; i <= ORDER; i++) {
-        Tn[i]  = 2.0 * x *  Tn[i-1] -  Tn[i-2];
-        Tnd[i] = 2.0 * x * Tnd[i-1] - Tnd[i-2];
+        Tn[i]  = static_cast<KK_FLOAT>(2.0) * x *  Tn[i-1] -  Tn[i-2];
+        Tnd[i] = static_cast<KK_FLOAT>(2.0) * x * Tnd[i-1] - Tnd[i-2];
       }
     }
 
@@ -738,11 +743,11 @@ class chimesFFKokkos : public chimesFF
     Tnd[0] = 0.0;
 
     if (out_of_range) {
-      const KK_FLOAT damp_fac = exp((dx_orig - inner) / inner_smooth_distance);
+      const KK_FLOAT damp_fac = exp((dx_orig - inner) / smooth_kk);
 
 #pragma unroll
       for (int i = 0; i <= ORDER; i++) {
-        Tn[i] += inner_smooth_distance * (damp_fac - 1.0) * Tnd[i];
+        Tn[i] += smooth_kk * (damp_fac - static_cast<KK_FLOAT>(1.0)) * Tnd[i];
         Tnd[i] *= damp_fac;
       }
     }
@@ -765,7 +770,7 @@ class chimesFFKokkos : public chimesFF
     }
 
     constexpr KK_FLOAT PI_PHASE = 6.587282140275116e-14;    // see get_fcut
-    const KK_FLOAT THRESH = outer_cutoff - fcut_var*outer_cutoff;
+    const KK_FLOAT THRESH = outer_cutoff - fcut_var_kk*outer_cutoff;
 
     if (dx < THRESH) {
       fcut = 1.0;
@@ -775,8 +780,8 @@ class chimesFFKokkos : public chimesFF
       fcutderiv = 0.0;
     } else {
       const KK_FLOAT fcut_span = outer_cutoff - THRESH;
-      const KK_FLOAT fcut_dscale = 1.0 / fcut_span;
-      const KK_FLOAT fcut_mid = 0.5*(THRESH + outer_cutoff) - PI_PHASE*fcut_span;
+      const KK_FLOAT fcut_dscale = static_cast<KK_FLOAT>(1.0) / fcut_span;
+      const KK_FLOAT fcut_mid = static_cast<KK_FLOAT>(0.5)*(THRESH + outer_cutoff) - PI_PHASE*fcut_span;
 
       const KK_FLOAT s = (dx - fcut_mid) * fcut_dscale;
       const KK_FLOAT y = s*s;
@@ -789,8 +794,8 @@ class chimesFFKokkos : public chimesFF
         q = q*y + CHIMES_FCUT_AB[2*k+1];
       }
 
-      fcut = 0.5 - 0.5 * (p * s);
-      fcutderiv = -0.5 * q * fcut_dscale;
+      fcut = static_cast<KK_FLOAT>(0.5) - static_cast<KK_FLOAT>(0.5) * (p * s);
+      fcutderiv = -static_cast<KK_FLOAT>(0.5) * q * fcut_dscale;
     }
   }
 
@@ -964,10 +969,10 @@ KOKKOS_INLINE_FUNCTION
 void chimesFFKokkos<DeviceType>::get_fcut(const KK_FLOAT dx, const KK_FLOAT outer_cutoff, KK_FLOAT & fcut, KK_FLOAT & fcutderiv) const
 {
   if (fcut_type == fcutType::CUBIC) {
-    const KK_FLOAT fcut0 = (1.0 - dx/outer_cutoff);
+    const KK_FLOAT fcut0 = (static_cast<KK_FLOAT>(1.0) - dx/outer_cutoff);
     fcut = fcut0*fcut0*fcut0;               // was pow(fcut0,3.0)
     fcutderiv = fcut0*fcut0;                // was pow(fcut0,2.0)
-    fcutderiv *= -1.0 * 3.0 /outer_cutoff;
+    fcutderiv *= -static_cast<KK_FLOAT>(1.0) * static_cast<KK_FLOAT>(3.0) /outer_cutoff;
   } else if (fcut_type == fcutType::TERSOFF) {
 
     // The modified-sine ramp is evaluated from a Taylor series of sin(pi*s)
@@ -996,7 +1001,7 @@ void chimesFFKokkos<DeviceType>::get_fcut(const KK_FLOAT dx, const KK_FLOAT oute
       6.06193647498415311148e-03, -3.28730301717777937277e-04,
       1.35184918025235052707e-05, -4.36020150948673113306e-07};
 
-    const KK_FLOAT THRESH = outer_cutoff - fcut_var*outer_cutoff;
+    const KK_FLOAT THRESH = outer_cutoff - fcut_var_kk*outer_cutoff;
 
     if (dx < THRESH) {         // Case 1: distance is less than the fcut kick-in distance
       fcut = 1.0;
@@ -1006,8 +1011,8 @@ void chimesFFKokkos<DeviceType>::get_fcut(const KK_FLOAT dx, const KK_FLOAT oute
       fcutderiv = 0.0;
     } else {                   // Case 3: modified sine ramp, evaluated as a series
       const KK_FLOAT fcut_span = outer_cutoff - THRESH;
-      const KK_FLOAT fcut_dscale = 1.0 / fcut_span;
-      const KK_FLOAT fcut_mid = 0.5*(THRESH + outer_cutoff) - PI_PHASE*fcut_span;
+      const KK_FLOAT fcut_dscale = static_cast<KK_FLOAT>(1.0) / fcut_span;
+      const KK_FLOAT fcut_mid = static_cast<KK_FLOAT>(0.5)*(THRESH + outer_cutoff) - PI_PHASE*fcut_span;
 
       const KK_FLOAT s = (dx - fcut_mid) * fcut_dscale;
       const KK_FLOAT y = s*s;
@@ -1019,8 +1024,8 @@ void chimesFFKokkos<DeviceType>::get_fcut(const KK_FLOAT dx, const KK_FLOAT oute
         q = q*y + b[k];
       }
 
-      fcut = 0.5 - 0.5 * (p * s);             // 0.5 + 0.5*sin(fcut0), fcut0 = pi*s + pi/2
-      fcutderiv = -0.5 * q * fcut_dscale;     // 0.5*cos(fcut0)*d(fcut0)/ddx
+      fcut = static_cast<KK_FLOAT>(0.5) - static_cast<KK_FLOAT>(0.5) * (p * s);             // 0.5 + 0.5*sin(fcut0), fcut0 = pi*s + pi/2
+      fcutderiv = -static_cast<KK_FLOAT>(0.5) * q * fcut_dscale;     // 0.5*cos(fcut0)*d(fcut0)/ddx
     }
   }
 }
@@ -1040,10 +1045,10 @@ void chimesFFKokkos<DeviceType>::get_penalty(const KK_FLOAT dx, const int& pair_
     r_penalty = c_chimes_2b_cutoff(pair_idx,0) + d_penalty_params[0] - dx;
   }
 
-  if (r_penalty > 0.0) {
+  if (r_penalty > static_cast<KK_FLOAT>(0.0)) {
     E_penalty    = r_penalty * r_penalty * r_penalty * d_penalty_params[1];
 
-    force_scalar = -3.0 * r_penalty * r_penalty * d_penalty_params[1];
+    force_scalar = -static_cast<KK_FLOAT>(3.0) * r_penalty * r_penalty * d_penalty_params[1];
   }
 }
 
@@ -1100,11 +1105,11 @@ void chimesFFKokkos<DeviceType>::set_cheby_polys_slot(KK_FLOAT (&Tn)[NARR], KK_F
   Tnd[0] = 0.0;
 
   if (out_of_range) {
-    const KK_FLOAT damp_fac = exp((dx_orig - inner_cutoff) / inner_smooth_distance);
+    const KK_FLOAT damp_fac = exp((dx_orig - inner_cutoff) / smooth_kk);
 
 #pragma unroll
     for (int i = 0; i <= ORDER; i++) {
-      Tn[i] += inner_smooth_distance * (damp_fac - 1.0) * Tnd[i];
+      Tn[i] += smooth_kk * (damp_fac - static_cast<KK_FLOAT>(1.0)) * Tnd[i];
       Tnd[i] *= damp_fac;
     }
   }
@@ -1121,15 +1126,15 @@ void chimesFFKokkos<DeviceType>::set_cheby_polys(KK_FLOAT (&Tn)[NARR], KK_FLOAT 
 {
   static_assert(ORDER < NARR, "Chebyshev order exceeds array bound");
 
-  const KK_FLOAT inv_morse = 1.0 / morse;
+  const KK_FLOAT inv_morse = static_cast<KK_FLOAT>(1.0) / morse;
 
   const KK_FLOAT x_min = exp(-inner_cutoff * inv_morse);
   const KK_FLOAT x_max = exp(-outer_cutoff * inv_morse);
 
-  const KK_FLOAT x_avg  = 0.5 * (x_max + x_min);
-  const KK_FLOAT x_diff = -0.5 * (x_max - x_min);   // negated: special for Morse style
+  const KK_FLOAT x_avg  = static_cast<KK_FLOAT>(0.5) * (x_max + x_min);
+  const KK_FLOAT x_diff = -static_cast<KK_FLOAT>(0.5) * (x_max - x_min);   // negated: special for Morse style
 
-  const KK_FLOAT inv_x_diff = 1.0 / x_diff;
+  const KK_FLOAT inv_x_diff = static_cast<KK_FLOAT>(1.0) / x_diff;
 
   const KK_FLOAT dx_orig = dx;
   const bool out_of_range = (dx < inner_cutoff);
@@ -1144,14 +1149,14 @@ void chimesFFKokkos<DeviceType>::set_cheby_polys(KK_FLOAT (&Tn)[NARR], KK_FLOAT 
 
   if constexpr (ORDER >= 1) {
     Tn[1] = x;
-    Tnd[1] = 2.0 * x;
+    Tnd[1] = static_cast<KK_FLOAT>(2.0) * x;
   }
 
   if constexpr (ORDER >= 2) {
 #pragma unroll
     for (int i = 2; i <= ORDER; i++) {
-      Tn[i]  = 2.0 * x *  Tn[i-1] -  Tn[i-2];
-      Tnd[i] = 2.0 * x * Tnd[i-1] - Tnd[i-2];
+      Tn[i]  = static_cast<KK_FLOAT>(2.0) * x *  Tn[i-1] -  Tn[i-2];
+      Tnd[i] = static_cast<KK_FLOAT>(2.0) * x * Tnd[i-1] - Tnd[i-2];
     }
   }
 
@@ -1164,11 +1169,11 @@ void chimesFFKokkos<DeviceType>::set_cheby_polys(KK_FLOAT (&Tn)[NARR], KK_FLOAT 
   if (out_of_range) {
     // Inside the inner cutoff the derivative is damped continuously to zero;
     // x, exprlen and dx_dr above were evaluated at the inner cutoff.
-    const KK_FLOAT damp_fac = exp((dx_orig - inner_cutoff) / inner_smooth_distance);
+    const KK_FLOAT damp_fac = exp((dx_orig - inner_cutoff) / smooth_kk);
 
 #pragma unroll
     for (int i = 0; i <= ORDER; i++) {
-      Tn[i] += inner_smooth_distance * (damp_fac - 1.0) * Tnd[i];
+      Tn[i] += smooth_kk * (damp_fac - static_cast<KK_FLOAT>(1.0)) * Tnd[i];
       Tnd[i] *= damp_fac;
     }
   }
@@ -1183,15 +1188,15 @@ chimesFFKokkos<DeviceType>::init_cheby_axis(KK_FLOAT dx, const KK_FLOAT morse,
 // expression here is copied verbatim from that function so that the streamed
 // values are bitwise identical to the stored ones.
 {
-  const KK_FLOAT inv_morse = 1.0 / morse;
+  const KK_FLOAT inv_morse = static_cast<KK_FLOAT>(1.0) / morse;
 
   const KK_FLOAT x_min = exp(-inner_cutoff * inv_morse);
   const KK_FLOAT x_max = exp(-outer_cutoff * inv_morse);
 
-  const KK_FLOAT x_avg  = 0.5 * (x_max + x_min);
-  const KK_FLOAT x_diff = -0.5 * (x_max - x_min);   // negated: special for Morse style
+  const KK_FLOAT x_avg  = static_cast<KK_FLOAT>(0.5) * (x_max + x_min);
+  const KK_FLOAT x_diff = -static_cast<KK_FLOAT>(0.5) * (x_max - x_min);   // negated: special for Morse style
 
-  const KK_FLOAT inv_x_diff = 1.0 / x_diff;
+  const KK_FLOAT inv_x_diff = static_cast<KK_FLOAT>(1.0) / x_diff;
 
   const KK_FLOAT dx_orig = dx;
   const bool out_of_range = (dx < inner_cutoff);
@@ -1201,14 +1206,14 @@ chimesFFKokkos<DeviceType>::init_cheby_axis(KK_FLOAT dx, const KK_FLOAT morse,
 
   ChebyAxis ax;
   ax.x = (exprlen - x_avg) * inv_x_diff;
-  ax.x2 = 2.0 * ax.x;                   // exact: scaling by a power of two
+  ax.x2 = static_cast<KK_FLOAT>(2.0) * ax.x;                   // exact: scaling by a power of two
   ax.dx_dr = (-exprlen * inv_morse) * inv_x_diff;
 
   if (out_of_range) {
     // Inside the inner cutoff the derivative is damped continuously to zero;
     // x, exprlen and dx_dr above were evaluated at the inner cutoff.
-    ax.damp_fac = exp((dx_orig - inner_cutoff) / inner_smooth_distance);
-    ax.damp_add = inner_smooth_distance * (ax.damp_fac - 1.0);
+    ax.damp_fac = exp((dx_orig - inner_cutoff) / smooth_kk);
+    ax.damp_add = smooth_kk * (ax.damp_fac - static_cast<KK_FLOAT>(1.0));
   } else {
     // Neutral values, so the epilogue can be applied unconditionally: adding 0.0
     // and multiplying by 1.0 are exact, which keeps the in-range path unchanged
@@ -1245,8 +1250,8 @@ chimesFFKokkos<DeviceType>::init_cheby_axis_slot(KK_FLOAT dx, const int slot_row
   ax.dx_dr = (-exprlen * inv_morse) * inv_x_diff;
 
   if (out_of_range) {
-    ax.damp_fac = exp((dx_orig - inner_cutoff) / inner_smooth_distance);
-    ax.damp_add = inner_smooth_distance * (ax.damp_fac - 1.0);
+    ax.damp_fac = exp((dx_orig - inner_cutoff) / smooth_kk);
+    ax.damp_add = smooth_kk * (ax.damp_fac - static_cast<KK_FLOAT>(1.0));
   } else {
     ax.damp_fac = 1.0;
     ax.damp_add = 0.0;
@@ -1307,17 +1312,17 @@ void chimesFFKokkos<DeviceType>::set_cheby_polys(KK_FLOAT* Tn, KK_FLOAT* Tnd, KK
   // reciprocate once and multiply: GPU double-precision division is many times
   // the cost of a multiply, and this runs 3x per 3-body / 6x per 4-body cluster.
 
-  const KK_FLOAT inv_morse = 1.0 / morse;
+  const KK_FLOAT inv_morse = static_cast<KK_FLOAT>(1.0) / morse;
 
   const KK_FLOAT x_min = exp(-inner_cutoff * inv_morse);
   const KK_FLOAT x_max = exp(-outer_cutoff * inv_morse);
 
-  const KK_FLOAT x_avg   = 0.5 * (x_max + x_min);
-  KK_FLOAT x_diff  = 0.5 * (x_max - x_min);
+  const KK_FLOAT x_avg   = static_cast<KK_FLOAT>(0.5) * (x_max + x_min);
+  KK_FLOAT x_diff  = static_cast<KK_FLOAT>(0.5) * (x_max - x_min);
 
   x_diff *= -1.0; // Special for Morse style
 
-  const KK_FLOAT inv_x_diff = 1.0 / x_diff;
+  const KK_FLOAT inv_x_diff = static_cast<KK_FLOAT>(1.0) / x_diff;
 
   bool out_of_range;
   const KK_FLOAT dx_orig = dx;
@@ -1356,13 +1361,13 @@ void chimesFFKokkos<DeviceType>::set_cheby_polys(KK_FLOAT* Tn, KK_FLOAT* Tnd, KK
     // Start the derivative setup. Set the first two 1st-kind Cheby's equal to the first two of the 2nd-kind
 
     Tnd[0] = 1.0;
-    Tnd[1] = 2.0 * x;
+    Tnd[1] = static_cast<KK_FLOAT>(2.0) * x;
 
     // Use recursion to set up the higher n-value Tn and Tnd's
 
     for (int i = 2; i <= order; i++) {
-      Tn[i]  = 2.0 * x *  Tn[i-1] -  Tn[i-2];
-      Tnd[i] = 2.0 * x * Tnd[i-1] - Tnd[i-2];
+      Tn[i]  = static_cast<KK_FLOAT>(2.0) * x *  Tn[i-1] -  Tn[i-2];
+      Tnd[i] = static_cast<KK_FLOAT>(2.0) * x * Tnd[i-1] - Tnd[i-2];
     }
 
     // Now multiply by n to convert Tnd's to actual derivatives of Tn
