@@ -2898,14 +2898,6 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
     d_vatom = k_vatom.view<DeviceType>();
   }
 
-  if (eflag || vflag) {
-    ev_setup(eflag,vflag);
-  } else {
-    evflag = 0;
-    vflag_fdotr = 0;
-    vflag_atom = 0;
-  }
-
   chimes_calculatorKK.eflag = eflag_either;
   chimes_calculatorKK.vflag = vflag_either;
 
