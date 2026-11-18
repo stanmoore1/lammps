@@ -15,8 +15,6 @@
 #include<cmath>
 #include<map>
 
-using namespace std;
-
 #include "memory_kokkos.h"
 
 /* ---------------------------------------------------------------------- */
@@ -192,7 +190,7 @@ chimesFFKokkos<DeviceType>::~chimesFFKokkos()
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
-void chimesFFKokkos<DeviceType>::read_parameters(string paramfile)
+void chimesFFKokkos<DeviceType>::read_parameters(std::string paramfile)
 {
   int size, max_j, max_k;
 
@@ -3831,12 +3829,12 @@ std::string chimesFFKokkos<DeviceType>::order_dependence_issue() const
   for (int nb = 3; nb <= 4; nb++) {
     if (poly_orders[nb - 2] <= 0) continue;
 
-    const vector<int> &amap = (nb == 3) ? atom_int_trip_map : atom_int_quad_map;
-    const vector<vector<int>> &pmap = (nb == 3) ? pair_int_trip_map : pair_int_quad_map;
-    const vector<vector<vector<double>>> &cut = (nb == 3) ? chimes_3b_cutoff : chimes_4b_cutoff;
-    const vector<vector<vector<int>>> &pows = (nb == 3) ? chimes_3b_powers : chimes_4b_powers;
-    const vector<vector<double>> &pars = (nb == 3) ? chimes_3b_params : chimes_4b_params;
-    const vector<int> &ncf = (nb == 3) ? ncoeffs_3b : ncoeffs_4b;
+    const std::vector<int> &amap = (nb == 3) ? atom_int_trip_map : atom_int_quad_map;
+    const std::vector<std::vector<int>> &pmap = (nb == 3) ? pair_int_trip_map : pair_int_quad_map;
+    const std::vector<std::vector<std::vector<double>>> &cut = (nb == 3) ? chimes_3b_cutoff : chimes_4b_cutoff;
+    const std::vector<std::vector<std::vector<int>>> &pows = (nb == 3) ? chimes_3b_powers : chimes_4b_powers;
+    const std::vector<std::vector<double>> &pars = (nb == 3) ? chimes_3b_params : chimes_4b_params;
+    const std::vector<int> &ncf = (nb == 3) ? ncoeffs_3b : ncoeffs_4b;
     const std::string what = (nb == 3) ? " triplets" : " quadruplets";
 
     // runtime pair p joins positions pa[p] < pb[p] (ij, ik, jk / ij, ik, il, jk, jl, kl)

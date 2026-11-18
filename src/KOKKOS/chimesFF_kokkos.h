@@ -27,8 +27,6 @@ constexpr int MAX_2B_POLY = 13;
 constexpr int MAX_3B_POLY = 9;
 constexpr int MAX_4B_POLY = 4;
 
-using namespace std;
-
 // Notes:
 //
 // 1. A Morse-style coordinate transformation is hard-coded (see set_cheby_polys)
@@ -78,7 +76,7 @@ class chimesFFKokkos : public chimesFF
   chimesFFKokkos(const chimesFFKokkos &other);
   chimesFFKokkos &operator=(const chimesFFKokkos &) = delete;
 
-  void read_parameters(string paramfile) override;
+  void read_parameters(std::string paramfile) override;
 
   KOKKOS_INLINE_FUNCTION
   void compute_1B(const int typ_idx, KK_FLOAT & energy) const;

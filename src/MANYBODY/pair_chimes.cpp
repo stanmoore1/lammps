@@ -199,7 +199,7 @@ void PairCHIMES::coeff(int narg, char **arg)
 
   if (!allocated) allocate();
 
-  vector<vector<double>> cutoff_2b;
+  std::vector<std::vector<double>> cutoff_2b;
   chimes_calculator->get_cutoff_2B(cutoff_2b);
 
   for (int i = 1; i <= atom->ntypes; i++) {

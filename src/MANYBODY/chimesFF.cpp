@@ -21,30 +21,28 @@
 #define CHIMES_LOOP_STYLE 3
 #endif
 
-using namespace std;
-
 #include "chimesFF.h"
 
 // Position of a name in the list of names that a section of the parameter
 // file defines; section names that section for the error message.
 
-static int get_index(const vector<string> &vec, const string &element, const char *section)
+static int get_index(const std::vector<std::string> &vec, const std::string &element, const char *section)
 {
-  auto it = find(vec.begin(), vec.end(), element);
+  auto it = std::find(vec.begin(), vec.end(), element);
 
   if (it == vec.end())
-    throw chimesFFError(string("The ") + section + " section of the parameter file has no entry for " +
+    throw chimesFFError(std::string("The ") + section + " section of the parameter file has no entry for " +
                         element);
 
-  return distance(vec.begin(), it);
+  return std::distance(vec.begin(), it);
 }
 
 // Position of the first pair type of a triplet that is named element and was
 // not matched before; the special 3-body cutoff entries use it to tell the
 // three pairs of a triplet apart.
 
-static int get_index_if(const vector<string> &vec, const string &element,
-                        vector<bool> &disqualified)
+static int get_index_if(const std::vector<std::string> &vec, const std::string &element,
+                        std::vector<bool> &disqualified)
 {
   if (disqualified.size() != vec.size())
     throw chimesFFError("Internal error in ChIMES: mismatched sizes in get_index_if()");
@@ -56,7 +54,7 @@ static int get_index_if(const vector<string> &vec, const string &element,
     }
   }
 
-  string pairs;
+  std::string pairs;
 
   for (const auto &v : vec) pairs += " " + v;
 
@@ -64,7 +62,7 @@ static int get_index_if(const vector<string> &vec, const string &element,
                       element + ", which does not match the pair types" + pairs + " of its triplet");
 }
 
-int chimesFF::get_proper_pair(string ty1, string ty2)
+int chimesFF::get_proper_pair(std::string ty1, std::string ty2)
 {
 
   for (int i = 0; i < pair_params_atm_chem_1.size(); i++) {
@@ -122,65 +120,65 @@ void chimesFF::init(int mpi_rank)
 void chimesFF::print_pretty_stuff()
 {
   if (echo_on()) {
-    cout << "chimesFF: " << endl;
-    cout << "chimesFF: "
+    std::cout << "chimesFF: " << std::endl;
+    std::cout << "chimesFF: "
          << "01000011011010001001001010011010100010101010011 "
             "0100010101101110110011101101001011011101100101     "
-         << endl;
-    cout << "chimesFF: " << endl;
-    cout << "chimesFF: " << "       _____  _         _____    __    __    ______     _____     ______           _              "
-         << endl;
-    cout << "chimesFF: "
-         << "      / ____|| |    |_     _||  \\/  ||  ____| / ____| |    ____|           (_)              " << endl;
-    cout << "chimesFF: "
+         << std::endl;
+    std::cout << "chimesFF: " << std::endl;
+    std::cout << "chimesFF: " << "       _____  _         _____    __    __    ______     _____     ______           _              "
+         << std::endl;
+    std::cout << "chimesFF: "
+         << "      / ____|| |    |_     _||  \\/  ||  ____| / ____| |    ____|           (_)              " << std::endl;
+    std::cout << "chimesFF: "
          << "     | |     | |__      | |  | \\     / || |__    | (___     | |__      _ __      __ _    _  _ __       ___     "
             " "
-         << endl;
-    cout << "chimesFF: "
+         << std::endl;
+    std::cout << "chimesFF: "
          << "     | |     | '_ \\   | |    | |\\/| ||    __|      \\___ \\    |  __|    | '_ \\     / _` || || '_ \\  "
             "/ _ \\ "
-         << endl;
-    cout << "chimesFF: "
+         << std::endl;
+    std::cout << "chimesFF: "
          << "     | |____ | | | | _| |_ | |    | || |____    ____) | | |____ | | | || (_| || || | | ||  "
             "__/      "
-         << endl;
-    cout << "chimesFF: "
+         << std::endl;
+    std::cout << "chimesFF: "
          << "      \\_____||_| |_||_____||_|     |_||______||_____/     |______||_| |_| \\__, ||_||_| |_| "
             "\\___|      "
-         << endl;
-    cout << "chimesFF: " << "                                     __/ |              " << endl;
-    cout << "chimesFF: " << "                                    |___/              " << endl;
-    cout << "chimesFF: " << endl;
-    cout << "chimesFF: " << "              Copyright (C) 2020 R.K. Lindsey, L.E. Fried, N. Goldman              "
-         << endl;
-    cout << "chimesFF: " << endl;
-    cout << "chimesFF: "
+         << std::endl;
+    std::cout << "chimesFF: " << "                                     __/ |              " << std::endl;
+    std::cout << "chimesFF: " << "                                    |___/              " << std::endl;
+    std::cout << "chimesFF: " << std::endl;
+    std::cout << "chimesFF: " << "              Copyright (C) 2020 R.K. Lindsey, L.E. Fried, N. Goldman              "
+         << std::endl;
+    std::cout << "chimesFF: " << std::endl;
+    std::cout << "chimesFF: "
          << "01000011011010001001001010011010100010101010011 "
             "0100010101101110110011101101001011011101100101      "
-         << endl;
-    cout << "chimesFF: " << endl;
+         << std::endl;
+    std::cout << "chimesFF: " << std::endl;
   }
 }
 
-int chimesFF::split_line(string line, vector<string> &items)
+int chimesFF::split_line(std::string line, std::vector<std::string> &items)
 {
   // Break a line up into tokens based on space separators.
   // Returns the number of tokens parsed.
 
-  string contents;
-  stringstream sstream;
+  std::string contents;
+  std::stringstream sstream;
 
   // Strip comments beginining with ! or ## and terminal new line
 
   int pos = line.find('!');
 
-  if (pos != string::npos) line.erase(pos, line.length() - pos);
+  if (pos != std::string::npos) line.erase(pos, line.length() - pos);
 
   pos = line.find("##");
-  if (pos != string::npos) line.erase(pos, line.length() - pos);
+  if (pos != std::string::npos) line.erase(pos, line.length() - pos);
 
   pos = line.find('\n');
-  if (pos != string::npos) line.erase(pos, 1);
+  if (pos != std::string::npos) line.erase(pos, 1);
 
   sstream.str(line);
 
@@ -191,13 +189,13 @@ int chimesFF::split_line(string line, vector<string> &items)
   return items.size();
 }
 
-string chimesFF::get_next_line(istream &str)
+std::string chimesFF::get_next_line(std::istream &str)
 {
   // Read a line and return it, with error checking.
 
-  string line;
+  std::string line;
 
-  getline(str, line);
+  std::getline(str, line);
 
   // fail() rather than !good(): a last line without a line break sets only
   // the end-of-file flag and is still a complete line.
@@ -209,7 +207,7 @@ string chimesFF::get_next_line(istream &str)
   return line;
 }
 
-void chimesFF::read_parameters(string paramfile)
+void chimesFF::read_parameters(std::string paramfile)
 {
   // A second parameter file replaces the first one.  Most of the tables below
   // are filled by appending to them, so start again from a new calculator,
@@ -228,19 +226,19 @@ void chimesFF::read_parameters(string paramfile)
 
   // Open the parameter file, run sanity checks
 
-  ifstream param_file;
+  std::ifstream param_file;
   param_file.open(paramfile.data());
 
-  if (echo_on()) cout << "chimesFF: " << "Reading parameters from file: " << paramfile << endl;
+  if (echo_on()) std::cout << "chimesFF: " << "Reading parameters from file: " << paramfile << std::endl;
 
   if (!param_file.is_open()) throw chimesFFError("Cannot open parameter file " + paramfile);
 
   // Declare parsing variables
 
   bool found_end = false;
-  string line;
-  string tmp_str;
-  vector<string> tmp_str_items;
+  std::string line;
+  std::string tmp_str;
+  std::vector<std::string> tmp_str_items;
   int tmp_no_items;
   int tmp_int;
   int no_pairs;
@@ -252,30 +250,30 @@ void chimesFF::read_parameters(string paramfile)
 
     // Break out of loop
 
-    if (line.find("ENDFILE") != string::npos)
+    if (line.find("ENDFILE") != std::string::npos)
       throw chimesFFError("The parameter file has no line with \"PAIRTYP: CHEBYSHEV\"; "
                           "is it a ChIMES parameter file?");
 
-    if (line.find("PAIRTYP: CHEBYSHEV") != string::npos) {
+    if (line.find("PAIRTYP: CHEBYSHEV") != std::string::npos) {
       tmp_no_items = split_line(line, tmp_str_items);
 
       if (tmp_no_items < 3)
         throw chimesFFError("The \"PAIRTYP: CHEBYSHEV\" line of the parameter file must give "
                             "at least the 2-body polynomial order");
 
-      poly_orders.push_back(stoi(tmp_str_items[2]));
+      poly_orders.push_back(std::stoi(tmp_str_items[2]));
 
-      if (tmp_no_items >= 4) poly_orders.push_back(stoi(tmp_str_items[3]));
+      if (tmp_no_items >= 4) poly_orders.push_back(std::stoi(tmp_str_items[3]));
 
-      if (tmp_no_items >= 5) poly_orders.push_back(stoi(tmp_str_items[4]));
+      if (tmp_no_items >= 5) poly_orders.push_back(std::stoi(tmp_str_items[4]));
 
       while (poly_orders.size() < 3) poly_orders.push_back(0);
 
       if (echo_on()) {
-        cout << "chimesFF: " << "Using respective 2, 3, and 4-body orders of: " << poly_orders[0]
-             << " " << poly_orders[1] << " " << poly_orders[2] << endl;
+        std::cout << "chimesFF: " << "Using respective 2, 3, and 4-body orders of: " << poly_orders[0]
+             << " " << poly_orders[1] << " " << poly_orders[2] << std::endl;
 
-        cout << "chimesFF: " << "Note: Ignoring polynomial domain; assuming [-1,1]" << endl;
+        std::cout << "chimesFF: " << "Note: Ignoring polynomial domain; assuming [-1,1]" << std::endl;
       }
 
       break;
@@ -291,44 +289,44 @@ void chimesFF::read_parameters(string paramfile)
   while (!found_end) {
     line = get_next_line(param_file);
 
-    if (line.find("ENDFILE") != string::npos) break;
+    if (line.find("ENDFILE") != std::string::npos) break;
 
-    if (line.find("ATOM TYPES:") != string::npos) {
+    if (line.find("ATOM TYPES:") != std::string::npos) {
       tmp_no_items = split_line(line, tmp_str_items);
 
-      natmtyps = stoi(tmp_str_items[2]);
+      natmtyps = std::stoi(tmp_str_items[2]);
 
-      if (echo_on()) cout << "chimesFF: " << "Will consider " << natmtyps << " atom types:" << endl;
+      if (echo_on()) std::cout << "chimesFF: " << "Will consider " << natmtyps << " atom types:" << std::endl;
 
       energy_offsets.resize(natmtyps);
 
       for (int i = 0; i < natmtyps; i++) energy_offsets[i] = 0.0;
     }
 
-    if (line.find("# TYPEIDX #") != string::npos) {
+    if (line.find("# TYPEIDX #") != std::string::npos) {
       atmtyps.resize(natmtyps);
       masses.resize(natmtyps);
       for (int i = 0; i < natmtyps; i++) {
         line = get_next_line(param_file);
         split_line(line, tmp_str_items);
         atmtyps[i] = tmp_str_items[1];
-        masses[i] = stod(tmp_str_items[3]);
+        masses[i] = std::stod(tmp_str_items[3]);
 
-        if (echo_on()) cout << "chimesFF: " << "\t" << i << " " << atmtyps[i] << endl;
+        if (echo_on()) std::cout << "chimesFF: " << "\t" << i << " " << atmtyps[i] << std::endl;
       }
     }
 
-    if (line.find("ATOM PAIRS:") != string::npos) {
+    if (line.find("ATOM PAIRS:") != std::string::npos) {
       tmp_no_items = split_line(line, tmp_str_items);
 
-      no_pairs = stoi(tmp_str_items[2]);
+      no_pairs = std::stoi(tmp_str_items[2]);
 
       if (echo_on())
-        cout << "chimesFF: " << "Will consider " << no_pairs << " atom pair types" << endl;
+        std::cout << "chimesFF: " << "Will consider " << no_pairs << " atom pair types" << std::endl;
     }
 
-    if (line.find("# PAIRIDX #") != string::npos) {
-      if (line.find("# USEOVRP #") != string::npos) continue;
+    if (line.find("# PAIRIDX #") != std::string::npos) {
+      if (line.find("# USEOVRP #") != std::string::npos) continue;
 
       pair_params_atm_chem_1.resize(no_pairs);
       pair_params_atm_chem_2.resize(no_pairs);
@@ -340,7 +338,7 @@ void chimesFF::read_parameters(string paramfile)
       chimes_2b_params.resize(no_pairs);
       chimes_2b_cutoff.resize(no_pairs);
 
-      string tmp_xform_style;
+      std::string tmp_xform_style;
 
       for (int i = 0; i < no_pairs; i++) {
         line = get_next_line(param_file);
@@ -351,27 +349,27 @@ void chimesFF::read_parameters(string paramfile)
 
         if (tmp_no_items == 8) {
           if (echo_on() && (i == 0))
-            cout << "chimesFF: Detected version 1 pair specification (with S_DELTA)\n";
+            std::cout << "chimesFF: Detected version 1 pair specification (with S_DELTA)\n";
           pair_input_version = 1;
         } else if (tmp_no_items == 7) {
           if (echo_on() && (i == 0))
-            cout << "chimesFF: Detected version 2 pair specification (no S_DELTA)\n";
+            std::cout << "chimesFF: Detected version 2 pair specification (no S_DELTA)\n";
           pair_input_version = 2;
         } else {
           throw chimesFFError("Each pair type line after \"ATOM PAIRS:\" in the parameter file "
                               "must have 7 or 8 entries, but this one has " +
-                              to_string(tmp_no_items) + ": " + line);
+                              std::to_string(tmp_no_items) + ": " + line);
         }
 
         pair_params_atm_chem_1[i] = tmp_str_items[1];
         pair_params_atm_chem_2[i] = tmp_str_items[2];
 
         if (echo_on())
-          cout << "chimesFF: " << "\t" << i << " " << pair_params_atm_chem_1[i] << " "
-               << pair_params_atm_chem_2[i] << endl;
+          std::cout << "chimesFF: " << "\t" << i << " " << pair_params_atm_chem_1[i] << " "
+               << pair_params_atm_chem_2[i] << std::endl;
 
-        chimes_2b_cutoff[i].push_back(stod(tmp_str_items[3]));    // Inner cutoff
-        chimes_2b_cutoff[i].push_back(stod(tmp_str_items[4]));    // Outer cutoff
+        chimes_2b_cutoff[i].push_back(std::stod(tmp_str_items[3]));    // Inner cutoff
+        chimes_2b_cutoff[i].push_back(std::stod(tmp_str_items[4]));    // Outer cutoff
 
         int xform_style_idx, morse_idx;
 
@@ -395,7 +393,7 @@ void chimesFF::read_parameters(string paramfile)
 
         if (tmp_xform_style == "MORSE") {
           if (tmp_no_items > morse_idx)
-            morse_var[i] = stod(tmp_str_items[morse_idx]);
+            morse_var[i] = std::stod(tmp_str_items[morse_idx]);
           else
             throw chimesFFError("Missing MORSE lambda value in this pair type line of the "
                                 "parameter file: " +
@@ -405,23 +403,23 @@ void chimesFF::read_parameters(string paramfile)
 
       xform_style = tmp_xform_style;
 
-      if (echo_on()) cout << "chimesFF: " << "Read the following pair type information:" << endl;
+      if (echo_on()) std::cout << "chimesFF: " << "Read the following pair type information:" << std::endl;
 
       for (int i = 0; i < no_pairs; i++) {
         if (echo_on())
-          cout << "chimesFF: " << "\t" << pair_params_atm_chem_1[i] << " "
-               << pair_params_atm_chem_2[i] << " r_cut_in: " << fixed << right << setprecision(5)
+          std::cout << "chimesFF: " << "\t" << pair_params_atm_chem_1[i] << " "
+               << pair_params_atm_chem_2[i] << " r_cut_in: " << std::fixed << std::right << std::setprecision(5)
                << chimes_2b_cutoff[i][0] << " r_cut_out: " << chimes_2b_cutoff[i][1] << " "
                << xform_style;
 
         if (xform_style == "MORSE") {
-          if (echo_on()) cout << " " << morse_var[i] << endl;
+          if (echo_on()) std::cout << " " << morse_var[i] << std::endl;
         } else if (echo_on())
-          cout << endl;
+          std::cout << std::endl;
       }
     }
 
-    if (line.find("FCUT TYPE:") != string::npos) {
+    if (line.find("FCUT TYPE:") != std::string::npos) {
       tmp_no_items = split_line(line, tmp_str_items);
 
       if (tmp_str_items[2] == "CUBIC")
@@ -432,57 +430,57 @@ void chimesFF::read_parameters(string paramfile)
         throw chimesFFError("Unknown FCUT TYPE " + tmp_str_items[2] +
                             " in the parameter file; it must be CUBIC or TERSOFF");
 
-      if (echo_on()) cout << "chimesFF: " << "Will use cutoff style " << tmp_str_items[2] << endl;
+      if (echo_on()) std::cout << "chimesFF: " << "Will use cutoff style " << tmp_str_items[2] << std::endl;
 
       if (fcut_type == fcutType::TERSOFF) {
-        fcut_var = stod(tmp_str_items[3]);
+        fcut_var = std::stod(tmp_str_items[3]);
 
-        if (echo_on()) cout << " " << fcut_var << endl;
+        if (echo_on()) std::cout << " " << fcut_var << std::endl;
       } else if (echo_on())
-        cout << endl;
+        std::cout << std::endl;
     }
 
-    if (line.find("PAIR CHEBYSHEV PENALTY DIST:") != string::npos) {
+    if (line.find("PAIR CHEBYSHEV PENALTY DIST:") != std::string::npos) {
       tmp_no_items = split_line(line, tmp_str_items);
 
-      penalty_params[0] = stod(tmp_str_items[4]);
+      penalty_params[0] = std::stod(tmp_str_items[4]);
 
       if (echo_on())
-        cout << "chimesFF: " << "Will use penalty distance: " << penalty_params[0] << endl;
+        std::cout << "chimesFF: " << "Will use penalty distance: " << penalty_params[0] << std::endl;
     }
 
-    if (line.find("PAIR CHEBYSHEV PENALTY SCALING:") != string::npos) {
+    if (line.find("PAIR CHEBYSHEV PENALTY SCALING:") != std::string::npos) {
       tmp_no_items = split_line(line, tmp_str_items);
 
-      penalty_params[1] = stod(tmp_str_items[4]);
+      penalty_params[1] = std::stod(tmp_str_items[4]);
 
       if (echo_on())
-        cout << "chimesFF: " << "Will use penalty scaling: " << penalty_params[1] << endl;
+        std::cout << "chimesFF: " << "Will use penalty scaling: " << penalty_params[1] << std::endl;
     }
 
-    if (line.find("NO ENERGY OFFSETS:") != string::npos) {
+    if (line.find("NO ENERGY OFFSETS:") != std::string::npos) {
       int tmp_no = split_line(line, tmp_str_items);
 
-      if (stoi(tmp_str_items[tmp_no - 1]) != natmtyps)
+      if (std::stoi(tmp_str_items[tmp_no - 1]) != natmtyps)
         throw chimesFFError("The parameter file gives " + tmp_str_items[tmp_no - 1] +
-                            " energy offsets for " + to_string(natmtyps) + " elements");
+                            " energy offsets for " + std::to_string(natmtyps) + " elements");
 
       // Expects atom offsets in the same order as atom types were provided originally
 
-      if (echo_on()) cout << "chimesFF: " << "Will use single atom energy offsets: " << endl;
+      if (echo_on()) std::cout << "chimesFF: " << "Will use single atom energy offsets: " << std::endl;
 
       int tmp_idx;
 
       for (int i = 0; i < natmtyps; i++) {
         line = get_next_line(param_file);
         split_line(line, tmp_str_items);
-        tmp_idx = stoi(tmp_str_items[2]);
+        tmp_idx = std::stoi(tmp_str_items[2]);
 
-        energy_offsets[tmp_idx - 1] = stod(tmp_str_items[3]);
+        energy_offsets[tmp_idx - 1] = std::stod(tmp_str_items[3]);
 
         if (echo_on())
-          cout << "chimesFF: " << "\t" << tmp_idx << " " << atmtyps[tmp_idx - 1] << " "
-               << energy_offsets[tmp_idx - 1] << endl;
+          std::cout << "chimesFF: " << "\t" << tmp_idx << " " << atmtyps[tmp_idx - 1] << " "
+               << energy_offsets[tmp_idx - 1] << std::endl;
       }
     }
   }
@@ -496,16 +494,16 @@ void chimesFF::read_parameters(string paramfile)
   while (!found_end) {
     line = get_next_line(param_file);
 
-    if (line.find("ENDFILE") != string::npos) break;
+    if (line.find("ENDFILE") != std::string::npos) break;
 
-    if (line.find("PAIRTYPE PARAMS:") != string::npos) {
+    if (line.find("PAIRTYPE PARAMS:") != std::string::npos) {
       tmp_no_items = split_line(line, tmp_str_items);
 
-      tmp_int = stoi(tmp_str_items[2]);
+      tmp_int = std::stoi(tmp_str_items[2]);
 
       if (echo_on())
-        cout << "chimesFF: " << "Read 2B parameters for pair: " << tmp_int << " "
-             << tmp_str_items[3] << " " << tmp_str_items[4] << endl;
+        std::cout << "chimesFF: " << "Read 2B parameters for pair: " << tmp_int << " "
+             << tmp_str_items[3] << " " << tmp_str_items[4] << std::endl;
 
       line = get_next_line(param_file);
 
@@ -517,21 +515,21 @@ void chimesFF::read_parameters(string paramfile)
         line = get_next_line(param_file);
         split_line(line, tmp_str_items);
 
-        chimes_2b_pows[tmp_int].push_back(stoi(tmp_str_items[0]));
-        chimes_2b_params[tmp_int].push_back(stod(tmp_str_items[1]));
+        chimes_2b_pows[tmp_int].push_back(std::stoi(tmp_str_items[0]));
+        chimes_2b_params[tmp_int].push_back(std::stod(tmp_str_items[1]));
 
         if (echo_on())
-          cout << "chimesFF: " << "\t" << chimes_2b_pows[tmp_int][i] << " "
-               << chimes_2b_params[tmp_int][i] << endl;
+          std::cout << "chimesFF: " << "\t" << chimes_2b_pows[tmp_int][i] << " "
+               << chimes_2b_params[tmp_int][i] << std::endl;
       }
     }
 
-    if (line.find("PAIRMAPS:") != string::npos) {
+    if (line.find("PAIRMAPS:") != std::string::npos) {
       // Read the slow map and build the fast map
 
       tmp_no_items = split_line(line, tmp_str_items);
 
-      n_pair_maps = stoi(tmp_str_items[1]);
+      n_pair_maps = std::stoi(tmp_str_items[1]);
 
       atom_typ_pair_map.resize(n_pair_maps);
       atom_idx_pair_map.resize(n_pair_maps);
@@ -539,22 +537,22 @@ void chimesFF::read_parameters(string paramfile)
       atom_int_prpr_map.resize(n_pair_maps);
 
       if (echo_on())
-        cout << "chimesFF: " << "Built the following 2-body pair \"slow\" map:" << endl;
+        std::cout << "chimesFF: " << "Built the following 2-body pair \"slow\" map:" << std::endl;
 
       for (int i = 0; i < n_pair_maps; i++) {
         line = get_next_line(param_file);
         split_line(line, tmp_str_items);
 
-        atom_idx_pair_map[i] = stoi(tmp_str_items[0]);
+        atom_idx_pair_map[i] = std::stoi(tmp_str_items[0]);
         atom_typ_pair_map[i] = tmp_str_items[1];
 
         if (echo_on())
-          cout << "chimesFF: " << "\t" << atom_idx_pair_map[i] << " " << atom_typ_pair_map[i]
-               << "(i: " << i << ")" << endl;
+          std::cout << "chimesFF: " << "\t" << atom_idx_pair_map[i] << " " << atom_typ_pair_map[i]
+               << "(i: " << i << ")" << std::endl;
       }
 
       if (echo_on())
-        cout << "chimesFF: " << "Built the following 2-body pair \"fast\" map:" << endl;
+        std::cout << "chimesFF: " << "Built the following 2-body pair \"fast\" map:" << std::endl;
 
       atom_int_pair_map.resize((natmtyps - 1) * natmtyps + (natmtyps - 1) +
                                1);    // Maximum possible pair value + a small buffer
@@ -575,8 +573,8 @@ void chimesFF::read_parameters(string paramfile)
               pair_params_atm_chem_1[tmp_int] + pair_params_atm_chem_2[tmp_int];
 
           if (echo_on())
-            cout << "chimesFF: " << "\t" << tmp_str << ": " << i * natmtyps + j << " "
-                 << atom_int_pair_map[i * natmtyps + j] << endl;
+            std::cout << "chimesFF: " << "\t" << tmp_str << ": " << i * natmtyps + j << " "
+                 << atom_int_pair_map[i * natmtyps + j] << std::endl;
         }
       }
     }
@@ -597,12 +595,12 @@ void chimesFF::read_parameters(string paramfile)
     while (!found_end) {
       line = get_next_line(param_file);
 
-      if (line.find("ENDFILE") != string::npos) break;
+      if (line.find("ENDFILE") != std::string::npos) break;
 
-      if (line.find("ATOM PAIR TRIPLETS:") != string::npos) {
+      if (line.find("ATOM PAIR TRIPLETS:") != std::string::npos) {
         split_line(line, tmp_str_items);
 
-        ntrips = stoi(tmp_str_items[3]);
+        ntrips = std::stoi(tmp_str_items[3]);
 
         ncoeffs_3b.resize(ntrips);
         chimes_3b_powers.resize(ntrips);
@@ -613,23 +611,23 @@ void chimesFF::read_parameters(string paramfile)
         trip_params_pair_typs.resize(ntrips);
       }
 
-      if (line.find("TRIPLETTYPE PARAMS:") != string::npos) {
-        vector<int> tmp_int_vec(3);
+      if (line.find("TRIPLETTYPE PARAMS:") != std::string::npos) {
+        std::vector<int> tmp_int_vec(3);
 
         line = get_next_line(param_file);
 
         split_line(line, tmp_str_items);
 
-        tmp_int = stoi(tmp_str_items[1]);
+        tmp_int = std::stoi(tmp_str_items[1]);
 
         trip_params_atm_chems[tmp_int].push_back(tmp_str_items[3]);
         trip_params_atm_chems[tmp_int].push_back(tmp_str_items[4]);
         trip_params_atm_chems[tmp_int].push_back(tmp_str_items[5]);
 
         if (echo_on())
-          cout << "chimesFF: " << "Read 3B parameters for triplet: " << tmp_int << " "
+          std::cout << "chimesFF: " << "Read 3B parameters for triplet: " << tmp_int << " "
                << trip_params_atm_chems[tmp_int][0] << " " << trip_params_atm_chems[tmp_int][1]
-               << " " << trip_params_atm_chems[tmp_int][2] << endl;
+               << " " << trip_params_atm_chems[tmp_int][2] << std::endl;
 
         line = get_next_line(param_file);
 
@@ -639,7 +637,7 @@ void chimesFF::read_parameters(string paramfile)
         trip_params_pair_typs[tmp_int].push_back(tmp_str_items[2]);
         trip_params_pair_typs[tmp_int].push_back(tmp_str_items[3]);
 
-        ncoeffs_3b[tmp_int] = stoi(tmp_str_items[7]);
+        ncoeffs_3b[tmp_int] = std::stoi(tmp_str_items[7]);
 
         get_next_line(param_file);
         get_next_line(param_file);
@@ -648,48 +646,48 @@ void chimesFF::read_parameters(string paramfile)
           line = get_next_line(param_file);
           split_line(line, tmp_str_items);
 
-          tmp_int_vec[0] = stoi(tmp_str_items[1]);
-          tmp_int_vec[1] = stoi(tmp_str_items[2]);
-          tmp_int_vec[2] = stoi(tmp_str_items[3]);
+          tmp_int_vec[0] = std::stoi(tmp_str_items[1]);
+          tmp_int_vec[1] = std::stoi(tmp_str_items[2]);
+          tmp_int_vec[2] = std::stoi(tmp_str_items[3]);
 
           chimes_3b_powers[tmp_int].push_back(tmp_int_vec);
-          chimes_3b_params[tmp_int].push_back(stod(tmp_str_items[6]));
+          chimes_3b_params[tmp_int].push_back(std::stod(tmp_str_items[6]));
 
           if (echo_on())
-            cout << "chimesFF: " << "\t" << chimes_3b_powers[tmp_int][i][0] << " "
+            std::cout << "chimesFF: " << "\t" << chimes_3b_powers[tmp_int][i][0] << " "
                  << chimes_3b_powers[tmp_int][i][1] << " " << chimes_3b_powers[tmp_int][i][2] << " "
-                 << chimes_3b_params[tmp_int][i] << endl;
+                 << chimes_3b_params[tmp_int][i] << std::endl;
         }
         if (dense_coeffs) {
           densify_3B(ncoeffs_3b[tmp_int], chimes_3b_powers[tmp_int], chimes_3b_params[tmp_int]);
         }
       }
 
-      if (line.find("TRIPMAPS:") != string::npos) {
+      if (line.find("TRIPMAPS:") != std::string::npos) {
         split_line(line, tmp_str_items);
 
-        n_trip_maps = stoi(tmp_str_items[1]);
+        n_trip_maps = std::stoi(tmp_str_items[1]);
 
         atom_idx_trip_map.resize(n_trip_maps);
         atom_typ_trip_map.resize(n_trip_maps);
 
         if (echo_on())
-          cout << "chimesFF: " << "Built the following 3-body pair \"slow\" map:" << endl;
+          std::cout << "chimesFF: " << "Built the following 3-body pair \"slow\" map:" << std::endl;
 
         for (int i = 0; i < n_trip_maps; i++) {
           line = get_next_line(param_file);
           split_line(line, tmp_str_items);
 
-          atom_idx_trip_map[i] = stoi(tmp_str_items[0]);
+          atom_idx_trip_map[i] = std::stoi(tmp_str_items[0]);
           atom_typ_trip_map[i] = tmp_str_items[1];
 
           if (echo_on())
-            cout << "chimesFF: " << "\t" << atom_idx_trip_map[i] << " " << atom_typ_trip_map[i]
-                 << endl;
+            std::cout << "chimesFF: " << "\t" << atom_idx_trip_map[i] << " " << atom_typ_trip_map[i]
+                 << std::endl;
         }
 
         if (echo_on())
-          cout << "chimesFF: " << "Built the following 3-body pair \"fast\" map:" << endl;
+          std::cout << "chimesFF: " << "Built the following 3-body pair \"fast\" map:" << std::endl;
 
         atom_int_trip_map.resize(natmtyps * natmtyps * natmtyps);
 
@@ -716,8 +714,8 @@ void chimesFF::read_parameters(string paramfile)
               atom_int_trip_map[tmp_idx] = atom_idx_trip_map[tmp_int];
 
               if (echo_on())
-                cout << "chimesFF: " << "\t" << tmp_idx << " " << atom_int_trip_map[tmp_idx]
-                     << endl;
+                std::cout << "chimesFF: " << "\t" << tmp_idx << " " << atom_int_trip_map[tmp_idx]
+                     << std::endl;
             }
           }
         }
@@ -732,12 +730,12 @@ void chimesFF::read_parameters(string paramfile)
     for (int i = 0; i < ntrips; i++) {
       // Figure out the atom type index for each atom in the triplet type
 
-      atmtyp_1 = distance(atmtyps.begin(),
-                          find(atmtyps.begin(), atmtyps.end(), trip_params_atm_chems[i][0]));
-      atmtyp_2 = distance(atmtyps.begin(),
-                          find(atmtyps.begin(), atmtyps.end(), trip_params_atm_chems[i][1]));
-      atmtyp_3 = distance(atmtyps.begin(),
-                          find(atmtyps.begin(), atmtyps.end(), trip_params_atm_chems[i][2]));
+      atmtyp_1 = std::distance(atmtyps.begin(),
+                          std::find(atmtyps.begin(), atmtyps.end(), trip_params_atm_chems[i][0]));
+      atmtyp_2 = std::distance(atmtyps.begin(),
+                          std::find(atmtyps.begin(), atmtyps.end(), trip_params_atm_chems[i][1]));
+      atmtyp_3 = std::distance(atmtyps.begin(),
+                          std::find(atmtyps.begin(), atmtyps.end(), trip_params_atm_chems[i][2]));
 
       // Figure out the corresponding 2-body pair type
 
@@ -768,16 +766,16 @@ void chimesFF::read_parameters(string paramfile)
     while (!found_end) {
       line = get_next_line(param_file);
 
-      if (line.find("ENDFILE") != string::npos) break;
+      if (line.find("ENDFILE") != std::string::npos) break;
 
-      if (line.find("SPECIAL 3B S_MAXIM:") != string::npos) {
+      if (line.find("SPECIAL 3B S_MAXIM:") != std::string::npos) {
         split_line(line, tmp_str_items);
 
         if (echo_on())
-          cout << "chimesFF: " << "Set the following special 3-body outer cutoffs: " << endl;
+          std::cout << "chimesFF: " << "Set the following special 3-body outer cutoffs: " << std::endl;
 
         if (tmp_str_items[3] == "ALL") {
-          cutval = stod(tmp_str_items[4]);
+          cutval = std::stod(tmp_str_items[4]);
 
           for (int i = 0; i < ntrips; i++) {
             chimes_3b_cutoff[i][1][0] = cutval;
@@ -785,29 +783,29 @@ void chimesFF::read_parameters(string paramfile)
             chimes_3b_cutoff[i][1][2] = cutval;
           }
         } else {
-          nentries = stoi(tmp_str_items[4]);
+          nentries = std::stoi(tmp_str_items[4]);
 
-          vector<string> pair_name(3);
-          vector<double> cutoffval(3);
+          std::vector<std::string> pair_name(3);
+          std::vector<double> cutoffval(3);
 
           for (int i = 0; i < nentries; i++) {
             line = get_next_line(param_file);
 
             split_line(line, tmp_str_items);
 
-            tmp_int = atom_idx_trip_map[distance(
+            tmp_int = atom_idx_trip_map[std::distance(
                 atom_typ_trip_map.begin(),
-                find(atom_typ_trip_map.begin(), atom_typ_trip_map.end(), tmp_str_items[0]))];
+                std::find(atom_typ_trip_map.begin(), atom_typ_trip_map.end(), tmp_str_items[0]))];
 
             pair_name[0] = tmp_str_items[1];
             pair_name[1] = tmp_str_items[2];
             pair_name[2] = tmp_str_items[3];
 
-            cutoffval[0] = stod(tmp_str_items[4]);
-            cutoffval[1] = stod(tmp_str_items[5]);
-            cutoffval[2] = stod(tmp_str_items[6]);
+            cutoffval[0] = std::stod(tmp_str_items[4]);
+            cutoffval[1] = std::stod(tmp_str_items[5]);
+            cutoffval[2] = std::stod(tmp_str_items[6]);
 
-            vector<bool> disqualified(3, false);
+            std::vector<bool> disqualified(3, false);
 
             chimes_3b_cutoff[tmp_int][1][get_index_if(trip_params_pair_typs[tmp_int], pair_name[0],
                                                       disqualified)] = cutoffval[0];
@@ -820,18 +818,18 @@ void chimesFF::read_parameters(string paramfile)
 
         for (int i = 0; i < ntrips; i++)
           if (echo_on())
-            cout << "chimesFF: " << "\t" << i << " " << chimes_3b_cutoff[i][1][0] << " "
-                 << chimes_3b_cutoff[i][1][1] << " " << chimes_3b_cutoff[i][1][2] << endl;
+            std::cout << "chimesFF: " << "\t" << i << " " << chimes_3b_cutoff[i][1][0] << " "
+                 << chimes_3b_cutoff[i][1][1] << " " << chimes_3b_cutoff[i][1][2] << std::endl;
       }
 
-      if (line.find("SPECIAL 3B S_MINIM:") != string::npos) {
+      if (line.find("SPECIAL 3B S_MINIM:") != std::string::npos) {
         split_line(line, tmp_str_items);
 
         if (echo_on())
-          cout << "chimesFF: " << "Set the following special 3-body inner cutoffs: " << endl;
+          std::cout << "chimesFF: " << "Set the following special 3-body inner cutoffs: " << std::endl;
 
         if (tmp_str_items[3] == "ALL") {
-          cutval = stod(tmp_str_items[4]);
+          cutval = std::stod(tmp_str_items[4]);
 
           for (int i = 0; i < ntrips; i++) {
             chimes_3b_cutoff[i][0][0] = cutval;
@@ -839,29 +837,29 @@ void chimesFF::read_parameters(string paramfile)
             chimes_3b_cutoff[i][0][2] = cutval;
           }
         } else {
-          nentries = stoi(tmp_str_items[4]);
+          nentries = std::stoi(tmp_str_items[4]);
 
-          vector<string> pair_name(3);
-          vector<double> cutoffval(3);
+          std::vector<std::string> pair_name(3);
+          std::vector<double> cutoffval(3);
 
           for (int i = 0; i < nentries; i++) {
             line = get_next_line(param_file);
 
             split_line(line, tmp_str_items);
 
-            tmp_int = atom_idx_trip_map[distance(
+            tmp_int = atom_idx_trip_map[std::distance(
                 atom_typ_trip_map.begin(),
-                find(atom_typ_trip_map.begin(), atom_typ_trip_map.end(), tmp_str_items[0]))];
+                std::find(atom_typ_trip_map.begin(), atom_typ_trip_map.end(), tmp_str_items[0]))];
 
             pair_name[0] = tmp_str_items[1];
             pair_name[1] = tmp_str_items[2];
             pair_name[2] = tmp_str_items[3];
 
-            cutoffval[0] = stod(tmp_str_items[4]);
-            cutoffval[1] = stod(tmp_str_items[5]);
-            cutoffval[2] = stod(tmp_str_items[6]);
+            cutoffval[0] = std::stod(tmp_str_items[4]);
+            cutoffval[1] = std::stod(tmp_str_items[5]);
+            cutoffval[2] = std::stod(tmp_str_items[6]);
 
-            vector<bool> disqualified(3, false);
+            std::vector<bool> disqualified(3, false);
 
             chimes_3b_cutoff[tmp_int][0][get_index_if(trip_params_pair_typs[tmp_int], pair_name[0],
                                                       disqualified)] = cutoffval[0];
@@ -874,8 +872,8 @@ void chimesFF::read_parameters(string paramfile)
 
         for (int i = 0; i < ntrips; i++)
           if (echo_on())
-            cout << "chimesFF: " << "\t" << i << " " << chimes_3b_cutoff[i][0][0] << " "
-                 << chimes_3b_cutoff[i][0][1] << " " << chimes_3b_cutoff[i][0][2] << endl;
+            std::cout << "chimesFF: " << "\t" << i << " " << chimes_3b_cutoff[i][0][0] << " "
+                 << chimes_3b_cutoff[i][0][1] << " " << chimes_3b_cutoff[i][0][2] << std::endl;
       }
     }
   }
@@ -895,12 +893,12 @@ void chimesFF::read_parameters(string paramfile)
     while (!found_end) {
       line = get_next_line(param_file);
 
-      if (line.find("ENDFILE") != string::npos) break;
+      if (line.find("ENDFILE") != std::string::npos) break;
 
-      if (line.find("ATOM PAIR QUADRUPLETS:") != string::npos) {
+      if (line.find("ATOM PAIR QUADRUPLETS:") != std::string::npos) {
         split_line(line, tmp_str_items);
 
-        nquads = stoi(tmp_str_items[3]);
+        nquads = std::stoi(tmp_str_items[3]);
 
         ncoeffs_4b.resize(nquads);
         chimes_4b_powers.resize(nquads);
@@ -911,12 +909,12 @@ void chimesFF::read_parameters(string paramfile)
         quad_params_pair_typs.resize(nquads);
       }
 
-      if (line.find("QUADRUPLETYPE PARAMS:") != string::npos) {
+      if (line.find("QUADRUPLETYPE PARAMS:") != std::string::npos) {
         line = get_next_line(param_file);
 
         split_line(line, tmp_str_items);
 
-        tmp_int = stoi(tmp_str_items[1]);
+        tmp_int = std::stoi(tmp_str_items[1]);
 
         quad_params_atm_chems[tmp_int].push_back(tmp_str_items[3]);
         quad_params_atm_chems[tmp_int].push_back(tmp_str_items[4]);
@@ -924,10 +922,10 @@ void chimesFF::read_parameters(string paramfile)
         quad_params_atm_chems[tmp_int].push_back(tmp_str_items[6]);
 
         if (echo_on())
-          cout << "chimesFF: " << "Read 4B parameters for quadruplets: " << tmp_int << " "
+          std::cout << "chimesFF: " << "Read 4B parameters for quadruplets: " << tmp_int << " "
                << quad_params_atm_chems[tmp_int][0] << " " << quad_params_atm_chems[tmp_int][1]
                << " " << quad_params_atm_chems[tmp_int][2] << " "
-               << quad_params_atm_chems[tmp_int][3] << endl;
+               << quad_params_atm_chems[tmp_int][3] << std::endl;
 
         line = get_next_line(param_file);
 
@@ -940,64 +938,64 @@ void chimesFF::read_parameters(string paramfile)
         quad_params_pair_typs[tmp_int].push_back(tmp_str_items[5]);
         quad_params_pair_typs[tmp_int].push_back(tmp_str_items[6]);
 
-        ncoeffs_4b[tmp_int] = stoi(tmp_str_items[10]);
+        ncoeffs_4b[tmp_int] = std::stoi(tmp_str_items[10]);
 
         get_next_line(param_file);
         get_next_line(param_file);
 
-        vector<int> tmp_int_vec(6);
+        std::vector<int> tmp_int_vec(6);
 
         for (int i = 0; i < ncoeffs_4b[tmp_int]; i++) {
           line = get_next_line(param_file);
           split_line(line, tmp_str_items);
 
-          tmp_int_vec[0] = stoi(tmp_str_items[1]);
-          tmp_int_vec[1] = stoi(tmp_str_items[2]);
-          tmp_int_vec[2] = stoi(tmp_str_items[3]);
-          tmp_int_vec[3] = stoi(tmp_str_items[4]);
-          tmp_int_vec[4] = stoi(tmp_str_items[5]);
-          tmp_int_vec[5] = stoi(tmp_str_items[6]);
+          tmp_int_vec[0] = std::stoi(tmp_str_items[1]);
+          tmp_int_vec[1] = std::stoi(tmp_str_items[2]);
+          tmp_int_vec[2] = std::stoi(tmp_str_items[3]);
+          tmp_int_vec[3] = std::stoi(tmp_str_items[4]);
+          tmp_int_vec[4] = std::stoi(tmp_str_items[5]);
+          tmp_int_vec[5] = std::stoi(tmp_str_items[6]);
 
           chimes_4b_powers[tmp_int].push_back(tmp_int_vec);
 
-          chimes_4b_params[tmp_int].push_back(stod(tmp_str_items[9]));
+          chimes_4b_params[tmp_int].push_back(std::stod(tmp_str_items[9]));
 
           if (echo_on())
-            cout << "chimesFF: " << "\t" << chimes_4b_powers[tmp_int][i][0] << " "
+            std::cout << "chimesFF: " << "\t" << chimes_4b_powers[tmp_int][i][0] << " "
                  << chimes_4b_powers[tmp_int][i][1] << " " << chimes_4b_powers[tmp_int][i][2] << " "
                  << chimes_4b_powers[tmp_int][i][3] << " " << chimes_4b_powers[tmp_int][i][4] << " "
-                 << chimes_4b_powers[tmp_int][i][5] << " " << chimes_4b_params[tmp_int][i] << endl;
+                 << chimes_4b_powers[tmp_int][i][5] << " " << chimes_4b_params[tmp_int][i] << std::endl;
         }
         //if (dense_coeffs) {
         //  densify_4B(ncoeffs_4b[tmp_int], chimes_4b_powers[tmp_int], chimes_4b_params[tmp_int]);
         //}
       }
 
-      if (line.find("QUADMAPS:") != string::npos) {
+      if (line.find("QUADMAPS:") != std::string::npos) {
         split_line(line, tmp_str_items);
 
-        n_quad_maps = stoi(tmp_str_items[1]);
+        n_quad_maps = std::stoi(tmp_str_items[1]);
 
         atom_idx_quad_map.resize(n_quad_maps);
         atom_typ_quad_map.resize(n_quad_maps);
 
         if (echo_on())
-          cout << "chimesFF: " << "Built the following 4-body pair \"slow\" map:" << endl;
+          std::cout << "chimesFF: " << "Built the following 4-body pair \"slow\" map:" << std::endl;
 
         for (int i = 0; i < n_quad_maps; i++) {
           line = get_next_line(param_file);
           split_line(line, tmp_str_items);
 
-          atom_idx_quad_map[i] = stoi(tmp_str_items[0]);
+          atom_idx_quad_map[i] = std::stoi(tmp_str_items[0]);
           atom_typ_quad_map[i] = tmp_str_items[1];
 
           if (echo_on())
-            cout << "chimesFF: " << "\t" << atom_idx_quad_map[i] << " " << atom_typ_quad_map[i]
-                 << endl;
+            std::cout << "chimesFF: " << "\t" << atom_idx_quad_map[i] << " " << atom_typ_quad_map[i]
+                 << std::endl;
         }
 
         if (echo_on())
-          cout << "chimesFF: " << "Built the following 4-body pair \"fast\" map:" << endl;
+          std::cout << "chimesFF: " << "Built the following 4-body pair \"fast\" map:" << std::endl;
 
         atom_int_quad_map.resize(natmtyps * natmtyps * natmtyps * natmtyps);
 
@@ -1035,8 +1033,8 @@ void chimesFF::read_parameters(string paramfile)
                 atom_int_quad_map[tmp_idx] = atom_idx_quad_map[tmp_int];
 
                 if (echo_on())
-                  cout << "chimesFF: " << "\t" << tmp_idx << " " << atom_int_quad_map[tmp_idx]
-                       << endl;
+                  std::cout << "chimesFF: " << "\t" << tmp_idx << " " << atom_int_quad_map[tmp_idx]
+                       << std::endl;
               }
             }
           }
@@ -1052,14 +1050,14 @@ void chimesFF::read_parameters(string paramfile)
     for (int i = 0; i < nquads; i++) {
       // Figure out the atom type index for each atom in the quadruplet type
 
-      atmtyp_1 = distance(atmtyps.begin(),
-                          find(atmtyps.begin(), atmtyps.end(), quad_params_atm_chems[i][0]));
-      atmtyp_2 = distance(atmtyps.begin(),
-                          find(atmtyps.begin(), atmtyps.end(), quad_params_atm_chems[i][1]));
-      atmtyp_3 = distance(atmtyps.begin(),
-                          find(atmtyps.begin(), atmtyps.end(), quad_params_atm_chems[i][2]));
-      atmtyp_4 = distance(atmtyps.begin(),
-                          find(atmtyps.begin(), atmtyps.end(), quad_params_atm_chems[i][3]));
+      atmtyp_1 = std::distance(atmtyps.begin(),
+                          std::find(atmtyps.begin(), atmtyps.end(), quad_params_atm_chems[i][0]));
+      atmtyp_2 = std::distance(atmtyps.begin(),
+                          std::find(atmtyps.begin(), atmtyps.end(), quad_params_atm_chems[i][1]));
+      atmtyp_3 = std::distance(atmtyps.begin(),
+                          std::find(atmtyps.begin(), atmtyps.end(), quad_params_atm_chems[i][2]));
+      atmtyp_4 = std::distance(atmtyps.begin(),
+                          std::find(atmtyps.begin(), atmtyps.end(), quad_params_atm_chems[i][3]));
 
       // Figure out the corresponding 2-body pair type
 
@@ -1099,16 +1097,16 @@ void chimesFF::read_parameters(string paramfile)
     while (!found_end) {
       line = get_next_line(param_file);
 
-      if (line.find("ENDFILE") != string::npos) break;
+      if (line.find("ENDFILE") != std::string::npos) break;
 
-      if (line.find("SPECIAL 4B S_MAXIM:") != string::npos) {
+      if (line.find("SPECIAL 4B S_MAXIM:") != std::string::npos) {
         split_line(line, tmp_str_items);
 
         if (echo_on())
-          cout << "chimesFF: " << "Set the following special 4-body outer cutoffs: " << endl;
+          std::cout << "chimesFF: " << "Set the following special 4-body outer cutoffs: " << std::endl;
 
         if (tmp_str_items[3] == "ALL") {
-          cutval = stod(tmp_str_items[4]);
+          cutval = std::stod(tmp_str_items[4]);
 
           for (int i = 0; i < nquads; i++) {
             chimes_4b_cutoff[i][1][0] = cutval;
@@ -1119,19 +1117,19 @@ void chimesFF::read_parameters(string paramfile)
             chimes_4b_cutoff[i][1][5] = cutval;
           }
         } else {
-          nentries = stoi(tmp_str_items[4]);
+          nentries = std::stoi(tmp_str_items[4]);
 
-          vector<string> pair_name(6);
-          vector<double> cutoffval(6);
+          std::vector<std::string> pair_name(6);
+          std::vector<double> cutoffval(6);
 
           for (int i = 0; i < nentries; i++) {
             line = get_next_line(param_file);
 
             split_line(line, tmp_str_items);
 
-            tmp_int = atom_idx_quad_map[distance(
+            tmp_int = atom_idx_quad_map[std::distance(
                 atom_typ_quad_map.begin(),
-                find(atom_typ_quad_map.begin(), atom_typ_quad_map.end(), tmp_str_items[0]))];
+                std::find(atom_typ_quad_map.begin(), atom_typ_quad_map.end(), tmp_str_items[0]))];
 
             pair_name[0] = tmp_str_items[1];
             pair_name[1] = tmp_str_items[2];
@@ -1140,14 +1138,14 @@ void chimesFF::read_parameters(string paramfile)
             pair_name[4] = tmp_str_items[5];
             pair_name[5] = tmp_str_items[6];
 
-            cutoffval[0] = stod(tmp_str_items[7]);
-            cutoffval[1] = stod(tmp_str_items[8]);
-            cutoffval[2] = stod(tmp_str_items[9]);
-            cutoffval[3] = stod(tmp_str_items[10]);
-            cutoffval[4] = stod(tmp_str_items[11]);
-            cutoffval[5] = stod(tmp_str_items[12]);
+            cutoffval[0] = std::stod(tmp_str_items[7]);
+            cutoffval[1] = std::stod(tmp_str_items[8]);
+            cutoffval[2] = std::stod(tmp_str_items[9]);
+            cutoffval[3] = std::stod(tmp_str_items[10]);
+            cutoffval[4] = std::stod(tmp_str_items[11]);
+            cutoffval[5] = std::stod(tmp_str_items[12]);
 
-            vector<bool> disqualified(6, false);
+            std::vector<bool> disqualified(6, false);
 
             chimes_4b_cutoff[tmp_int][1][get_index_if(quad_params_pair_typs[tmp_int], pair_name[0],
                                                       disqualified)] = cutoffval[0];
@@ -1166,21 +1164,21 @@ void chimesFF::read_parameters(string paramfile)
 
         for (int i = 0; i < nquads; i++) {
           if (echo_on())
-            cout << "chimesFF: " << "\t" << i << " " << chimes_4b_cutoff[i][1][0] << " "
+            std::cout << "chimesFF: " << "\t" << i << " " << chimes_4b_cutoff[i][1][0] << " "
                  << chimes_4b_cutoff[i][1][1] << " " << chimes_4b_cutoff[i][1][2] << " "
                  << chimes_4b_cutoff[i][1][3] << " " << chimes_4b_cutoff[i][1][4] << " "
-                 << chimes_4b_cutoff[i][1][5] << endl;
+                 << chimes_4b_cutoff[i][1][5] << std::endl;
         }
       }
 
-      if (line.find("SPECIAL 4B S_MINIM:") != string::npos) {
+      if (line.find("SPECIAL 4B S_MINIM:") != std::string::npos) {
         split_line(line, tmp_str_items);
 
         if (echo_on())
-          cout << "chimesFF: " << "Set the following special 4-body inner cutoffs: " << endl;
+          std::cout << "chimesFF: " << "Set the following special 4-body inner cutoffs: " << std::endl;
 
         if (tmp_str_items[3] == "ALL") {
-          cutval = stod(tmp_str_items[4]);
+          cutval = std::stod(tmp_str_items[4]);
 
           for (int i = 0; i < nquads; i++) {
             chimes_4b_cutoff[i][0][0] = cutval;
@@ -1191,10 +1189,10 @@ void chimesFF::read_parameters(string paramfile)
             chimes_4b_cutoff[i][0][5] = cutval;
           }
         } else {
-          nentries = stoi(tmp_str_items[4]);
+          nentries = std::stoi(tmp_str_items[4]);
 
-          vector<string> pair_name(6);
-          vector<double> cutoffval(6);
+          std::vector<std::string> pair_name(6);
+          std::vector<double> cutoffval(6);
 
           for (int i = 0; i < nquads; i++) {
             chimes_4b_cutoff[i][0][0] = -1.0;
@@ -1210,9 +1208,9 @@ void chimesFF::read_parameters(string paramfile)
 
             split_line(line, tmp_str_items);
 
-            tmp_int = atom_idx_quad_map[distance(
+            tmp_int = atom_idx_quad_map[std::distance(
                 atom_typ_quad_map.begin(),
-                find(atom_typ_quad_map.begin(), atom_typ_quad_map.end(), tmp_str_items[0]))];
+                std::find(atom_typ_quad_map.begin(), atom_typ_quad_map.end(), tmp_str_items[0]))];
 
             pair_name[0] = tmp_str_items[1];
             pair_name[1] = tmp_str_items[2];
@@ -1221,14 +1219,14 @@ void chimesFF::read_parameters(string paramfile)
             pair_name[4] = tmp_str_items[5];
             pair_name[5] = tmp_str_items[6];
 
-            cutoffval[0] = stod(tmp_str_items[7]);
-            cutoffval[1] = stod(tmp_str_items[8]);
-            cutoffval[2] = stod(tmp_str_items[9]);
-            cutoffval[3] = stod(tmp_str_items[10]);
-            cutoffval[4] = stod(tmp_str_items[11]);
-            cutoffval[5] = stod(tmp_str_items[12]);
+            cutoffval[0] = std::stod(tmp_str_items[7]);
+            cutoffval[1] = std::stod(tmp_str_items[8]);
+            cutoffval[2] = std::stod(tmp_str_items[9]);
+            cutoffval[3] = std::stod(tmp_str_items[10]);
+            cutoffval[4] = std::stod(tmp_str_items[11]);
+            cutoffval[5] = std::stod(tmp_str_items[12]);
 
-            vector<bool> disqualified(6, false);
+            std::vector<bool> disqualified(6, false);
 
             chimes_4b_cutoff[tmp_int][0][get_index_if(quad_params_pair_typs[tmp_int], pair_name[0],
                                                       disqualified)] = cutoffval[0];
@@ -1247,10 +1245,10 @@ void chimesFF::read_parameters(string paramfile)
 
         for (int i = 0; i < nquads; i++) {
           if (echo_on())
-            cout << "chimesFF: " << "\t" << i << " " << chimes_4b_cutoff[i][1][0] << " "
+            std::cout << "chimesFF: " << "\t" << i << " " << chimes_4b_cutoff[i][1][0] << " "
                  << chimes_4b_cutoff[i][1][1] << " " << chimes_4b_cutoff[i][1][2] << " "
                  << chimes_4b_cutoff[i][1][3] << " " << chimes_4b_cutoff[i][1][4] << " "
-                 << chimes_4b_cutoff[i][1][5] << endl;
+                 << chimes_4b_cutoff[i][1][5] << std::endl;
         }
       }
     }
@@ -1259,7 +1257,7 @@ void chimesFF::read_parameters(string paramfile)
   param_file.close();
 }
 
-void chimesFF::set_polys_out_of_range(vector<double> &Tn, vector<double> &Tnd, double dx, double x,
+void chimesFF::set_polys_out_of_range(std::vector<double> &Tn, std::vector<double> &Tnd, double dx, double x,
                                       int poly_order, double inner_cutoff, double exprlen,
                                       double dx_dr)
 //    Sets the value of the Chebyshev polynomials (Tn) and their derivatives (Tnd) when dx is < inner_cutoff.
@@ -1309,8 +1307,8 @@ void chimesFF::compute_1B(const int typ_idx, double &energy)
 }
 
 CHIMES_VECTOR_CLONES
-void chimesFF::compute_2B(const double dx, const vector<double> &dr, const vector<int> &typ_idxs,
-                          vector<double> &force, vector<double> &stress, double &energy,
+void chimesFF::compute_2B(const double dx, const std::vector<double> &dr, const std::vector<int> &typ_idxs,
+                          std::vector<double> &force, std::vector<double> &stress, double &energy,
                           chimes2BTmp &tmp, const bool vflag)
 {
   // Compute 2b (input: 2 atoms or distances, corresponding types... outputs (updates) force, acceleration, energy, stress
@@ -1338,8 +1336,8 @@ void chimesFF::compute_2B(const double dx, const vector<double> &dr, const vecto
   // tmp.resize(poly_orders[0]+1) ;
 
   // Use references for readability.
-  vector<double> &Tn = tmp.Tn;
-  vector<double> &Tnd = tmp.Tnd;
+  std::vector<double> &Tn = tmp.Tn;
+  std::vector<double> &Tnd = tmp.Tnd;
 
   const chimesSlotConst &sc = slot_2b[typ_idxs[0] * natmtyps + typ_idxs[1]];
 
@@ -1361,7 +1359,7 @@ void chimesFF::compute_2B(const double dx, const vector<double> &dr, const vecto
     const double x = (exprlen - sc.x_avg) * sc.inv_x_diff;
     const double dx_dr = exprlen * sc.dxdr_scale;
 
-    const vector<double> &row = mono_2b[pair_idx];
+    const std::vector<double> &row = mono_2b[pair_idx];
 
     double V = 0.0, D = 0.0;
 
@@ -1447,7 +1445,7 @@ inline double chimesFF::dr2_4B(const double *dr2, int i, int j, int k, int l)
   return (dr2[i * CHDIM * 6 * CHDIM + j * 6 * CHDIM + k * CHDIM + l]);
 }
 
-inline void chimesFF::init_distance_tensor(double *dr2, const vector<double> &dr, int npairs)
+inline void chimesFF::init_distance_tensor(double *dr2, const std::vector<double> &dr, int npairs)
 {
   for (int i = 0; i < npairs; i++) {
     for (int j = 0; j < CHDIM; j++) {
@@ -1462,9 +1460,9 @@ inline void chimesFF::init_distance_tensor(double *dr2, const vector<double> &dr
 }
 
 CHIMES_VECTOR_CLONES
-void chimesFF::compute_3B(const vector<double> &dx, const vector<double> &dr,
-                          const vector<int> &typ_idxs, vector<double> &force,
-                          vector<double> &stress, double &energy, chimes3BTmp &tmp,
+void chimesFF::compute_3B(const std::vector<double> &dx, const std::vector<double> &dr,
+                          const std::vector<int> &typ_idxs, std::vector<double> &force,
+                          std::vector<double> &stress, double &energy, chimes3BTmp &tmp,
                           const bool vflag)
 {
   // Compute 3b (input: 3 atoms or distances, corresponding types... outputs (updates) force, acceleration, energy, stress
@@ -1490,12 +1488,12 @@ void chimesFF::compute_3B(const vector<double> &dx, const vector<double> &dr,
 
   // tmp.resize(poly_orders[1]) ;
 
-  vector<double> &Tn_ij = tmp.Tn_ij;
-  vector<double> &Tn_ik = tmp.Tn_ik;
-  vector<double> &Tn_jk = tmp.Tn_jk;    // The Chebyshev polymonials
-  vector<double> &Tnd_ij = tmp.Tnd_ij;
-  vector<double> &Tnd_ik = tmp.Tnd_ik;
-  vector<double> &Tnd_jk = tmp.Tnd_jk;    // The Chebyshev polymonial derivatives
+  std::vector<double> &Tn_ij = tmp.Tn_ij;
+  std::vector<double> &Tn_ik = tmp.Tn_ik;
+  std::vector<double> &Tn_jk = tmp.Tn_jk;    // The Chebyshev polymonials
+  std::vector<double> &Tnd_ij = tmp.Tnd_ij;
+  std::vector<double> &Tnd_ik = tmp.Tnd_ik;
+  std::vector<double> &Tnd_jk = tmp.Tnd_jk;    // The Chebyshev polymonial derivatives
 
   // Avoid allocating std::vector quantities.  Heap memory allocation is slow on the GPU.
   // fixed-length C arrays are allocated on the stack.
@@ -1562,12 +1560,12 @@ void chimesFF::compute_3B(const vector<double> &dx, const vector<double> &dr,
   } else {
 
     // JIT evaluation of the chebyshev polynomial and its derivatives
-    const vector<int> &mapped_pair_idx = pair_int_trip_map[type_idx];
+    const std::vector<int> &mapped_pair_idx = pair_int_trip_map[type_idx];
     int inv_mapped_pair[npairs];
 
     for (int j = 0; j < npairs; j++) { inv_mapped_pair[mapped_pair_idx[j]] = j; }
 
-    vector<double> *Tn[npairs], *Tnd[npairs];
+    std::vector<double> *Tn[npairs], *Tnd[npairs];
 
     for (int j = 0; j < npairs; j++) {
       switch (inv_mapped_pair[j]) {
@@ -1660,9 +1658,9 @@ void chimesFF::compute_3B(const vector<double> &dx, const vector<double> &dr,
 }
 
 CHIMES_VECTOR_CLONES
-void chimesFF::compute_4B(const vector<double> &dx, const vector<double> &dr,
-                          const vector<int> &typ_idxs, vector<double> &force,
-                          vector<double> &stress, double &energy, chimes4BTmp &tmp,
+void chimesFF::compute_4B(const std::vector<double> &dx, const std::vector<double> &dr,
+                          const std::vector<int> &typ_idxs, std::vector<double> &force,
+                          std::vector<double> &stress, double &energy, chimes4BTmp &tmp,
                           const bool vflag)
 {
   // Compute 3b (input: 3 atoms or distances, corresponding types... outputs (updates) force, acceleration, energy, stress
@@ -1692,19 +1690,19 @@ void chimesFF::compute_4B(const vector<double> &dx, const vector<double> &dr,
     throw chimesFFError("Internal error in ChIMES: compute_4B() needs 12 force components");
 #endif
 
-  vector<double> &Tn_ij = tmp.Tn_ij;
-  vector<double> &Tn_ik = tmp.Tn_ik;
-  vector<double> &Tn_il = tmp.Tn_il;
-  vector<double> &Tn_jk = tmp.Tn_jk;
-  vector<double> &Tn_jl = tmp.Tn_jl;
-  vector<double> &Tn_kl = tmp.Tn_kl;
+  std::vector<double> &Tn_ij = tmp.Tn_ij;
+  std::vector<double> &Tn_ik = tmp.Tn_ik;
+  std::vector<double> &Tn_il = tmp.Tn_il;
+  std::vector<double> &Tn_jk = tmp.Tn_jk;
+  std::vector<double> &Tn_jl = tmp.Tn_jl;
+  std::vector<double> &Tn_kl = tmp.Tn_kl;
 
-  vector<double> &Tnd_ij = tmp.Tnd_ij;
-  vector<double> &Tnd_ik = tmp.Tnd_ik;
-  vector<double> &Tnd_il = tmp.Tnd_il;
-  vector<double> &Tnd_jk = tmp.Tnd_jk;
-  vector<double> &Tnd_jl = tmp.Tnd_jl;
-  vector<double> &Tnd_kl = tmp.Tnd_kl;
+  std::vector<double> &Tnd_ij = tmp.Tnd_ij;
+  std::vector<double> &Tnd_ik = tmp.Tnd_ik;
+  std::vector<double> &Tnd_il = tmp.Tnd_il;
+  std::vector<double> &Tnd_jk = tmp.Tnd_jk;
+  std::vector<double> &Tnd_jl = tmp.Tnd_jl;
+  std::vector<double> &Tnd_kl = tmp.Tnd_kl;
 
   int idx = typ_idxs[0] * natmtyps * natmtyps * natmtyps + typ_idxs[1] * natmtyps * natmtyps +
       typ_idxs[2] * natmtyps + typ_idxs[3];
@@ -1728,8 +1726,8 @@ void chimesFF::compute_4B(const vector<double> &dx, const vector<double> &dr,
   // Neighboring quadruplets differ only in l, so ij, ik and jk -- half the
   // slots -- are typically already set up from the previous cluster.
 
-  vector<double> *const tn[6] = {&Tn_ij, &Tn_ik, &Tn_il, &Tn_jk, &Tn_jl, &Tn_kl};
-  vector<double> *const tnd[6] = {&Tnd_ij, &Tnd_ik, &Tnd_il, &Tnd_jk, &Tnd_jl, &Tnd_kl};
+  std::vector<double> *const tn[6] = {&Tn_ij, &Tn_ik, &Tn_il, &Tn_jk, &Tn_jl, &Tn_kl};
+  std::vector<double> *const tnd[6] = {&Tnd_ij, &Tnd_ik, &Tnd_il, &Tnd_jk, &Tnd_jl, &Tnd_kl};
 
   for (int p = 0; p < npairs; p++) {
     if (!pair_cached(tmp.cache[p], sc[p], dx[p])) {
@@ -1766,12 +1764,12 @@ void chimesFF::compute_4B(const vector<double> &dx, const vector<double> &dr,
               Tnd_il, Tnd_jk, Tnd_jl, Tnd_kl);
   } else {
     // Dense evaluation of the chebyshev polynomial and its derivatives
-    const vector<int> &mapped_pair_idx = pair_int_quad_map[idx];
+    const std::vector<int> &mapped_pair_idx = pair_int_quad_map[idx];
     int inv_mapped_pair[npairs];
 
     for (int j = 0; j < npairs; j++) { inv_mapped_pair[mapped_pair_idx[j]] = j; }
 
-    vector<double> *Tn[npairs], *Tnd[npairs];
+    std::vector<double> *Tn[npairs], *Tnd[npairs];
 
     for (int j = 0; j < npairs; j++) {
       switch (inv_mapped_pair[j]) {
@@ -1935,7 +1933,7 @@ void chimesFF::compute_4B(const vector<double> &dx, const vector<double> &dr,
   return;
 }
 
-void chimesFF::get_cutoff_2B(vector<vector<double>> &cutoff_2b)
+void chimesFF::get_cutoff_2B(std::vector<std::vector<double>> &cutoff_2b)
 {
   int dim = chimes_2b_cutoff.size();
 
@@ -1950,7 +1948,7 @@ void chimesFF::get_cutoff_2B(vector<vector<double>> &cutoff_2b)
   }
 }
 
-double chimesFF::max_cutoff(int ntypes, vector<vector<vector<double>>> &cutoff_list)
+double chimesFF::max_cutoff(int ntypes, std::vector<std::vector<std::vector<double>>> &cutoff_list)
 {
   double max = cutoff_list[0][1][0];
 
@@ -1969,7 +1967,7 @@ double chimesFF::max_cutoff_2B(bool silent)
     if (chimes_2b_cutoff[i][1] > max) max = chimes_2b_cutoff[i][1];
 
   if (echo_on() && (!silent))
-    cout << "chimesFF: " << "\t" << "Setting 2-body max cutoff to: " << max << endl;
+    std::cout << "chimesFF: " << "\t" << "Setting 2-body max cutoff to: " << max << std::endl;
 
   return max;
 }
@@ -1982,7 +1980,7 @@ double chimesFF::max_cutoff_3B(bool silent)
   double max = max_cutoff(chimes_3b_cutoff.size(), chimes_3b_cutoff);
 
   if (echo_on() && (!silent))
-    cout << "chimesFF: " << "\t" << "Setting 3-body max cutoff to: " << max << endl;
+    std::cout << "chimesFF: " << "\t" << "Setting 3-body max cutoff to: " << max << std::endl;
 
   return max;
 }
@@ -1994,7 +1992,7 @@ double chimesFF::max_cutoff_4B(bool silent)
   double max = max_cutoff(chimes_4b_cutoff.size(), chimes_4b_cutoff);
 
   if (echo_on() && (!silent))
-    cout << "chimesFF: " << "\t" << "Setting 4-body max cutoff to: " << max << endl;
+    std::cout << "chimesFF: " << "\t" << "Setting 4-body max cutoff to: " << max << std::endl;
 
   return max;
 }
@@ -2010,7 +2008,7 @@ int chimesFF::num_types(int nbody) const
 
 int64_t chimesFF::num_coeffs(int nbody) const
 {
-  const vector<int> *nc = nullptr;
+  const std::vector<int> *nc = nullptr;
 
   if (nbody == 2) nc = &ncoeffs_2b;
   if ((nbody == 3) && (poly_orders[1] > 0)) nc = &ncoeffs_3b;
@@ -2024,7 +2022,7 @@ int64_t chimesFF::num_coeffs(int nbody) const
   return n;
 }
 
-void chimesFF::set_atomtypes(vector<string> &type_list)
+void chimesFF::set_atomtypes(std::vector<std::string> &type_list)
 {
   type_list.resize(natmtyps);
 
@@ -2043,8 +2041,8 @@ void chimesFF::build_pair_int_quad_map()
 {
   const int natoms = 4;
   const int npairs = natoms * (natoms - 1) / 2;
-  vector<int> pair_map(npairs);
-  vector<int> typ_idxs(natoms);
+  std::vector<int> pair_map(npairs);
+  std::vector<int> typ_idxs(natoms);
 
   if (atom_int_quad_map.size() == 0) return;    // No quads !
 
@@ -2087,8 +2085,8 @@ void chimesFF::build_pair_int_trip_map()
 {
   const int natoms = 3;
   const int npairs = natoms * (natoms - 1) / 2;
-  vector<int> pair_map(npairs);
-  vector<int> typ_idxs(natoms);
+  std::vector<int> pair_map(npairs);
+  std::vector<int> typ_idxs(natoms);
 
   if (atom_int_trip_map.size() == 0) return;    // No quads !
 
@@ -2166,10 +2164,10 @@ void chimesFF::build_interaction_tables()
   // slots are recorded as indices first and turned into pointers in a second
   // pass, because growing the pool would invalidate any pointer taken early.
 
-  map<pair<int, vector<int>>, int> pool_slot;
-  vector<int> set_slot_3b, set_slot_4b;
-  vector<int> grp_slot_3b, grp_slot_4b;
-  vector<int> grouped_of_pool;    // powers_pool slot -> grouped_pool slot
+  std::map<std::pair<int, std::vector<int>>, int> pool_slot;
+  std::vector<int> set_slot_3b, set_slot_4b;
+  std::vector<int> grp_slot_3b, grp_slot_4b;
+  std::vector<int> grouped_of_pool;    // powers_pool slot -> grouped_pool slot
 
   // 2-body: one slot per ordered atom type pair
 
@@ -2178,12 +2176,12 @@ void chimesFF::build_interaction_tables()
   // The 2-body series in the monomial basis, one row per pair type.  Same
   // change of basis as the 3-body Horner leaves; same conditioning guard.
 
-  mono_2b.assign(chimes_2b_params.size(), vector<double>());
+  mono_2b.assign(chimes_2b_params.size(), std::vector<double>());
 
   {
     const int dim = poly_orders[0] + 1;
 
-    vector<double> M((size_t) dim * dim, 0.0);
+    std::vector<double> M((size_t) dim * dim, 0.0);
 
     M[0] = 1.0;
 
@@ -2197,7 +2195,7 @@ void chimesFF::build_interaction_tables()
     }
 
     for (size_t pi = 0; pi < chimes_2b_params.size(); pi++) {
-      vector<double> row(dim, 0.0);
+      std::vector<double> row(dim, 0.0);
 
       double amp_den = 0.0;
 
@@ -2244,7 +2242,7 @@ void chimesFF::build_interaction_tables()
 
           if (tripidx < 0) continue;    // excluded interaction
 
-          const vector<int> &map = pair_int_trip_map[type_idx];
+          const std::vector<int> &map = pair_int_trip_map[type_idx];
           const int pidx[3] = {atom_int_pair_map[i * n + j], atom_int_pair_map[i * n + k],
                                atom_int_pair_map[j * n + k]};
 
@@ -2286,7 +2284,7 @@ void chimesFF::build_interaction_tables()
 
             if (quadidx < 0) continue;    // excluded interaction
 
-            const vector<int> &map = pair_int_quad_map[type_idx];
+            const std::vector<int> &map = pair_int_quad_map[type_idx];
             const int pidx[6] = {atom_int_pair_map[i * n + j], atom_int_pair_map[i * n + k],
                                  atom_int_pair_map[i * n + l], atom_int_pair_map[j * n + k],
                                  atom_int_pair_map[j * n + l], atom_int_pair_map[k * n + l]};
@@ -2331,18 +2329,18 @@ void chimesFF::build_interaction_tables()
 // order for this cluster type, creating it if this (parameter set,
 // permutation) combination has not been seen yet.
 
-int chimesFF::permuted_powers(map<pair<int, vector<int>>, int> &pool_slot, int cluster_idx,
-                              int npairs, const vector<int> &map, const vector<vector<int>> &powers,
+int chimesFF::permuted_powers(std::map<std::pair<int, std::vector<int>>, int> &pool_slot, int cluster_idx,
+                              int npairs, const std::vector<int> &map, const std::vector<std::vector<int>> &powers,
                               int ncoeffs)
 {
-  const pair<int, vector<int>> key(cluster_idx, map);
+  const std::pair<int, std::vector<int>> key(cluster_idx, map);
   auto it = pool_slot.find(key);
 
   if (it != pool_slot.end()) return it->second;
 
   const int slot = powers_pool.size();
   powers_pool.emplace_back();
-  vector<int> &flat = powers_pool.back();
+  std::vector<int> &flat = powers_pool.back();
   flat.resize((size_t) ncoeffs * npairs);
 
   for (int c = 0; c < ncoeffs; c++)
@@ -2358,16 +2356,16 @@ int chimesFF::permuted_powers(map<pair<int, vector<int>>, int> &pool_slot, int c
 // a contiguous run, so the tree is just a set of index ranges over the sorted
 // order and the evaluator never chases a pointer.
 
-int chimesFF::build_grouped(int npairs, const vector<int> &flatpow, const double *params,
+int chimesFF::build_grouped(int npairs, const std::vector<int> &flatpow, const double *params,
                             int ncoeffs)
 {
   const int nlevels = npairs - 1;
 
-  vector<int> order(ncoeffs);
+  std::vector<int> order(ncoeffs);
 
   for (int c = 0; c < ncoeffs; c++) order[c] = c;
 
-  sort(order.begin(), order.end(), [&](int a, int b) {
+  std::sort(order.begin(), order.end(), [&](int a, int b) {
     for (int p = 0; p < npairs; p++) {
       const int pa = flatpow[(size_t) a * npairs + p];
       const int pb = flatpow[(size_t) b * npairs + p];
@@ -2393,10 +2391,10 @@ int chimesFF::build_grouped(int npairs, const vector<int> &flatpow, const double
   // Split the sorted range level by level.  ranges holds, for each node of the
   // level just built, the span of sorted coefficients underneath it.
 
-  vector<pair<int, int>> ranges(1, make_pair(0, ncoeffs));
+  std::vector<std::pair<int, int>> ranges(1, std::make_pair(0, ncoeffs));
 
   for (int d = 0; d < nlevels; d++) {
-    vector<pair<int, int>> child;
+    std::vector<std::pair<int, int>> child;
 
     g.level_pow[d].resize(0);
     g.level_start[d].resize(0);
@@ -2411,7 +2409,7 @@ int chimesFF::build_grouped(int npairs, const vector<int> &flatpow, const double
         while ((c2 < ranges[r].second) && (flatpow[(size_t) order[c2] * npairs + d] == v)) c2++;
 
         g.level_pow[d].push_back(v);
-        child.push_back(make_pair(c, c2));
+        child.push_back(std::make_pair(c, c2));
 
         c = c2;
       }
@@ -2468,7 +2466,7 @@ int chimesFF::build_grouped(int npairs, const vector<int> &flatpow, const double
 
     const int dim = maxpow + 1;
 
-    vector<double> M((size_t) dim * dim, 0.0);
+    std::vector<double> M((size_t) dim * dim, 0.0);
 
     M[0] = 1.0;
 
@@ -2488,7 +2486,7 @@ int chimesFF::build_grouped(int npairs, const vector<int> &flatpow, const double
     double amp_num = 0.0, amp_den = 0.0;
     long rowsum = 0;
 
-    vector<double> rows;
+    std::vector<double> rows;
 
     for (int r = 0; r < ndeep; r++) {
       const int c0 = g.level_start[nlevels - 1][r];
@@ -2567,8 +2565,8 @@ int chimesFF::build_grouped(int npairs, const vector<int> &flatpow, const double
 }
 
 CHIMES_VECTOR_CLONES
-void chimesFF::poly_2B(double *e, double *f0, int ncoeffs_2b, vector<double> &chimes_2b_params,
-                       vector<int> &chimes_2b_pows, vector<double> &Tn, vector<double> &Tnd)
+void chimesFF::poly_2B(double *e, double *f0, int ncoeffs_2b, std::vector<double> &chimes_2b_params,
+                       std::vector<int> &chimes_2b_pows, std::vector<double> &Tn, std::vector<double> &Tnd)
 // Compute the 2 body polynomial (e) and derivatives with respect to the pair distance (f0)
 // (LEF) 3/11/26
 {
@@ -2584,9 +2582,9 @@ void chimesFF::poly_2B(double *e, double *f0, int ncoeffs_2b, vector<double> &ch
 }
 
 CHIMES_VECTOR_CLONES
-void chimesFF::poly_3B(double *e, double *f, const chimesPolySet &ps, vector<double> &Tn_ij,
-                       vector<double> &Tn_ik, vector<double> &Tn_jk, vector<double> &Tnd_ij,
-                       vector<double> &Tnd_ik, vector<double> &Tnd_jk)
+void chimesFF::poly_3B(double *e, double *f, const chimesPolySet &ps, std::vector<double> &Tn_ij,
+                       std::vector<double> &Tn_ik, std::vector<double> &Tn_jk, std::vector<double> &Tnd_ij,
+                       std::vector<double> &Tnd_ik, std::vector<double> &Tnd_jk)
 // Compute the 3 body polynomial (e) and derivatives with respect to each pair distance (f)
 // (LEF) 3/11/26
 {
@@ -2781,7 +2779,7 @@ void chimes_exp_batch(double *out, const double *y)
   for (int l = 0; l < CHIMES_VLEN; l++)
     bits[l] = ((uint64_t) (uint32_t) (ki[l] + 1023)) << 52;
 
-  memcpy(scale, bits, sizeof(bits));
+  std::memcpy(scale, bits, sizeof(bits));
 
   for (int l = 0; l < CHIMES_VLEN; l++) out[l] = scale[l] * p[l];
 }
@@ -2798,7 +2796,7 @@ CHIMES_VECTOR_CLONES
 void chimesFF::compute_2B_batch(const int key, const double *dist, double *e_out, double *fs_out)
 {
   const chimesSlotConst &sc = slot_2b[key];
-  const vector<double> &row = mono_2b[atom_int_pair_map[key]];
+  const std::vector<double> &row = mono_2b[atom_int_pair_map[key]];
 
   double arg[CHIMES_VLEN], ex[CHIMES_VLEN];
 
@@ -2900,7 +2898,7 @@ void chimesFF::set_cheby_polys_batch(double *Tn, double *Tnd, const double *dx,
   // enough that those lanes are simply redone one at a time.
 
   if (any_short) {
-    vector<double> tn(dim), tnd(dim);
+    std::vector<double> tn(dim), tnd(dim);
 
     for (int l = 0; l < CHIMES_VLEN; l++) {
       if (dx[l] >= sc.inner) continue;
@@ -2955,7 +2953,7 @@ void chimesFF::compute_3B_batch(const int nlane, const int type_idx,
   // No coefficient tree for this type: fall back to the flat kernel per lane,
   // reading the batch's Chebyshev values back out of their lane-minor layout.
 
-  vector<double> tij(b.dim), tik(b.dim), tjk(b.dim), dij(b.dim), dik(b.dim), djk(b.dim);
+  std::vector<double> tij(b.dim), tik(b.dim), tjk(b.dim), dij(b.dim), dik(b.dim), djk(b.dim);
 
   for (int l = 0; l < nlane; l++) {
     for (int i = 0; i < b.dim; i++) {
@@ -3151,9 +3149,9 @@ void chimesFF::poly_3B_grouped_batch(const chimesGroupedPoly &g, chimes3BBatch &
 
 CHIMES_VECTOR_CLONES
 void chimesFF::poly_3B_grouped(double *e, double *f, const chimesGroupedPoly &g,
-                               vector<double> &Tn_ij, vector<double> &Tn_ik, vector<double> &Tn_jk,
-                               vector<double> &Tnd_ij, vector<double> &Tnd_ik,
-                               vector<double> &Tnd_jk)
+                               std::vector<double> &Tn_ij, std::vector<double> &Tn_ik, std::vector<double> &Tn_jk,
+                               std::vector<double> &Tnd_ij, std::vector<double> &Tnd_ik,
+                               std::vector<double> &Tnd_jk)
 // Same sum as poly_3B, evaluated over the coefficient tree.  Coefficients that
 // share p_ij and p_ik share the products of those two Chebyshev factors, so the
 // leaf costs two multiply-adds instead of the twelve multiplies the flat loop
@@ -3372,11 +3370,11 @@ void chimesFF::poly_4B_grouped_batch(const chimesGroupedPoly &g, chimes4BBatch &
 
 CHIMES_VECTOR_CLONES
 void chimesFF::poly_4B_grouped(double *e, double *f, const chimesGroupedPoly &g,
-                               vector<double> &Tn_ij, vector<double> &Tn_ik, vector<double> &Tn_il,
-                               vector<double> &Tn_jk, vector<double> &Tn_jl, vector<double> &Tn_kl,
-                               vector<double> &Tnd_ij, vector<double> &Tnd_ik,
-                               vector<double> &Tnd_il, vector<double> &Tnd_jk,
-                               vector<double> &Tnd_jl, vector<double> &Tnd_kl)
+                               std::vector<double> &Tn_ij, std::vector<double> &Tn_ik, std::vector<double> &Tn_il,
+                               std::vector<double> &Tn_jk, std::vector<double> &Tn_jl, std::vector<double> &Tn_kl,
+                               std::vector<double> &Tnd_ij, std::vector<double> &Tnd_ik,
+                               std::vector<double> &Tnd_il, std::vector<double> &Tnd_jk,
+                               std::vector<double> &Tnd_jl, std::vector<double> &Tnd_kl)
 // The 4-body analogue: five nested group levels over (ij, ik, il, jk, jl) and a
 // leaf over kl.  Each level multiplies the accumulators coming from below by
 // its own Chebyshev value and adds one more for its own derivative.
@@ -3494,9 +3492,9 @@ void chimesFF::poly_4B_grouped(double *e, double *f, const chimesGroupedPoly &g,
 }
 
 void chimesFF::poly_3B_dense(double &e, double &f0, double &f1, double &f2, int ncoeffs_3b,
-                             vector<double> &chimes_3b_params, vector<double> &Tn_ij,
-                             vector<double> &Tn_ik, vector<double> &Tn_jk, vector<double> &Tnd_ij,
-                             vector<double> &Tnd_ik, vector<double> &Tnd_jk)
+                             std::vector<double> &chimes_3b_params, std::vector<double> &Tn_ij,
+                             std::vector<double> &Tn_ik, std::vector<double> &Tn_jk, std::vector<double> &Tnd_ij,
+                             std::vector<double> &Tnd_ik, std::vector<double> &Tnd_jk)
 // Compute the 3 body polynomial (e) and derivatives with respect to each pair distance (f0, f1, f2)
 // (LEF) 4/02/26
 {
@@ -3537,14 +3535,14 @@ void chimesFF::poly_3B_dense(double &e, double &f0, double &f1, double &f2, int 
 }
 
 void chimesFF::poly_3B_dense_loop1(int max_poly, double &e, double &f0, double &f1, double &f2,
-                                   int ncoeffs_3b, vector<double> &chimes_3b_params,
-                                   vector<double> &Tn_ij, vector<double> &Tn_ik,
-                                   vector<double> &Tn_jk, vector<double> &Tnd_ij,
-                                   vector<double> &Tnd_ik, vector<double> &Tnd_jk)
+                                   int ncoeffs_3b, std::vector<double> &chimes_3b_params,
+                                   std::vector<double> &Tn_ij, std::vector<double> &Tn_ik,
+                                   std::vector<double> &Tn_jk, std::vector<double> &Tnd_ij,
+                                   std::vector<double> &Tnd_ik, std::vector<double> &Tnd_jk)
 {
   for (int count = 0; count < ncoeffs_3b; count++) {
     int l = count / (max_poly * max_poly);
-    if (l >= max_poly) { cout << "Internal error: l > max_poly: " << l << "\n"; }
+    if (l >= max_poly) { std::cout << "Internal error: l > max_poly: " << l << "\n"; }
     int m = (count / max_poly) % max_poly;
     int n = count % max_poly;
 
@@ -3566,10 +3564,10 @@ void chimesFF::poly_3B_dense_loop1(int max_poly, double &e, double &f0, double &
 }
 
 void chimesFF::poly_3B_dense_loop2(int max_poly, double &e, double &f0, double &f1, double &f2,
-                                   int ncoeffs_3b, vector<double> &chimes_3b_params,
-                                   vector<double> &Tn_ij, vector<double> &Tn_ik,
-                                   vector<double> &Tn_jk, vector<double> &Tnd_ij,
-                                   vector<double> &Tnd_ik, vector<double> &Tnd_jk)
+                                   int ncoeffs_3b, std::vector<double> &chimes_3b_params,
+                                   std::vector<double> &Tn_ij, std::vector<double> &Tn_ik,
+                                   std::vector<double> &Tn_jk, std::vector<double> &Tnd_ij,
+                                   std::vector<double> &Tnd_ik, std::vector<double> &Tnd_jk)
 {
   int count = 0;
   for (int i = 0; i < max_poly; i++) {
@@ -3599,10 +3597,10 @@ void chimesFF::poly_3B_dense_loop2(int max_poly, double &e, double &f0, double &
 }
 
 void chimesFF::poly_3B_dense_loop3(int max_poly, double &e, double &f0, double &f1, double &f2,
-                                   int ncoeffs_3b, vector<double> &chimes_3b_params,
-                                   vector<double> &Tn_ij, vector<double> &Tn_ik,
-                                   vector<double> &Tn_jk, vector<double> &Tnd_ij,
-                                   vector<double> &Tnd_ik, vector<double> &Tnd_jk)
+                                   int ncoeffs_3b, std::vector<double> &chimes_3b_params,
+                                   std::vector<double> &Tn_ij, std::vector<double> &Tn_ik,
+                                   std::vector<double> &Tn_jk, std::vector<double> &Tnd_ij,
+                                   std::vector<double> &Tnd_ik, std::vector<double> &Tnd_jk)
 {
   switch (max_poly) {
     case 0:
@@ -3656,10 +3654,10 @@ void chimesFF::poly_3B_dense_loop3(int max_poly, double &e, double &f0, double &
 
 void chimesFF::poly_4B_dense_loop1(
     int max_poly, double &e, double &f0, double &f1, double &f2, double &f3, double &f4, double &f5,
-    int ncoeffs_4b, vector<double> &params_4b, vector<double> &Tn_ij, vector<double> &Tn_ik,
-    vector<double> &Tn_il, vector<double> &Tn_jk, vector<double> &Tn_jl, vector<double> &Tn_kl,
-    vector<double> &Tnd_ij, vector<double> &Tnd_ik, vector<double> &Tnd_il, vector<double> &Tnd_jk,
-    vector<double> &Tnd_jl, vector<double> &Tnd_kl)
+    int ncoeffs_4b, std::vector<double> &params_4b, std::vector<double> &Tn_ij, std::vector<double> &Tn_ik,
+    std::vector<double> &Tn_il, std::vector<double> &Tn_jk, std::vector<double> &Tn_jl, std::vector<double> &Tn_kl,
+    std::vector<double> &Tnd_ij, std::vector<double> &Tnd_ik, std::vector<double> &Tnd_il, std::vector<double> &Tnd_jk,
+    std::vector<double> &Tnd_jl, std::vector<double> &Tnd_kl)
 {
   int max_poly_pow[6];
   double coeff;
@@ -3713,10 +3711,10 @@ void chimesFF::poly_4B_dense_loop1(
 
 void chimesFF::poly_4B_dense_loop2(
     int max_poly, double &e, double &f0, double &f1, double &f2, double &f3, double &f4, double &f5,
-    int ncoeffs_4b, vector<double> &params_4b, vector<double> &Tn_ij, vector<double> &Tn_ik,
-    vector<double> &Tn_il, vector<double> &Tn_jk, vector<double> &Tn_jl, vector<double> &Tn_kl,
-    vector<double> &Tnd_ij, vector<double> &Tnd_ik, vector<double> &Tnd_il, vector<double> &Tnd_jk,
-    vector<double> &Tnd_jl, vector<double> &Tnd_kl)
+    int ncoeffs_4b, std::vector<double> &params_4b, std::vector<double> &Tn_ij, std::vector<double> &Tn_ik,
+    std::vector<double> &Tn_il, std::vector<double> &Tn_jk, std::vector<double> &Tn_jl, std::vector<double> &Tn_kl,
+    std::vector<double> &Tnd_ij, std::vector<double> &Tnd_ik, std::vector<double> &Tnd_il, std::vector<double> &Tnd_jk,
+    std::vector<double> &Tnd_jl, std::vector<double> &Tnd_kl)
 {
   double coeff;
 
@@ -3770,10 +3768,10 @@ void chimesFF::poly_4B_dense_loop2(
 
 void chimesFF::poly_4B_dense_loop3(
     int max_poly, double &e, double &f0, double &f1, double &f2, double &f3, double &f4, double &f5,
-    int ncoeffs_4b, vector<double> &params_4b, vector<double> &Tn_ij, vector<double> &Tn_ik,
-    vector<double> &Tn_il, vector<double> &Tn_jk, vector<double> &Tn_jl, vector<double> &Tn_kl,
-    vector<double> &Tnd_ij, vector<double> &Tnd_ik, vector<double> &Tnd_il, vector<double> &Tnd_jk,
-    vector<double> &Tnd_jl, vector<double> &Tnd_kl)
+    int ncoeffs_4b, std::vector<double> &params_4b, std::vector<double> &Tn_ij, std::vector<double> &Tn_ik,
+    std::vector<double> &Tn_il, std::vector<double> &Tn_jk, std::vector<double> &Tn_jl, std::vector<double> &Tn_kl,
+    std::vector<double> &Tnd_ij, std::vector<double> &Tnd_ik, std::vector<double> &Tnd_il, std::vector<double> &Tnd_jk,
+    std::vector<double> &Tnd_jl, std::vector<double> &Tnd_kl)
 {
   switch (max_poly) {
     case 0:
@@ -3837,11 +3835,11 @@ void chimesFF::poly_4B_dense_loop3(
 }
 
 void chimesFF::poly_4B_dense(double &e, double &f0, double &f1, double &f2, double &f3, double &f4,
-                             double &f5, int ncoeffs_4b, vector<double> &params_4b,
-                             vector<double> &Tn_ij, vector<double> &Tn_ik, vector<double> &Tn_il,
-                             vector<double> &Tn_jk, vector<double> &Tn_jl, vector<double> &Tn_kl,
-                             vector<double> &Tnd_ij, vector<double> &Tnd_ik, vector<double> &Tnd_il,
-                             vector<double> &Tnd_jk, vector<double> &Tnd_jl, vector<double> &Tnd_kl)
+                             double &f5, int ncoeffs_4b, std::vector<double> &params_4b,
+                             std::vector<double> &Tn_ij, std::vector<double> &Tn_ik, std::vector<double> &Tn_il,
+                             std::vector<double> &Tn_jk, std::vector<double> &Tn_jl, std::vector<double> &Tn_kl,
+                             std::vector<double> &Tnd_ij, std::vector<double> &Tnd_ik, std::vector<double> &Tnd_il,
+                             std::vector<double> &Tnd_jk, std::vector<double> &Tnd_jl, std::vector<double> &Tnd_kl)
 // Compute the 3 body polynomial (e) and derivatives with respect to each pair distance (f0, f1, f2)
 // (LEF) 4/02/26
 {
@@ -3998,11 +3996,11 @@ void chimesFF::compute_4B_batch(const int nlane, const int type_idx,
 }
 
 CHIMES_VECTOR_CLONES
-void chimesFF::poly_4B(double *e, double *f, const chimesPolySet &ps, vector<double> &Tn_ij,
-                       vector<double> &Tn_ik, vector<double> &Tn_il, vector<double> &Tn_jk,
-                       vector<double> &Tn_jl, vector<double> &Tn_kl, vector<double> &Tnd_ij,
-                       vector<double> &Tnd_ik, vector<double> &Tnd_il, vector<double> &Tnd_jk,
-                       vector<double> &Tnd_jl, vector<double> &Tnd_kl)
+void chimesFF::poly_4B(double *e, double *f, const chimesPolySet &ps, std::vector<double> &Tn_ij,
+                       std::vector<double> &Tn_ik, std::vector<double> &Tn_il, std::vector<double> &Tn_jk,
+                       std::vector<double> &Tn_jl, std::vector<double> &Tn_kl, std::vector<double> &Tnd_ij,
+                       std::vector<double> &Tnd_ik, std::vector<double> &Tnd_il, std::vector<double> &Tnd_jk,
+                       std::vector<double> &Tnd_jl, std::vector<double> &Tnd_kl)
 // Compute the 4 body polynomial (e) and derivatives with respect to each pair distance (f)
 // (LEF) 3/11/26
 {
@@ -4067,7 +4065,7 @@ void chimesFF::poly_4B(double *e, double *f, const chimesPolySet &ps, vector<dou
   }
 }
 
-void chimesFF::densify_3B(int &ncoeffs3, vector<vector<int>> &powers_3b, vector<double> &params_3b)
+void chimesFF::densify_3B(int &ncoeffs3, std::vector<std::vector<int>> &powers_3b, std::vector<double> &params_3b)
 // This converts the 3 body coefficients to "dense form" where all possible powers are used.  This form
 // may be more efficient on GPUs or vectorized CPU architectures. (LEF 4/2/26)
 {
@@ -4079,12 +4077,12 @@ void chimesFF::densify_3B(int &ncoeffs3, vector<vector<int>> &powers_3b, vector<
     }
   }
 
-  if (echo_on()) cout << "chimesFF: Maximum 3-B power found = " << max_pow3b << endl;
+  if (echo_on()) std::cout << "chimesFF: Maximum 3-B power found = " << max_pow3b << std::endl;
 
   int dim1 = max_pow3b + 1;
   int dim = dim1 * dim1 * dim1;
 
-  vector<double> dense_coeffs(dim, 0.0);
+  std::vector<double> dense_coeffs(dim, 0.0);
 
   for (int j = 0; j < ncoeffs3; j++) {
     int index = powers_3b[j][0] * dim1 * dim1 + powers_3b[j][1] * dim1 + powers_3b[j][2];
@@ -4112,7 +4110,7 @@ void chimesFF::densify_3B(int &ncoeffs3, vector<vector<int>> &powers_3b, vector<
   ncoeffs3 = dim;
 }
 
-void chimesFF::densify_4B(int &ncoeffs4, vector<vector<int>> &powers_4b, vector<double> &params_4b)
+void chimesFF::densify_4B(int &ncoeffs4, std::vector<std::vector<int>> &powers_4b, std::vector<double> &params_4b)
 // This converts the 4 body coefficients to "dense form" where all possible powers are used.  This form
 // may be more efficient on GPUs or vectorized CPU architectures. (LEF 4/2/26)
 {
@@ -4124,12 +4122,12 @@ void chimesFF::densify_4B(int &ncoeffs4, vector<vector<int>> &powers_4b, vector<
     }
   }
 
-  if (echo_on()) cout << "chimesFF: Maximum 4-B power found = " << max_pow4b << endl;
+  if (echo_on()) std::cout << "chimesFF: Maximum 4-B power found = " << max_pow4b << std::endl;
 
   int dim1 = max_pow4b + 1;
   int dim = dim1 * dim1 * dim1 * dim1 * dim1 * dim1;
 
-  vector<double> dense_coeffs(dim, 0.0);
+  std::vector<double> dense_coeffs(dim, 0.0);
 
   for (int j = 0; j < ncoeffs4; j++) {
     int offset = 1;

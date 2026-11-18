@@ -78,8 +78,6 @@ class chimesFFError : public std::runtime_error {
 #define CHIMES_VECTOR_CLONES_DECL
 #endif
 
-using namespace std;
-
 // Notes:
 //
 // 1. A Morse-style coordinate transformation is hard-coded (see set_cheby_polys)
@@ -103,8 +101,8 @@ class chimes2BTmp {
  public:
   inline chimes2BTmp(int poly_order);
   inline void resize(int poly_order);
-  vector<double> Tn;
-  vector<double> Tnd;
+  std::vector<double> Tn;
+  std::vector<double> Tnd;
 };
 
 inline chimes2BTmp::chimes2BTmp(int poly_order) : Tn(poly_order + 1), Tnd(poly_order + 1)
@@ -139,8 +137,8 @@ class chimes3BTmp {
   inline chimes3BTmp(int poly_order);
   inline void resize(int poly_order);
 
-  vector<double> Tn_ij, Tn_ik, Tn_jk;       // The Chebyshev polymonials
-  vector<double> Tnd_ij, Tnd_ik, Tnd_jk;    // The Chebyshev polymonial derivatives
+  std::vector<double> Tn_ij, Tn_ik, Tn_jk;       // The Chebyshev polymonials
+  std::vector<double> Tnd_ij, Tnd_ik, Tnd_jk;    // The Chebyshev polymonial derivatives
   chimesPairCache cache[3];
 };
 
@@ -156,8 +154,8 @@ class chimes4BTmp {
   inline chimes4BTmp(int poly_order);
   inline void resize(int poly_order);
 
-  vector<double> Tn_ij, Tn_ik, Tn_il, Tn_jk, Tn_jl, Tn_kl;    // The Chebyshev polymonials
-  vector<double> Tnd_ij, Tnd_ik, Tnd_il, Tnd_jk, Tnd_jl,
+  std::vector<double> Tn_ij, Tn_ik, Tn_il, Tn_jk, Tn_jl, Tn_kl;    // The Chebyshev polymonials
+  std::vector<double> Tnd_ij, Tnd_ik, Tnd_il, Tnd_jk, Tnd_jl,
       Tnd_kl;    // The Chebyshev polymonial derivatives
   chimesPairCache cache[6];
 };
@@ -203,7 +201,7 @@ class chimes3BBatch {
   }
 
   int dim;
-  vector<double> Tn[3], Tnd[3];
+  std::vector<double> Tn[3], Tnd[3];
   double fcut[3][CHIMES_VLEN], fcutderiv[3][CHIMES_VLEN];
   double poly[CHIMES_VLEN], dpoly[3][CHIMES_VLEN];
   double inv_dx[3][CHIMES_VLEN];    // 1/separation, taken a lane block at a time
@@ -224,7 +222,7 @@ class chimes4BBatch {
   }
 
   int dim;
-  vector<double> Tn[6], Tnd[6];
+  std::vector<double> Tn[6], Tnd[6];
   double fcut[6][CHIMES_VLEN], fcutderiv[6][CHIMES_VLEN];
   double poly[CHIMES_VLEN], dpoly[6][CHIMES_VLEN];
   double inv_dx[6][CHIMES_VLEN];    // 1/separation, taken a lane block at a time
@@ -325,10 +323,10 @@ struct chimesPolySet {
 
 struct chimesGroupedPoly {
   int nlevels;                 // npairs - 1
-  vector<int> level_pow[5];    // [nlevels][nodes at that level]
-  vector<int> level_start[5];  // [nlevels][nodes + 1]
-  vector<int> leaf_pow;
-  vector<double> leaf_c;
+  std::vector<int> level_pow[5];    // [nlevels][nodes at that level]
+  std::vector<int> level_start[5];  // [nlevels][nodes + 1]
+  std::vector<int> leaf_pow;
+  std::vector<double> leaf_c;
 
   // The leaf polynomials again, re-expressed in the monomial basis.  Each
   // deepest node's Chebyshev series over the last pair becomes a plain
@@ -338,8 +336,8 @@ struct chimesGroupedPoly {
   // Empty mono_start means the basis change was judged not worth it and the
   // evaluators use the Chebyshev leaves above.
 
-  vector<double> mono_c;
-  vector<int> mono_start;
+  std::vector<double> mono_c;
+  std::vector<int> mono_start;
 };
 
 // Tallies the pair distances that were shorter than the model allows: inside
@@ -392,10 +390,10 @@ class chimesFF {
   bool echo_on() const { return echo && (rank == 0); }
   int natmtyps;    // How many atom types are defined for this force field?
 
-  vector<int>
+  std::vector<int>
       poly_orders;    // [bodiedness-1]; i.e. 12 = 2-body only, 12th order; 12 5 = 2+3-body, 0 5 = 3-body only, 5th order
-  vector<string> atmtyps;    // Atom types
-  vector<double> masses;     // Atom masses
+  std::vector<std::string> atmtyps;    // Atom types
+  std::vector<double> masses;     // Atom masses
 
   ////////////////////////
   // Functions
@@ -416,7 +414,7 @@ class chimesFF {
 
   void init(int mpi_rank);
 
-  virtual void read_parameters(string paramfile);
+  virtual void read_parameters(std::string paramfile);
 
   void compute_1B(const int typ_idx, double &energy);
 
@@ -426,13 +424,13 @@ class chimesFF {
   // slot, so 36 per 3-mer and 72 per 4-mer -- is discarded by the caller.
 
   CHIMES_VECTOR_CLONES_DECL
-  void compute_2B(const double dx, const vector<double> &dr, const vector<int> &typ_idxs,
-                  vector<double> &force, vector<double> &stress, double &energy, chimes2BTmp &tmp,
+  void compute_2B(const double dx, const std::vector<double> &dr, const std::vector<int> &typ_idxs,
+                  std::vector<double> &force, std::vector<double> &stress, double &energy, chimes2BTmp &tmp,
                   const bool vflag = true);
 
   CHIMES_VECTOR_CLONES_DECL
-  void compute_3B(const vector<double> &dx, const vector<double> &dr, const vector<int> &typ_idxs,
-                  vector<double> &force, vector<double> &stress, double &energy, chimes3BTmp &tmp,
+  void compute_3B(const std::vector<double> &dx, const std::vector<double> &dr, const std::vector<int> &typ_idxs,
+                  std::vector<double> &force, std::vector<double> &stress, double &energy, chimes3BTmp &tmp,
                   const bool vflag = true);
 
   // Evaluate nlane clusters of one type together.  dx is [pair][lane]; on
@@ -462,11 +460,11 @@ class chimesFF {
                         chimes4BBatch &b);
 
   CHIMES_VECTOR_CLONES_DECL
-  void compute_4B(const vector<double> &dx, const vector<double> &dr, const vector<int> &typ_idxs,
-                  vector<double> &force, vector<double> &stress, double &energy, chimes4BTmp &tmp,
+  void compute_4B(const std::vector<double> &dx, const std::vector<double> &dr, const std::vector<int> &typ_idxs,
+                  std::vector<double> &force, std::vector<double> &stress, double &energy, chimes4BTmp &tmp,
                   const bool vflag = true);
 
-  void get_cutoff_2B(vector<vector<double>> &cutoff_2b);    // Populates the 2b cutoffs
+  void get_cutoff_2B(std::vector<std::vector<double>> &cutoff_2b);    // Populates the 2b cutoffs
 
   double max_cutoff_2B(bool silent = false);    // Returns the largest 2B cutoff
   double max_cutoff_3B(bool silent = false);    // Returns the largest 3B cutoff
@@ -479,7 +477,7 @@ class chimesFF {
   int num_types(int nbody) const;
   int64_t num_coeffs(int nbody) const;
 
-  void set_atomtypes(vector<string> &type_list);
+  void set_atomtypes(std::vector<std::string> &type_list);
 
   // The per-slot constants for a cluster of the given atom types, or nullptr if
   // the force field excludes that combination.  Callers use these to reject a
@@ -549,36 +547,36 @@ class chimesFF {
 
  protected:
   void fill_slot(chimesSlotConst &sc, int pair_idx, double inner, double outer);
-  int permuted_powers(map<pair<int, vector<int>>, int> &pool_slot, int cluster_idx, int npairs,
-                      const vector<int> &map, const vector<vector<int>> &powers, int ncoeffs);
-  int build_grouped(int npairs, const vector<int> &flatpow, const double *params, int ncoeffs);
+  int permuted_powers(std::map<std::pair<int, std::vector<int>>, int> &pool_slot, int cluster_idx, int npairs,
+                      const std::vector<int> &map, const std::vector<std::vector<int>> &powers, int ncoeffs);
+  int build_grouped(int npairs, const std::vector<int> &flatpow, const double *params, int ncoeffs);
 
  public:
 
  protected:
   bool dense_coeffs;
 
-  string xform_style;               //  Morse, direct, inverse, etc...
+  std::string xform_style;               //  Morse, direct, inverse, etc...
   fcutType fcut_type;               // cutoff function style (tersoff/cubic)
   double fcut_var;                  // tersoff distance (if fcut_type)
   double inner_smooth_distance;     // Used in smoothing the cutoff interaction.
-  vector<double> morse_var;         // [npairs]; morse_lambda
-  vector<double> penalty_params;    // [2];  Second dimension: [0] = A_pen, [1] = d_pen
-  vector<double> energy_offsets;    // [natmtyps]; Single atom ChIMES energies
+  std::vector<double> morse_var;         // [npairs]; morse_lambda
+  std::vector<double> penalty_params;    // [2];  Second dimension: [0] = A_pen, [1] = d_pen
+  std::vector<double> energy_offsets;    // [natmtyps]; Single atom ChIMES energies
 
   // Names (chemical symbols for constituent atoms) .. handled differently for 2-body versus >2-body interactions
 
-  vector<string> pair_params_atm_chem_1;    //[npairs]; // first atom in pair
-  vector<string> pair_params_atm_chem_2;    //[npairs]; // second atom in pair
+  std::vector<std::string> pair_params_atm_chem_1;    //[npairs]; // first atom in pair
+  std::vector<std::string> pair_params_atm_chem_2;    //[npairs]; // second atom in pair
 
-  vector<vector<string>>
+  std::vector<std::vector<std::string>>
       trip_params_atm_chems;    //[ntrips][3]    // Gives chemical symbol  for each ATOM in the triplet (i.e. "Si")
-  vector<vector<string>>
+  std::vector<std::vector<std::string>>
       trip_params_pair_typs;    //[ntrips][3]    // Gives chemical symbols for each PAIR in the triplet (i.e. "SiO")
 
-  vector<vector<string>>
+  std::vector<std::vector<std::string>>
       quad_params_atm_chems;    //[quads][3]    // Gives chemical symbol  for each ATOM in the quadruplet (i.e. "Si")
-  vector<vector<string>>
+  std::vector<std::vector<std::string>>
       quad_params_pair_typs;    //[quads][3]    // Gives chemical symbols for each PAIR in the quadruplet (i.e. "SiO")
 
   int n_pair_maps;    // Number of pair maps entries
@@ -595,34 +593,34 @@ class chimesFF {
 
   // 2-body maps
 
-  vector<string>
+  std::vector<std::string>
       atom_typ_pair_map;    // [nmaps] "slow" maps, based on atom chemical symbol    // Used to build int map -- gives chemical symbol list (i.e. "SiO")
-  vector<int>
+  std::vector<int>
       atom_idx_pair_map;    // [nmaps] "slow" maps, based on atom chemical symbol    // Used to build int map -- gives correspoding parameter index (i.e. 5)
-  vector<int> atom_int_pair_map;    // [nmaps] "fast" maps, based on atom type index
-  vector<string>
+  std::vector<int> atom_int_pair_map;    // [nmaps] "fast" maps, based on atom type index
+  std::vector<std::string>
       atom_int_prpr_map;    // [nmaps] "fast" maps, based on atom type index ... returns the "proper" pair type instead of an index
 
   // 3-body maps
 
-  vector<string>
+  std::vector<std::string>
       atom_typ_trip_map;    // [nmaps] "slow" maps, based on atom chemical symbol    // Used to build int map -- gives chemical symbol list (i.e. "SiOSiOOO")
-  vector<int>
+  std::vector<int>
       atom_idx_trip_map;    // [nmaps] "slow" maps, based on atom chemical symbol    // Used to build int map -- gives correspoding parameter index (i.e. 3)
-  vector<int>
+  std::vector<int>
       atom_int_trip_map;    // [nmaps] "fast" maps, based on atom type index         // gives the correspoding parameter index (i.e. 3) for a unique integer built from type index of three atoms of arbitrary order
-  vector<vector<int>>
+  std::vector<std::vector<int>>
       pair_int_trip_map;    // Gives the atom pair indices for an arbitrary triplet of atom types.
 
   // 4-body maps
 
-  vector<string>
+  std::vector<std::string>
       atom_typ_quad_map;    // [nmaps] "slow" maps, based on atom chemical symbol    // Used to build int map -- gives chemical symbol list (i.e. "SiOSiOOO")
-  vector<int>
+  std::vector<int>
       atom_idx_quad_map;    // [nmaps] "slow" maps, based on atom chemical symbol    // Used to build int map -- gives correspoding parameter index (i.e. 3)
-  vector<int>
+  std::vector<int>
       atom_int_quad_map;    // [nmaps] "fast" maps, based on atom type index         // gives the correspoding parameter index (i.e. 3) for a unique integer built from type index of four atoms of arbitrary order
-  vector<vector<int>>
+  std::vector<std::vector<int>>
       pair_int_quad_map;    // Gives the atom pair indices for an arbitrary quad of atom types.
 
   ////////////////////////
@@ -631,22 +629,22 @@ class chimesFF {
 
   // number of coefficients for the pair/triplet/quadruplet type
 
-  vector<int> ncoeffs_2b;    // [npairs]
+  std::vector<int> ncoeffs_2b;    // [npairs]
 
-  vector<vector<int>> chimes_2b_pows;    // [npairs][npowers] power for the coresponding parameter
-  vector<vector<double>> chimes_2b_params;    // [npairs][npowers] 2-body polynomial coefficients
-  vector<vector<double>> chimes_2b_cutoff;    // [npairs][2] inner and outer cutoff for pair
+  std::vector<std::vector<int>> chimes_2b_pows;    // [npairs][npowers] power for the coresponding parameter
+  std::vector<std::vector<double>> chimes_2b_params;    // [npairs][npowers] 2-body polynomial coefficients
+  std::vector<std::vector<double>> chimes_2b_cutoff;    // [npairs][2] inner and outer cutoff for pair
 
-  vector<int> ncoeffs_3b;                          // [ntrips]
-  vector<vector<vector<int>>> chimes_3b_powers;    // [ntrips][nparams][constit. pair]
-  vector<vector<double>> chimes_3b_params;         // [ntrips][nparams]
-  vector<vector<vector<double>>>
+  std::vector<int> ncoeffs_3b;                          // [ntrips]
+  std::vector<std::vector<std::vector<int>>> chimes_3b_powers;    // [ntrips][nparams][constit. pair]
+  std::vector<std::vector<double>> chimes_3b_params;         // [ntrips][nparams]
+  std::vector<std::vector<std::vector<double>>>
       chimes_3b_cutoff;    // [ntrips][2][constit. pair] inner and outer cutoff for pair 1
 
-  vector<int> ncoeffs_4b;                          // [nquads]
-  vector<vector<vector<int>>> chimes_4b_powers;    // [nquads][nparams][constit. pair]
-  vector<vector<double>> chimes_4b_params;         // [nquads][nparams]
-  vector<vector<vector<double>>>
+  std::vector<int> ncoeffs_4b;                          // [nquads]
+  std::vector<std::vector<std::vector<int>>> chimes_4b_powers;    // [nquads][nparams][constit. pair]
+  std::vector<std::vector<double>> chimes_4b_params;         // [nquads][nparams]
+  std::vector<std::vector<std::vector<double>>>
       chimes_4b_cutoff;    // [nquads][2][constit. pair] inner and outer cutoff for pair 1
 
   // Per-slot constants, indexed by the packed atom-type index of the cluster:
@@ -655,23 +653,23 @@ class chimesFF {
   //   4-body: [type_idx*6 + pair],  pair order (ij, ik, il, jk, jl, kl)
   // Entries for excluded cluster types are left zeroed and never read.
 
-  vector<chimesSlotConst> slot_2b;
-  vector<chimesSlotConst> slot_3b;
-  vector<chimesSlotConst> slot_4b;
+  std::vector<chimesSlotConst> slot_2b;
+  std::vector<chimesSlotConst> slot_3b;
+  std::vector<chimesSlotConst> slot_4b;
 
   // Pre-permuted coefficient sets, indexed by the packed atom-type index.
   // Many type indices share a (parameter set, permutation) pair, so the power
   // blocks themselves live in a pool and the sets point into it.
 
-  vector<chimesPolySet> poly_3b_set;    // [natmtyps^3]
-  vector<chimesPolySet> poly_4b_set;    // [natmtyps^4]
-  vector<vector<int>> powers_pool;
-  vector<chimesGroupedPoly> grouped_pool;
+  std::vector<chimesPolySet> poly_3b_set;    // [natmtyps^3]
+  std::vector<chimesPolySet> poly_4b_set;    // [natmtyps^4]
+  std::vector<std::vector<int>> powers_pool;
+  std::vector<chimesGroupedPoly> grouped_pool;
 
   // The 2-body series per pair type in the monomial basis, for Horner
   // evaluation; empty when the change of basis was refused (see build).
 
-  vector<vector<double>> mono_2b;
+  std::vector<std::vector<double>> mono_2b;
 
  public:
   // True when the batched 2-body path can take a pair of this slot key at this
@@ -698,22 +696,22 @@ class chimesFF {
 
   // Tools for compute functions
 
-  inline void set_cheby_polys(vector<double> &Tn, vector<double> &Tnd, double dx,
+  inline void set_cheby_polys(std::vector<double> &Tn, std::vector<double> &Tnd, double dx,
                               const chimesSlotConst &sc, const int bodiedness_idx);
 
   CHIMES_VECTOR_CLONES_DECL
-  void poly_2B(double *e, double *f0, int ncoeffs_2b, vector<double> &chimes_2b_params,
-               vector<int> &chimes_2b_pows, vector<double> &Tn, vector<double> &Tnd);
+  void poly_2B(double *e, double *f0, int ncoeffs_2b, std::vector<double> &chimes_2b_params,
+               std::vector<int> &chimes_2b_pows, std::vector<double> &Tn, std::vector<double> &Tnd);
 
   CHIMES_VECTOR_CLONES_DECL
-  void poly_3B(double *e, double *f, const chimesPolySet &ps, vector<double> &Tn_ij,
-               vector<double> &Tn_ik, vector<double> &Tn_jk, vector<double> &Tnd_ij,
-               vector<double> &Tnd_ik, vector<double> &Tnd_jk);
+  void poly_3B(double *e, double *f, const chimesPolySet &ps, std::vector<double> &Tn_ij,
+               std::vector<double> &Tn_ik, std::vector<double> &Tn_jk, std::vector<double> &Tnd_ij,
+               std::vector<double> &Tnd_ik, std::vector<double> &Tnd_jk);
 
   CHIMES_VECTOR_CLONES_DECL
-  void poly_3B_grouped(double *e, double *f, const chimesGroupedPoly &g, vector<double> &Tn_ij,
-                       vector<double> &Tn_ik, vector<double> &Tn_jk, vector<double> &Tnd_ij,
-                       vector<double> &Tnd_ik, vector<double> &Tnd_jk);
+  void poly_3B_grouped(double *e, double *f, const chimesGroupedPoly &g, std::vector<double> &Tn_ij,
+                       std::vector<double> &Tn_ik, std::vector<double> &Tn_jk, std::vector<double> &Tnd_ij,
+                       std::vector<double> &Tnd_ik, std::vector<double> &Tnd_jk);
 
   CHIMES_VECTOR_CLONES_DECL
   void poly_3B_grouped_batch(const chimesGroupedPoly &g, chimes3BBatch &b);
@@ -729,41 +727,41 @@ class chimesFF {
                              const chimesSlotConst &sc, const int bodyness);
 
   CHIMES_VECTOR_CLONES_DECL
-  void poly_4B_grouped(double *e, double *f, const chimesGroupedPoly &g, vector<double> &Tn_ij,
-                       vector<double> &Tn_ik, vector<double> &Tn_il, vector<double> &Tn_jk,
-                       vector<double> &Tn_jl, vector<double> &Tn_kl, vector<double> &Tnd_ij,
-                       vector<double> &Tnd_ik, vector<double> &Tnd_il, vector<double> &Tnd_jk,
-                       vector<double> &Tnd_jl, vector<double> &Tnd_kl);
+  void poly_4B_grouped(double *e, double *f, const chimesGroupedPoly &g, std::vector<double> &Tn_ij,
+                       std::vector<double> &Tn_ik, std::vector<double> &Tn_il, std::vector<double> &Tn_jk,
+                       std::vector<double> &Tn_jl, std::vector<double> &Tn_kl, std::vector<double> &Tnd_ij,
+                       std::vector<double> &Tnd_ik, std::vector<double> &Tnd_il, std::vector<double> &Tnd_jk,
+                       std::vector<double> &Tnd_jl, std::vector<double> &Tnd_kl);
 
   // Evaluates the 3-Body chebyshev polynomial in dense format.
   void poly_3B_dense(double &e, double &f0, double &f1, double &f2, int ncoeffs_3b,
-                     vector<double> &params_3b, vector<double> &Tn_ij, vector<double> &Tn_ik,
-                     vector<double> &Tn_jk, vector<double> &Tnd_ij, vector<double> &Tnd_ik,
-                     vector<double> &Tnd_jk);
+                     std::vector<double> &params_3b, std::vector<double> &Tn_ij, std::vector<double> &Tn_ik,
+                     std::vector<double> &Tn_jk, std::vector<double> &Tnd_ij, std::vector<double> &Tnd_ik,
+                     std::vector<double> &Tnd_jk);
 
   // Loop evaluators for poly_3B_dense.
   void poly_3B_dense_loop1(int max_poly, double &e, double &f0, double &f1, double &f2,
-                           int ncoeffs_3b, vector<double> &chimes_3b_params, vector<double> &Tn_ij,
-                           vector<double> &Tn_ik, vector<double> &Tn_jk, vector<double> &Tnd_ij,
-                           vector<double> &Tnd_ik, vector<double> &Tnd_jk);
+                           int ncoeffs_3b, std::vector<double> &chimes_3b_params, std::vector<double> &Tn_ij,
+                           std::vector<double> &Tn_ik, std::vector<double> &Tn_jk, std::vector<double> &Tnd_ij,
+                           std::vector<double> &Tnd_ik, std::vector<double> &Tnd_jk);
 
   void poly_3B_dense_loop2(int max_poly, double &e, double &f0, double &f1, double &f2,
-                           int ncoeffs_3b, vector<double> &chimes_3b_params, vector<double> &Tn_ij,
-                           vector<double> &Tn_ik, vector<double> &Tn_jk, vector<double> &Tnd_ij,
-                           vector<double> &Tnd_ik, vector<double> &Tnd_jk);
+                           int ncoeffs_3b, std::vector<double> &chimes_3b_params, std::vector<double> &Tn_ij,
+                           std::vector<double> &Tn_ik, std::vector<double> &Tn_jk, std::vector<double> &Tnd_ij,
+                           std::vector<double> &Tnd_ik, std::vector<double> &Tnd_jk);
 
   void poly_3B_dense_loop3(int max_poly, double &e, double &f0, double &f1, double &f2,
-                           int ncoeffs_3b, vector<double> &chimes_3b_params, vector<double> &Tn_ij,
-                           vector<double> &Tn_ik, vector<double> &Tn_jk, vector<double> &Tnd_ij,
-                           vector<double> &Tnd_ik, vector<double> &Tnd_jk);
+                           int ncoeffs_3b, std::vector<double> &chimes_3b_params, std::vector<double> &Tn_ij,
+                           std::vector<double> &Tn_ik, std::vector<double> &Tn_jk, std::vector<double> &Tnd_ij,
+                           std::vector<double> &Tnd_ik, std::vector<double> &Tnd_jk);
 
   // Transforms 3-body input ChIMES model into a "dense" format where all
   // possible coefficients are allocated.
-  void densify_3B(int &ncoeffs3, vector<vector<int>> &powers_3b, vector<double> &params_3b);
+  void densify_3B(int &ncoeffs3, std::vector<std::vector<int>> &powers_3b, std::vector<double> &params_3b);
 
   // Transforms 4-body input ChIMES model into a "dense" format where all
   // possible coefficients are allocated.
-  void densify_4B(int &ncoeffs4, vector<vector<int>> &powers_4b, vector<double> &params_4b);
+  void densify_4B(int &ncoeffs4, std::vector<std::vector<int>> &powers_4b, std::vector<double> &params_4b);
 
   CHIMES_VECTOR_CLONES_DECL
   void poly_4B_batch(const chimesPolySet &ps, chimes4BBatch &b);
@@ -772,46 +770,46 @@ class chimesFF {
   void poly_4B_grouped_batch(const chimesGroupedPoly &g, chimes4BBatch &b);
 
   CHIMES_VECTOR_CLONES_DECL
-  void poly_4B(double *e, double *f, const chimesPolySet &ps, vector<double> &Tn_ij,
-               vector<double> &Tn_ik, vector<double> &Tn_il, vector<double> &Tn_jk,
-               vector<double> &Tn_jl, vector<double> &Tn_kl, vector<double> &Tnd_ij,
-               vector<double> &Tnd_ik, vector<double> &Tnd_il, vector<double> &Tnd_jk,
-               vector<double> &Tnd_jl, vector<double> &Tnd_kl);
+  void poly_4B(double *e, double *f, const chimesPolySet &ps, std::vector<double> &Tn_ij,
+               std::vector<double> &Tn_ik, std::vector<double> &Tn_il, std::vector<double> &Tn_jk,
+               std::vector<double> &Tn_jl, std::vector<double> &Tn_kl, std::vector<double> &Tnd_ij,
+               std::vector<double> &Tnd_ik, std::vector<double> &Tnd_il, std::vector<double> &Tnd_jk,
+               std::vector<double> &Tnd_jl, std::vector<double> &Tnd_kl);
 
   // Loop1 uses a flat loop to evaluate a dense 4-body polynomial.
   void poly_4B_dense_loop1(int max_poly, double &e, double &f0, double &f1, double &f2, double &f3,
-                           double &f4, double &f5, int ncoeffs_4b, vector<double> &params_4b,
-                           vector<double> &Tn_ij, vector<double> &Tn_ik, vector<double> &Tn_il,
-                           vector<double> &Tn_jk, vector<double> &Tn_jl, vector<double> &Tn_kl,
-                           vector<double> &Tnd_ij, vector<double> &Tnd_ik, vector<double> &Tnd_il,
-                           vector<double> &Tnd_jk, vector<double> &Tnd_jl, vector<double> &Tnd_kl);
+                           double &f4, double &f5, int ncoeffs_4b, std::vector<double> &params_4b,
+                           std::vector<double> &Tn_ij, std::vector<double> &Tn_ik, std::vector<double> &Tn_il,
+                           std::vector<double> &Tn_jk, std::vector<double> &Tn_jl, std::vector<double> &Tn_kl,
+                           std::vector<double> &Tnd_ij, std::vector<double> &Tnd_ik, std::vector<double> &Tnd_il,
+                           std::vector<double> &Tnd_jk, std::vector<double> &Tnd_jl, std::vector<double> &Tnd_kl);
 
   // Innver evaluation loop for dense 4 body poly.  2nd. variant.
   // loop2 is a templated loop.
   void poly_4B_dense_loop2(int max_poly, double &e, double &f0, double &f1, double &f2, double &f3,
-                           double &f4, double &f5, int ncoeffs_4b, vector<double> &params_4b,
-                           vector<double> &Tn_ij, vector<double> &Tn_ik, vector<double> &Tn_il,
-                           vector<double> &Tn_jk, vector<double> &Tn_jl, vector<double> &Tn_kl,
-                           vector<double> &Tnd_ij, vector<double> &Tnd_ik, vector<double> &Tnd_il,
-                           vector<double> &Tnd_jk, vector<double> &Tnd_jl, vector<double> &Tnd_kl);
+                           double &f4, double &f5, int ncoeffs_4b, std::vector<double> &params_4b,
+                           std::vector<double> &Tn_ij, std::vector<double> &Tn_ik, std::vector<double> &Tn_il,
+                           std::vector<double> &Tn_jk, std::vector<double> &Tn_jl, std::vector<double> &Tn_kl,
+                           std::vector<double> &Tnd_ij, std::vector<double> &Tnd_ik, std::vector<double> &Tnd_il,
+                           std::vector<double> &Tnd_jk, std::vector<double> &Tnd_jl, std::vector<double> &Tnd_kl);
 
   // Loop3 is a templated nested loop
   void poly_4B_dense_loop3(int max_poly, double &e, double &f0, double &f1, double &f2, double &f3,
-                           double &f4, double &f5, int ncoeffs_4b, vector<double> &params_4b,
-                           vector<double> &Tn_ij, vector<double> &Tn_ik, vector<double> &Tn_il,
-                           vector<double> &Tn_jk, vector<double> &Tn_jl, vector<double> &Tn_kl,
-                           vector<double> &Tnd_ij, vector<double> &Tnd_ik, vector<double> &Tnd_il,
-                           vector<double> &Tnd_jk, vector<double> &Tnd_jl, vector<double> &Tnd_kl);
+                           double &f4, double &f5, int ncoeffs_4b, std::vector<double> &params_4b,
+                           std::vector<double> &Tn_ij, std::vector<double> &Tn_ik, std::vector<double> &Tn_il,
+                           std::vector<double> &Tn_jk, std::vector<double> &Tn_jl, std::vector<double> &Tn_kl,
+                           std::vector<double> &Tnd_ij, std::vector<double> &Tnd_ik, std::vector<double> &Tnd_il,
+                           std::vector<double> &Tnd_jk, std::vector<double> &Tnd_jl, std::vector<double> &Tnd_kl);
 
   // Evaluates the 4-body Chebyshev polynomial in dense format.
   void poly_4B_dense(double &e, double &f0, double &f1, double &f2, double &f3, double &f4,
-                     double &f5, int ncoeffs_4b, vector<double> &params_4b, vector<double> &Tn_ij,
-                     vector<double> &Tn_ik, vector<double> &Tn_il, vector<double> &Tn_jk,
-                     vector<double> &Tn_jl, vector<double> &Tn_kl, vector<double> &Tnd_ij,
-                     vector<double> &Tnd_ik, vector<double> &Tnd_il, vector<double> &Tnd_jk,
-                     vector<double> &Tnd_jl, vector<double> &Tnd_kl);
+                     double &f5, int ncoeffs_4b, std::vector<double> &params_4b, std::vector<double> &Tn_ij,
+                     std::vector<double> &Tn_ik, std::vector<double> &Tn_il, std::vector<double> &Tn_jk,
+                     std::vector<double> &Tn_jl, std::vector<double> &Tn_kl, std::vector<double> &Tnd_ij,
+                     std::vector<double> &Tnd_ik, std::vector<double> &Tnd_il, std::vector<double> &Tnd_jk,
+                     std::vector<double> &Tnd_jl, std::vector<double> &Tnd_kl);
 
-  void set_polys_out_of_range(vector<double> &Tn, vector<double> &Tnd, double dx, double x,
+  void set_polys_out_of_range(std::vector<double> &Tn, std::vector<double> &Tnd, double dx, double x,
                               int poly_order, double inner_cutoff, double exprlen, double dx_dr);
 
   inline void get_fcut(const double dx, const chimesSlotConst &sc, double &fcut, double &fcutderiv);
@@ -846,24 +844,24 @@ class chimesFF {
                           double &E_penalty, double &force_scalar);
 
   inline void build_atom_and_pair_mappers(const int natoms, const int npairs,
-                                          const vector<int> &typ_idxs,
-                                          const vector<string> &clu_params_atm_chems,
-                                          vector<int> &mapped_pair_idx);
+                                          const std::vector<int> &typ_idxs,
+                                          const std::vector<std::string> &clu_params_atm_chems,
+                                          std::vector<int> &mapped_pair_idx);
 
   inline void build_atom_and_pair_mappers(const int natoms, const int npairs,
-                                          const vector<int> &typ_idxs,
-                                          const vector<string> &clu_params_atm_chems,
+                                          const std::vector<int> &typ_idxs,
+                                          const std::vector<std::string> &clu_params_atm_chems,
                                           int *mapped_pair_idx);
 
-  int get_proper_pair(string ty1, string ty2);
+  int get_proper_pair(std::string ty1, std::string ty2);
 
-  double max_cutoff(int ntypes, vector<vector<vector<double>>> &cutoff_list);
+  double max_cutoff(int ntypes, std::vector<std::vector<std::vector<double>>> &cutoff_list);
 
   // Tools for reading the input file
 
-  int split_line(string line, vector<string> &items);
+  int split_line(std::string line, std::vector<std::string> &items);
 
-  string get_next_line(istream &str);
+  std::string get_next_line(std::istream &str);
 
   // Fun stuff
 
@@ -871,13 +869,13 @@ class chimesFF {
 
   inline double dr2_3B(const double *dr2, int i, int j, int k, int l);
   inline double dr2_4B(const double *dr2, int i, int j, int k, int l);
-  inline void init_distance_tensor(double *dr2, const vector<double> &dr, int natoms);
+  inline void init_distance_tensor(double *dr2, const std::vector<double> &dr, int natoms);
 
   template <int max_poly>
   void poly_3B_dense_template(double &e, double &f0, double &f1, double &f2, int ncoeffs_3b,
-                              vector<double> &chimes_3b_params, vector<double> &Tn_ij,
-                              vector<double> &Tn_ik, vector<double> &Tn_jk, vector<double> &Tnd_ij,
-                              vector<double> &Tnd_ik, vector<double> &Tnd_jk)
+                              std::vector<double> &chimes_3b_params, std::vector<double> &Tn_ij,
+                              std::vector<double> &Tn_ik, std::vector<double> &Tn_jk, std::vector<double> &Tnd_ij,
+                              std::vector<double> &Tnd_ik, std::vector<double> &Tnd_jk)
   // Templated loop to evaluate the ChIMES polynomial.
   {
     int count = 0;
@@ -909,12 +907,12 @@ class chimesFF {
 
   template <int max_poly>
   void poly_4B_dense_template(double &e, double &f0, double &f1, double &f2, double &f3, double &f4,
-                              double &f5, int ncoeffs_4b, vector<double> &params_4b,
-                              vector<double> &Tn_ij, vector<double> &Tn_ik, vector<double> &Tn_il,
-                              vector<double> &Tn_jk, vector<double> &Tn_jl, vector<double> &Tn_kl,
-                              vector<double> &Tnd_ij, vector<double> &Tnd_ik,
-                              vector<double> &Tnd_il, vector<double> &Tnd_jk,
-                              vector<double> &Tnd_jl, vector<double> &Tnd_kl)
+                              double &f5, int ncoeffs_4b, std::vector<double> &params_4b,
+                              std::vector<double> &Tn_ij, std::vector<double> &Tn_ik, std::vector<double> &Tn_il,
+                              std::vector<double> &Tn_jk, std::vector<double> &Tn_jl, std::vector<double> &Tn_kl,
+                              std::vector<double> &Tnd_ij, std::vector<double> &Tnd_ik,
+                              std::vector<double> &Tnd_il, std::vector<double> &Tnd_jk,
+                              std::vector<double> &Tnd_jl, std::vector<double> &Tnd_kl)
   {
     double coeff;
 
@@ -1036,18 +1034,18 @@ inline void chimesFF::get_penalty(const double dx, const int &pair_idx, const do
     if (close_pairs)
       close_pairs->add(close_pairs->n_penalty, dx);
     else {
-      cout << "chimesFF: " << "Warning: Adding penalty in 2B Cheby calc, r < rmin+penalty_dist "
-           << fixed << dx << " " << inner_cutoff + penalty_params[0] << " pair type: " << pair_idx
-           << endl;
-      cout << "chimesFF: " << "\t...Penalty potential = " << E_penalty << endl;
+      std::cout << "chimesFF: " << "Warning: Adding penalty in 2B Cheby calc, r < rmin+penalty_dist "
+           << std::fixed << dx << " " << inner_cutoff + penalty_params[0] << " pair type: " << pair_idx
+           << std::endl;
+      std::cout << "chimesFF: " << "\t...Penalty potential = " << E_penalty << std::endl;
     }
   }
 }
 
 inline void chimesFF::build_atom_and_pair_mappers(const int natoms, const int npairs,
-                                                  const vector<int> &typ_idxs,
-                                                  const vector<string> &clu_params_pair_typs,
-                                                  vector<int> &mapped_pair_idx)
+                                                  const std::vector<int> &typ_idxs,
+                                                  const std::vector<std::string> &clu_params_pair_typs,
+                                                  std::vector<int> &mapped_pair_idx)
 // Interface to array-based version.
 {
   build_atom_and_pair_mappers(natoms, npairs, typ_idxs, clu_params_pair_typs,
@@ -1055,15 +1053,15 @@ inline void chimesFF::build_atom_and_pair_mappers(const int natoms, const int np
 }
 
 inline void chimesFF::build_atom_and_pair_mappers(const int natoms, const int npairs,
-                                                  const vector<int> &typ_idxs,
-                                                  const vector<string> &clu_params_pair_typs,
+                                                  const std::vector<int> &typ_idxs,
+                                                  const std::vector<std::string> &clu_params_pair_typs,
                                                   int *mapped_pair_idx)
 {
   // Generate permutations for atoms... all we are doing is permuting the possible indices for typ_idxs
 
   // build a copy of the atom type vector for permuting
 
-  vector<int> tmp_typ_idxs;
+  std::vector<int> tmp_typ_idxs;
   int nelements;
 
   nelements = typ_idxs.size();
@@ -1073,10 +1071,10 @@ inline void chimesFF::build_atom_and_pair_mappers(const int natoms, const int np
 
   // Build a copy of the original pairs for comparison against permuted pairs
 
-  vector<vector<int>> tmp_pairs;
-  tmp_pairs.resize(npairs, vector<int>(2));
-  vector<vector<int>> runtime_pairs;
-  runtime_pairs.resize(npairs, vector<int>(2));
+  std::vector<std::vector<int>> tmp_pairs;
+  tmp_pairs.resize(npairs, std::vector<int>(2));
+  std::vector<std::vector<int>> runtime_pairs;
+  runtime_pairs.resize(npairs, std::vector<int>(2));
 
   int idx = 0;
 
@@ -1090,7 +1088,7 @@ inline void chimesFF::build_atom_and_pair_mappers(const int natoms, const int np
     }
   }
 
-  vector<string> runtime_pair_typs(npairs);
+  std::vector<std::string> runtime_pair_typs(npairs);
 
   do {
     // Check if the permutation leads to pair types that match the order specified by the force field type
@@ -1148,7 +1146,7 @@ inline void chimesFF::build_atom_and_pair_mappers(const int natoms, const int np
         mapped_pair_idx[j] = i;
 }
 
-inline void chimesFF::set_cheby_polys(vector<double> &Tn, vector<double> &Tnd, double dx,
+inline void chimesFF::set_cheby_polys(std::vector<double> &Tn, std::vector<double> &Tnd, double dx,
                                       const chimesSlotConst &sc, const int bodiedness_idx)
 {
   // Currently assumes a Morse-style transformation has been requested
@@ -1223,9 +1221,9 @@ inline void chimesFF::set_cheby_polys(vector<double> &Tn, vector<double> &Tnd, d
       close_pairs->add((bodiedness_idx == 0) ? close_pairs->n_inner_2b : close_pairs->n_inner_mb,
                        dx_orig);
     else {
-      cout << "Warning: An intermolecular distance less than the inner cutoff = " << sc.inner
+      std::cout << "Warning: An intermolecular distance less than the inner cutoff = " << sc.inner
            << " was found\n ";
-      cout << "         Distance = " << dx_orig << endl;
+      std::cout << "         Distance = " << dx_orig << std::endl;
     }
 
     set_polys_out_of_range(Tn, Tnd, dx_orig, x, poly_orders[bodiedness_idx], sc.inner, exprlen,
