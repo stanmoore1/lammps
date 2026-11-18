@@ -1254,7 +1254,7 @@ void chimesFF::read_parameters(std::string paramfile)
 }
 
 void chimesFF::set_polys_out_of_range(std::vector<double> &Tn, std::vector<double> &Tnd, double dx, double x,
-                                      int poly_order, double inner_cutoff, double exprlen,
+                                      int poly_order, double inner_cutoff, double /*exprlen*/,
                                       double dx_dr)
 //    Sets the value of the Chebyshev polynomials (Tn) and their derivatives (Tnd) when dx is < inner_cutoff.
 //    Tnd is the derivative with respect to the interatomic distance, not the transformed distance (x).
@@ -2985,7 +2985,6 @@ void chimesFF::poly_3B_horner_batch(const chimesGroupedPoly &g, chimes3BBatch &b
   const int *const l0_pow = g.level_pow[0].data();
   const int *const l0_start = g.level_start[0].data();
   const int *const l1_pow = g.level_pow[1].data();
-  const int *const l1_start = g.level_start[1].data();
   const double *const mono_c = g.mono_c.data();
   const int *const mono_start = g.mono_start.data();
 
@@ -3556,7 +3555,7 @@ void chimesFF::poly_3B_dense_loop1(int max_poly, double &e, double &f0, double &
 }
 
 void chimesFF::poly_3B_dense_loop2(int max_poly, double &e, double &f0, double &f1, double &f2,
-                                   int ncoeffs_3b, std::vector<double> &chimes_3b_params,
+                                   int /*ncoeffs_3b*/, std::vector<double> &chimes_3b_params,
                                    std::vector<double> &Tn_ij, std::vector<double> &Tn_ik,
                                    std::vector<double> &Tn_jk, std::vector<double> &Tnd_ij,
                                    std::vector<double> &Tnd_ik, std::vector<double> &Tnd_jk)
@@ -3652,7 +3651,6 @@ void chimesFF::poly_4B_dense_loop1(
     std::vector<double> &Tnd_jl, std::vector<double> &Tnd_kl)
 {
   int max_poly_pow[6];
-  double coeff;
 
   max_poly_pow[5] = 1;
   for (int l = 4; l >= 0; l--) { max_poly_pow[l] = max_poly_pow[l + 1] * max_poly; }
@@ -3696,13 +3694,11 @@ void chimesFF::poly_4B_dense_loop1(
 
 void chimesFF::poly_4B_dense_loop2(
     int max_poly, double &e, double &f0, double &f1, double &f2, double &f3, double &f4, double &f5,
-    int ncoeffs_4b, std::vector<double> &params_4b, std::vector<double> &Tn_ij, std::vector<double> &Tn_ik,
+    int /*ncoeffs_4b*/, std::vector<double> &params_4b, std::vector<double> &Tn_ij, std::vector<double> &Tn_ik,
     std::vector<double> &Tn_il, std::vector<double> &Tn_jk, std::vector<double> &Tn_jl, std::vector<double> &Tn_kl,
     std::vector<double> &Tnd_ij, std::vector<double> &Tnd_ik, std::vector<double> &Tnd_il, std::vector<double> &Tnd_jk,
     std::vector<double> &Tnd_jl, std::vector<double> &Tnd_kl)
 {
-  double coeff;
-
   int count = 0;
   for (int i = 0; i < max_poly; i++) {
     const double tn_ij = Tn_ij[i];
@@ -3959,7 +3955,7 @@ void chimesFF::poly_4B_batch(const chimesPolySet &ps, chimes4BBatch &b)
 // filled dx lane-minor, with unused lanes padded from lane 0.
 
 CHIMES_VECTOR_CLONES
-void chimesFF::compute_4B_batch(const int nlane, const int type_idx,
+void chimesFF::compute_4B_batch(const int /*nlane*/, const int type_idx,
                                 const double dx[6][CHIMES_VLEN], chimes4BBatch &b)
 {
   const chimesSlotConst *sc = &slot_4b[type_idx * 6];

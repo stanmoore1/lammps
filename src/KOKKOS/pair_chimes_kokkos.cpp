@@ -100,14 +100,6 @@ PairCHIMESKokkos<DeviceType>::PairCHIMESKokkos(LAMMPS *lmp) : PairCHIMES(lmp)
   datamask_read = EMPTY_MASK;
   datamask_modify = EMPTY_MASK;
 
-#ifdef TABULATION
- error->all(FLERR,"Cannot (yet) use tabulation with pair_style chimes/kk");
-#endif
-
-#ifdef FINGERPRINT
- error->all(FLERR,"Cannot (yet) use fingerprint with pair_style chimes/kk");
-#endif
-
   chimes_calculatorKK.echo = false;     // see PairCHIMES::PairCHIMES()
   chimes_calculatorKK.init(comm->me);   // chimesFF instance
 
@@ -338,25 +330,6 @@ KK_FLOAT PairCHIMESKokkos<DeviceType>::get_distsq(int i, int j) const
   return dx*dx + dy*dy + dz*dz;
 }
 
-/* ---------------------------------------------------------------------- */
-
-template<class DeviceType>
-void PairCHIMESKokkos<DeviceType>::build_mb_neighlists()
-{
-  if constexpr (host_flag) {
-    setup_neighlist_ptrs();
-    if (host_build_mb_neighlists(0, nl_inum))
-      error->one(FLERR, "KOKKOS ChIMES: the cluster lists of all owned atoms do not fit at once");
-    return;
-  }
-
-  // compute() builds the lists of one chunk of owned atoms at a time; this
-  // builds them for all owned atoms at once.
-  mb_setup();
-  if (mb_build_chunk(0, inum))
-    error->one(FLERR, "KOKKOS ChIMES: the cluster lists of all owned atoms do not fit at once");
-}
-
 /* ----------------------------------------------------------------------
    Per-step setup of the cluster-list path: the cutoffs, which lists the step
    needs, and the neighbor masks.  The lists themselves are built a chunk of
@@ -565,7 +538,6 @@ int PairCHIMESKokkos<DeviceType>::mb_build_chunk(const int ilo, const int n)
   typedef typename DeviceType::execution_space exec_space;
 
   chunk_offset = ilo;
-  chunk_inum = n;
   size_2mers = size_3mers = size_3mers_4b = size_4mers = 0;
   int nretry = 0;     // builds repeated after growing a list
 
@@ -3242,13 +3214,6 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESCompute2Body<NEIGHFL
   const int i = d_neighborlist_2mers(ii,0);
   const int j = d_neighborlist_2mers(ii,1);
 
-  const int itype = type(i);
-  const tagint itag = tag(i);
-
-  const int ncount = d_numneigh[i];
-
-  const tagint jtag = tag[j]; // Get j's global atom index (sort of like its "parent")
-
   // Get distance using ghost atoms... don't need MIC since we're using ghost atoms
 
   KK_FLOAT dr[3];
@@ -4915,7 +4880,7 @@ void PairCHIMESKokkos<DeviceType>::order_keys()
 template<class DeviceType>
 template<int NEIGHFLAG>
 KOKKOS_INLINE_FUNCTION
-void PairCHIMESKokkos<DeviceType>::ev_tally_mb(int ninteractionatoms, int npairs,
+void PairCHIMESKokkos<DeviceType>::ev_tally_mb(int ninteractionatoms, int /*npairs*/,
                                                int atmpairidxlst[6][2],
                                                KK_FLOAT evdwl, KK_FLOAT stress[6],
                                                EV_FLOAT &ev) const

@@ -872,7 +872,7 @@ class chimesFF {
   inline void init_distance_tensor(double *dr2, const std::vector<double> &dr, int natoms);
 
   template <int max_poly>
-  void poly_3B_dense_template(double &e, double &f0, double &f1, double &f2, int ncoeffs_3b,
+  void poly_3B_dense_template(double &e, double &f0, double &f1, double &f2, int /*ncoeffs_3b*/,
                               std::vector<double> &chimes_3b_params, std::vector<double> &Tn_ij,
                               std::vector<double> &Tn_ik, std::vector<double> &Tn_jk, std::vector<double> &Tnd_ij,
                               std::vector<double> &Tnd_ik, std::vector<double> &Tnd_jk)
@@ -907,15 +907,13 @@ class chimesFF {
 
   template <int max_poly>
   void poly_4B_dense_template(double &e, double &f0, double &f1, double &f2, double &f3, double &f4,
-                              double &f5, int ncoeffs_4b, std::vector<double> &params_4b,
+                              double &f5, int /*ncoeffs_4b*/, std::vector<double> &params_4b,
                               std::vector<double> &Tn_ij, std::vector<double> &Tn_ik, std::vector<double> &Tn_il,
                               std::vector<double> &Tn_jk, std::vector<double> &Tn_jl, std::vector<double> &Tn_kl,
                               std::vector<double> &Tnd_ij, std::vector<double> &Tnd_ik,
                               std::vector<double> &Tnd_il, std::vector<double> &Tnd_jk,
                               std::vector<double> &Tnd_jl, std::vector<double> &Tnd_kl)
   {
-    double coeff;
-
     int count = 0;
     for (int i = 0; i < max_poly; i++) {
       const double tn_ij = Tn_ij[i];

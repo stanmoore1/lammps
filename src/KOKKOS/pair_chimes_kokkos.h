@@ -167,7 +167,6 @@ class PairCHIMESKokkos : public PairCHIMES
   void coeff(int narg, char **arg) override;
   void allocate() override;
   void compute(int eflag, int vflag) override;
-  void build_mb_neighlists() override;
   void setup_neighlist_ptrs() override;
 
   // Device cluster-list path, chunked over the owned atoms (see compute()):
@@ -443,7 +442,7 @@ class PairCHIMESKokkos : public PairCHIMES
 
  private:
   int neighflag;
-  int inum, maxneigh;
+  int inum;
   int max_2mers, max_3mers, max_4mers;
   int size_2mers, size_3mers, size_4mers;
   int size_3mers_4b;          // 3-mers that are also within the 4-body cutoffs
@@ -538,12 +537,7 @@ class PairCHIMESKokkos : public PairCHIMES
   void check_cluster_rules();
   bool mb_images_in_cutoff(double &cut, double &width) const;
 
-  typedef Kokkos::DualView<KK_FLOAT**, DeviceType> tdual_fparams;
-  tdual_fparams k_cutsq, k_scale;
-  typedef Kokkos::View<KK_FLOAT**, DeviceType> t_fparams;
-  t_fparams d_cutsq, d_scale;
-
-  typename AT::t_int_1d d_chimes_type,d_map;
+  typename AT::t_int_1d d_chimes_type;
 
   typename AT::t_int_1d_2 d_neighborlist_2mers;
   typename AT::t_int_1d_3 d_neighborlist_3mers;
@@ -586,15 +580,15 @@ class PairCHIMESKokkos : public PairCHIMES
   typename Kokkos::View<unsigned long long*,DeviceType>::host_mirror_type h_mer_cnt;
 
   // Chunking of the cluster-list path (see compute()).  The 2/3/4-mer lists
-  // are built and evaluated for chunk_inum owned atoms at a time, from ilist
-  // position chunk_offset on.  With chunksize 0 (auto) the chunk is sized to
+  // are built and evaluated for one chunk of owned atoms at a time, from
+  // ilist position chunk_offset on.  With chunksize 0 (auto) the chunk is sized to
   // keep the lists within chunk_budget bytes, from the cluster counts per atom
   // of the chunk before (chunk_auto); chunk_cap lowers a chunk that the
   // 32-bit list indices cannot hold.  mb_rate lets a list grow ahead of a
   // larger chunk rather than after a build that overflowed it.  The tot_*
   // counts sum the chunks of a step, for the debug output of the team
   // kernels.
-  int chunk_offset = 0, chunk_inum = 0;
+  int chunk_offset = 0;
   int chunk_auto = 0, chunk_cap = 0, chunk_logged = 0, chunk_debug = 0;
   double chunk_budget = 0.0;
   double mb_rate[4] = {0.0, 0.0, 0.0, 0.0};   // 2-mers, 3-mers, seeds, 4-mers per atom, last chunk
@@ -741,20 +735,6 @@ struct PairCHIMESComputeNeigh2BodyFunctor  {
   KOKKOS_INLINE_FUNCTION
   void operator()(const int &ii, int &offset, const bool &final) const {
     c.neigh_2B_item(ii,offset,final);
-  }
-};
-
-template <class DeviceType>
-struct PairCHIMESComputeNeigh4BodyFunctor  {
-  typedef DeviceType device_type;
-  typedef ArrayTypes<DeviceType> AT;
-  typedef int value_type;
-  PairCHIMESKokkos<DeviceType> c;
-  PairCHIMESComputeNeigh4BodyFunctor(PairCHIMESKokkos<DeviceType>* c_ptr):c(*c_ptr) {};
-
-  KOKKOS_INLINE_FUNCTION
-  void operator()(const int &ii, int &offset, const bool &final) const {
-    c.neigh_4B_item(ii,offset,final);
   }
 };
 
