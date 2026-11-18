@@ -80,7 +80,9 @@ void chimes_presize_hip_scratch()
   if (done) return;
   done = true;
   int ncu = 0;
-  hipDeviceGetAttribute(&ncu,hipDeviceAttributeMultiprocessorCount,0);
+  if (hipDeviceGetAttribute(&ncu,hipDeviceAttributeMultiprocessorCount,Kokkos::HIP().hip_device())
+      != hipSuccess)
+    ncu = 0;
   chimes_presize_scratch_kernel<<<64*(ncu > 0 ? ncu : 1),1024,0,Kokkos::HIP().hip_stream()>>>(0,nullptr);
   Kokkos::HIP().fence();
 }
