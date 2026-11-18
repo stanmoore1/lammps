@@ -82,7 +82,15 @@ static constexpr int T4_TEAMS0 = (sizeof(KK_FLOAT) == 4) ? 4 : 3;
 static constexpr int T4_UMAX0 = 2;
 static constexpr int T4_TEAMS0 = 2;
 #endif
-static constexpr int T4_ESTR = 10;    // doubles per entry: (T,T') x 3, fc, fcd, 1/r, A
+// Doubles per entry: (T,T') x 3, fc, fcd, 1/r, and the entry's force scalar
+// accumulator A.  Tiers other than 0 keep the accumulators in an array of
+// their own after the table: at a 72-byte stride the entries of 16 lanes
+// start in 16 different pairs of the 32 shared-memory banks (at 80 bytes, in
+// 8), and the coefficient loop's reads of different entries conflict less.
+// Tier 0, whose coefficient loop is short and which is at its register limit,
+// keeps A in the entry, where its address costs no register.
+static constexpr int T4_ESTR = 9;
+static constexpr int T4_EDBL = T4_ESTR + 1;
 static constexpr int T4_NMI = 16;     // shared integer counters
 static constexpr int T4_NDIRECT = 240 * 256;    // Direct kernel threads
 static constexpr int T4_GCAP = T4_SCAP + T4_SCAP * (T4_SCAP - 1) / 2;   // tier 2 entries
@@ -98,7 +106,7 @@ enum { T4_ST_N1F = 0, T4_ST_N1B, T4_ST_N2, T4_ST_N3, T4_ST_F1, T4_ST_F2, T4_ST_N
        T4_ST_N = T4_ST_NU + 4 * T4_UMAX };
 
 // Shared-memory layout of one team, byte offsets.  Every region starts on a
-// 16-byte boundary so that a (T,T') pair is one 128-bit read.
+// 16-byte boundary.
 struct PairCHIMEST4Layout {
   int ent, sx, sr2, adjl, ge, cbase, vv, adjb, sidx, styp, pbase, tmask, c3sq, vm3, hist, wsum,
       work, mi, mu, total;
@@ -115,7 +123,7 @@ PairCHIMEST4Layout pair_chimes_t4_layout(const int ecap, const int qcap, const i
   const int nd = (int) sizeof(KK_FLOAT);
   // The per-type-pair table, the queue buckets and coefficient ranges, and the
   // slots' keys are read from global memory (cached; ~2.3 KB less per team).
-  L.ent = take(ecap * T4_ESTR * nd);    // ecap 0: the table is in global memory
+  L.ent = take(ecap * T4_EDBL * nd);    // ecap 0: the table is in global memory
   L.sx = take(T4_SCAP * 3 * nd);
   // sr2, adjl, ge and cbase are only read while seeds are formed; the flush
   // reuses them, contiguous, for the slot force vectors
@@ -371,10 +379,11 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
   using CF = chimesFFKokkos<DeviceType>;
   constexpr int NB = CF::T4_NB;
   constexpr int NBKT = CF::T4_NBUCKET;
-  constexpr int ES = T4_ESTR;
+  constexpr int ES = (TIER == 0) ? T4_EDBL : T4_ESTR;    // entry stride
+  constexpr int FS = (TIER == 0) ? T4_EDBL : 1;          // accumulator stride
   constexpr int EO_FC = 2 * NB;       // fc, fcd
   constexpr int EO_R = 2 * NB + 2;    // 1/r
-  constexpr int EO_A = 2 * NB + 3;    // force scalar accumulator
+  static_assert(EO_R + 1 == T4_ESTR, "team 4-body entry layout");
 
   const auto v_f = ScatterViewHelper<NeedDup_v<NEIGHFLAG,DeviceType>,decltype(dup_f),decltype(ndup_f)>::get(dup_f,ndup_f);
   const auto a_f = v_f.template access<AtomicDup_v<NEIGHFLAG,DeviceType>>();
@@ -387,8 +396,10 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
   const int tr = team.team_rank();
   const int ecap = (TIER == 2) ? T4_GCAP : t4_ecap[TIER];
 
-  KK_FLOAT *const ent = (TIER == 2) ? (d_t4_gent.data() + (size_t) team.league_rank() * T4_GCAP * ES)
+  KK_FLOAT *const ent = (TIER == 2) ? (d_t4_gent.data() + (size_t) team.league_rank() * T4_GCAP * T4_EDBL)
                                     : (KK_FLOAT *) (shm + lay.ent);
+  // the force scalar accumulator of entry e is fsa[e * FS]
+  KK_FLOAT *const fsa = ent + ((TIER == 0) ? T4_ESTR : ecap * T4_ESTR);
   KK_FLOAT *const sx = (KK_FLOAT *) (shm + lay.sx);
   KK_FLOAT *const sr2 = (KK_FLOAT *) (shm + lay.sr2);
   uint64_t *const adjb = (uint64_t *) (shm + lay.adjb);
@@ -509,7 +520,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
       e[EO_FC] = fc;
       e[EO_FC+1] = fcd;
       e[EO_R] = static_cast<KK_FLOAT>(1.0) / r;
-      e[EO_A] = 0.0;
+      fsa[s * FS] = 0.0;
 
       const uint64_t bit = 1ull << s;
       if (r < out) Kokkos::atomic_or(&mu[T4_MU_LIVE], bit);
@@ -660,7 +671,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
     e[EO_FC] = fc;
     e[EO_FC+1] = fcd;
     e[EO_R] = static_cast<KK_FLOAT>(1.0) / r;
-    e[EO_A] = 0.0;
+    fsa[(ns + p) * FS] = 0.0;
   }
 
   team.team_barrier();
@@ -1060,12 +1071,12 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
         for (int p = 0; p < 6; p++)
           force_scalar[p] = (fcut_all * dpoly_dx[p] + fcutderiv[p] * fcut_5[p] * poly) * rinv[p];
 
-        Kokkos::atomic_add(const_cast<KK_FLOAT *>(b0 + EO_A), force_scalar[0]);
-        Kokkos::atomic_add(const_cast<KK_FLOAT *>(b1 + EO_A), force_scalar[1]);
-        Kokkos::atomic_add(const_cast<KK_FLOAT *>(b2 + EO_A), force_scalar[2]);
-        Kokkos::atomic_add(const_cast<KK_FLOAT *>(b3 + EO_A), force_scalar[3]);
-        Kokkos::atomic_add(const_cast<KK_FLOAT *>(b4 + EO_A), force_scalar[4]);
-        Kokkos::atomic_add(const_cast<KK_FLOAT *>(b5 + EO_A), force_scalar[5]);
+        Kokkos::atomic_add(&fsa[sa * FS], force_scalar[0]);
+        Kokkos::atomic_add(&fsa[sb * FS], force_scalar[1]);
+        Kokkos::atomic_add(&fsa[sc * FS], force_scalar[2]);
+        Kokkos::atomic_add(&fsa[ep3 * FS], force_scalar[3]);
+        Kokkos::atomic_add(&fsa[ep4q[j] * FS], force_scalar[4]);
+        Kokkos::atomic_add(&fsa[ep5q[j] * FS], force_scalar[5]);
 
         if (EVFLAG == 2) {
           if (cf.eflag) ev.evdwl += poly * fcut_all;
@@ -1133,7 +1144,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
   }
 
   for (int p = tr; p < np; p += ts) {
-    const KK_FLOAT A = ent[(ns + p) * ES + EO_A];
+    const KK_FLOAT A = fsa[(ns + p) * FS];
     if (A == static_cast<KK_FLOAT>(0.0)) continue;
     const int u = pair_chimes_t4_row(pbase, ns, p);
     const int v = pair_chimes_t4_select(adjb[u] & pair_chimes_t4_above(u), p - pbase[u]);
@@ -1162,7 +1173,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
   team.team_barrier();
 
   auto slot_flush = [&](const int s, KK_FLOAT &fi0, KK_FLOAT &fi1, KK_FLOAT &fi2) {
-    const KK_FLOAT A = ent[s * ES + EO_A];
+    const KK_FLOAT A = fsa[s * FS];
     KK_FLOAT dr[3];
     dr[0] = sx[3*s+0] - xi0;
     dr[1] = sx[3*s+1] - xi1;
@@ -1469,8 +1480,8 @@ void PairCHIMESKokkos<DeviceType>::team4b_select()
       const PairCHIMEST4Layout base = pair_chimes_t4_layout(0, t4_qcap, t4_tsize[t], nt, CF::T4_NBUCKET);
       const int reserve = 16 + 8 * (t4_tsize[t] + 2);
       const int avail = budget[t] - base.total - reserve;
-      t4_ecap[t] = MAX(avail / (T4_ESTR * (int) sizeof(KK_FLOAT)), 2 * T4_SCAP);
-      if (t == 0) ecap2 = MAX((32768 - base.total - reserve) / (T4_ESTR * (int) sizeof(KK_FLOAT)), 2 * T4_SCAP);
+      t4_ecap[t] = MAX(avail / (T4_EDBL * (int) sizeof(KK_FLOAT)), 2 * T4_SCAP);
+      if (t == 0) ecap2 = MAX((32768 - base.total - reserve) / (T4_EDBL * (int) sizeof(KK_FLOAT)), 2 * T4_SCAP);
     }
     // The middle tier: two teams per CU.  It takes the owners tier 0 hands on
     // that fit its layout, depending on the owner count (see team4b_compute);
@@ -1478,7 +1489,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_select()
     {
       const PairCHIMEST4Layout base = pair_chimes_t4_layout(0, t4_qcap, t4_tsize[3], nt, CF::T4_NBUCKET);
       const int reserve = 16 + 8 * (t4_tsize[3] + 2);
-      t4_ecap[3] = MAX((32768 - base.total - reserve) / (T4_ESTR * (int) sizeof(KK_FLOAT)), 2 * T4_SCAP);
+      t4_ecap[3] = MAX((32768 - base.total - reserve) / (T4_EDBL * (int) sizeof(KK_FLOAT)), 2 * T4_SCAP);
     }
     if (t4_ecap[3] <= t4_ecap[0]) t4_ecap[3] = 0;
     t4_nsdirect = T4_SCAP;
@@ -1488,7 +1499,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_select()
     // The energy/virial variant runs two teams per CU (it has more registers
     // live), and its reduction takes a little more shared memory (measured 512
     // bytes at 256 threads); give it its own capacity.
-    t4_ecap0_ev = MAX(ecap2 - (1024 / (T4_ESTR * (int) sizeof(KK_FLOAT)) + 1), 2 * T4_SCAP);
+    t4_ecap0_ev = MAX(ecap2 - (1024 / (T4_EDBL * (int) sizeof(KK_FLOAT)) + 1), 2 * T4_SCAP);
 
 
     if ((comm->me == 0) && team4b_mode && team4b_debug)
@@ -1565,10 +1576,10 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
   const int ecapm = t4_ecap[T4_TMID];
   const bool mid = (ecapm > 0) && (inum >= T4_MIDMIN * ncu);
   if (!mid) t4_ecap[T4_TMID] = 0;
-  if (d_t4_gent.extent(0) < (size_t) nteam2 * T4_GCAP * T4_ESTR)
+  if (d_t4_gent.extent(0) < (size_t) nteam2 * T4_GCAP * T4_EDBL)
     d_t4_gent = Kokkos::View<KK_FLOAT*,DeviceType>(
         Kokkos::view_alloc("chimes:t4_gent", Kokkos::WithoutInitializing),
-        (size_t) nteam2 * T4_GCAP * T4_ESTR);
+        (size_t) nteam2 * T4_GCAP * T4_EDBL);
 
   Kokkos::deep_copy(exec_space(), d_t4_stat, 0);
   if (team4b_debug) Kokkos::deep_copy(exec_space(), d_t4_nquad, 0ULL);
