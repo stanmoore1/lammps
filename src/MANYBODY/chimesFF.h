@@ -113,9 +113,9 @@ inline chimes2BTmp::chimes2BTmp(int poly_order) : Tn(poly_order + 1), Tnd(poly_o
 inline void chimes2BTmp::resize(int poly_order)
 {
 
-  if (Tn.size() < poly_order + 1) Tn.resize(poly_order + 1);
+  if ((int) Tn.size() < poly_order + 1) Tn.resize(poly_order + 1);
 
-  if (Tnd.size() < poly_order + 1) Tnd.resize(poly_order + 1);
+  if ((int) Tnd.size() < poly_order + 1) Tnd.resize(poly_order + 1);
 }
 
 // Records what the last cluster left in a pair slot, so that a slot whose pair
@@ -171,17 +171,17 @@ inline chimes4BTmp::chimes4BTmp(int poly_order) :
 inline void chimes3BTmp::resize(int poly_order)
 {
 
-  if (Tn_ij.size() < poly_order + 1) Tn_ij.resize(poly_order + 1);
+  if ((int) Tn_ij.size() < poly_order + 1) Tn_ij.resize(poly_order + 1);
 
-  if (Tnd_ij.size() < poly_order + 1) Tnd_ij.resize(poly_order + 1);
+  if ((int) Tnd_ij.size() < poly_order + 1) Tnd_ij.resize(poly_order + 1);
 
-  if (Tn_ik.size() < poly_order + 1) Tn_ik.resize(poly_order + 1);
+  if ((int) Tn_ik.size() < poly_order + 1) Tn_ik.resize(poly_order + 1);
 
-  if (Tnd_ik.size() < poly_order + 1) Tnd_ik.resize(poly_order + 1);
+  if ((int) Tnd_ik.size() < poly_order + 1) Tnd_ik.resize(poly_order + 1);
 
-  if (Tn_jk.size() < poly_order + 1) Tn_jk.resize(poly_order + 1);
+  if ((int) Tn_jk.size() < poly_order + 1) Tn_jk.resize(poly_order + 1);
 
-  if (Tnd_jk.size() < poly_order + 1) Tnd_jk.resize(poly_order + 1);
+  if ((int) Tnd_jk.size() < poly_order + 1) Tnd_jk.resize(poly_order + 1);
 }
 
 // Scratch for a batch of same-typed 3-body clusters.  Tn[p] holds the

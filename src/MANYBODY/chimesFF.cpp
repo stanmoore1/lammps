@@ -47,7 +47,7 @@ static int get_index_if(const std::vector<std::string> &vec, const std::string &
   if (disqualified.size() != vec.size())
     throw chimesFFError("Internal error in ChIMES: mismatched sizes in get_index_if()");
 
-  for (int i = 0; i < vec.size(); i++) {
+  for (int i = 0; i < (int) vec.size(); i++) {
     if ((vec[i] == element) && (!disqualified[i])) {
       disqualified[i] = true;
       return i;
@@ -65,7 +65,7 @@ static int get_index_if(const std::vector<std::string> &vec, const std::string &
 int chimesFF::get_proper_pair(std::string ty1, std::string ty2)
 {
 
-  for (int i = 0; i < pair_params_atm_chem_1.size(); i++) {
+  for (int i = 0; i < (int) pair_params_atm_chem_1.size(); i++) {
     if (ty1 == pair_params_atm_chem_1[i])
       if (ty2 == pair_params_atm_chem_2[i]) return i;
 
@@ -169,7 +169,7 @@ int chimesFF::split_line(std::string line, std::vector<std::string> &items)
 
   // Strip comments beginining with ! or ## and terminal new line
 
-  int pos = line.find('!');
+  std::size_t pos = line.find('!');
 
   if (pos != std::string::npos) line.erase(pos, line.length() - pos);
 
@@ -1934,7 +1934,7 @@ void chimesFF::get_cutoff_2B(std::vector<std::vector<double>> &cutoff_2b)
   for (int i = 0; i < dim; i++) {
     cutoff_2b[i].resize(0);
 
-    for (int j = 0; j < chimes_2b_cutoff[i].size(); j++)
+    for (int j = 0; j < (int) chimes_2b_cutoff[i].size(); j++)
 
       cutoff_2b[i].push_back(chimes_2b_cutoff[i][j]);
   }
@@ -1945,7 +1945,7 @@ double chimesFF::max_cutoff(int ntypes, std::vector<std::vector<std::vector<doub
   double max = cutoff_list[0][1][0];
 
   for (int i = 0; i < ntypes; i++)
-    for (int j = 0; j < cutoff_list[i][1].size(); j++)
+    for (int j = 0; j < (int) cutoff_list[i][1].size(); j++)
       if (cutoff_list[i][1][j] > max) max = cutoff_list[i][1][j];
 
   return max;
@@ -1955,7 +1955,7 @@ double chimesFF::max_cutoff_2B(bool silent)
 {
   double max = chimes_2b_cutoff[0][1];
 
-  for (int i = 0; i < chimes_2b_cutoff.size(); i++)
+  for (int i = 0; i < (int) chimes_2b_cutoff.size(); i++)
     if (chimes_2b_cutoff[i][1] > max) max = chimes_2b_cutoff[i][1];
 
   if (echo_on() && (!silent))
@@ -2064,7 +2064,7 @@ void chimesFF::build_pair_int_quad_map()
       }
     }
   }
-  for (int i = 0; i < pair_int_quad_map.size(); i++) {
+  for (int i = 0; i < (int) pair_int_quad_map.size(); i++) {
     if (pair_int_quad_map[i].size() == 0)
       throw chimesFFError("Internal error in ChIMES: incomplete quadruplet pair map");
   }
@@ -2104,7 +2104,7 @@ void chimesFF::build_pair_int_trip_map()
       }
     }
   }
-  for (int i = 0; i < pair_int_trip_map.size(); i++) {
+  for (int i = 0; i < (int) pair_int_trip_map.size(); i++) {
     if (pair_int_trip_map[i].size() == 0)
       throw chimesFFError("Internal error in ChIMES: incomplete triplet pair map");
   }
@@ -4052,8 +4052,8 @@ void chimesFF::densify_3B(int &ncoeffs3, std::vector<std::vector<int>> &powers_3
 {
   int max_pow3b = 0;
 
-  for (int j = 0; j < powers_3b.size(); j++) {
-    for (int k = 0; k < powers_3b[j].size(); k++) {
+  for (int j = 0; j < (int) powers_3b.size(); j++) {
+    for (int k = 0; k < (int) powers_3b[j].size(); k++) {
       if (powers_3b[j][k] > max_pow3b) { max_pow3b = powers_3b[j][k]; }
     }
   }
@@ -4097,8 +4097,8 @@ void chimesFF::densify_4B(int &ncoeffs4, std::vector<std::vector<int>> &powers_4
 {
   int max_pow4b = 0;
 
-  for (int j = 0; j < powers_4b.size(); j++) {
-    for (int k = 0; k < powers_4b[j].size(); k++) {
+  for (int j = 0; j < (int) powers_4b.size(); j++) {
+    for (int k = 0; k < (int) powers_4b[j].size(); k++) {
       if (powers_4b[j][k] > max_pow4b) { max_pow4b = powers_4b[j][k]; }
     }
   }
