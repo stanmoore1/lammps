@@ -39,22 +39,6 @@
 
 using namespace LAMMPS_NS;
 
-/*    Functions required by LAMMPS:
-
-
-settings     (done)        reads the input script line with arguments defined here
-coeff        (done)        set coefficients for one i,j pair type
-compute        (done)        workhorse routine that computes pairwise interactions
-init_one    (done)        perform initalization for one i,j type pair
-init_style     (done)        initialization specific to this pair style
-
-write_restart            write i,j pair coeffs to restart file
-read_restart            read i,j pair coeffs from restart file
-write_restart_settings            write global settings to restart file
-read_restart_settings            read global settings from restart file
-single                force and energy fo a single pairwise interaction between two atoms
-*/
-
 PairCHIMES::PairCHIMES(LAMMPS *lmp) : Pair(lmp)
 {
   single_enable = 0;
@@ -1260,9 +1244,3 @@ void PairCHIMES::ev_tally_mb(int ninteractionatoms, const int *atmlist, double e
     }
   }
 }
-
-void PairCHIMES::write_restart() {}
-void PairCHIMES::read_restart() {}
-void PairCHIMES::write_restart_settings() {}
-void PairCHIMES::read_restart_settings() {}
-void PairCHIMES::single() {}
