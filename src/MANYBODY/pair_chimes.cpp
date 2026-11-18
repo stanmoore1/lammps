@@ -108,39 +108,38 @@ void PairCHIMES::settings(int narg, char **arg)
   // "chunksize" is the number of owned atoms whose cluster lists the KOKKOS
   // variant builds and evaluates at a time (0 = auto); this style ignores it.
 
+  // arg[iarg] of this function is argument iarg + 1 of the pair_style command,
+  // which is the index the error messages point to.
+
   int iarg = 0;
 
   while (iarg < narg) {
     if (strcmp(arg[iarg], "exact") == 0) {
-      if (iarg + 2 > narg)
-        error->all(FLERR, "Illegal pair_style chimesFF command: \"exact\" needs yes or no");
+      if (iarg + 2 > narg) utils::missing_cmd_args(FLERR, "pair_style chimesFF exact", error);
 
-      if (strcmp(arg[iarg + 1], "yes") == 0)
+      if (utils::logical(FLERR, arg[iarg + 1], false, lmp))
         chimes_calculator->mono_max_growth = 0.0;
-      else if (strcmp(arg[iarg + 1], "no") == 0)
-        chimes_calculator->mono_max_growth = 1.0e5;
       else
-        error->all(FLERR, "Illegal pair_style chimesFF command: \"exact\" needs yes or no");
+        chimes_calculator->mono_max_growth = 1.0e5;
 
       iarg += 2;
 
     } else if (strcmp(arg[iarg], "chunksize") == 0) {
-      if (iarg + 2 > narg)
-        error->all(FLERR, "Illegal pair_style chimesFF command: \"chunksize\" needs a value");
+      if (iarg + 2 > narg) utils::missing_cmd_args(FLERR, "pair_style chimesFF chunksize", error);
 
       if (strcmp(arg[iarg + 1], "auto") == 0)
         chunksize = 0;
       else {
         chunksize = utils::inumeric(FLERR, arg[iarg + 1], false, lmp);
         if (chunksize <= 0)
-          error->all(FLERR, "Illegal pair_style chimesFF command: \"chunksize\" must be "
-                     "a positive number of atoms or auto");
+          error->all(FLERR, iarg + 2, "Pair style chimesFF chunksize must be a positive number "
+                     "of atoms or auto, not {}", arg[iarg + 1]);
       }
 
       iarg += 2;
 
     } else
-      error->all(FLERR, "Illegal pair_style chimesFF command: unknown keyword {}", arg[iarg]);
+      error->all(FLERR, iarg + 1, "Unknown pair_style chimesFF keyword {}", arg[iarg]);
   }
 }
 
