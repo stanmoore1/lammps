@@ -107,7 +107,6 @@ chimesFF::chimesFF()
   penalty_params[1] = 1.0E4;
 
   inner_smooth_distance = 0.05;
-  //inner_smooth_distance = 0.01 ;
 }
 chimesFF::~chimesFF() {}
 
@@ -966,9 +965,6 @@ void chimesFF::read_parameters(std::string paramfile)
                  << chimes_4b_powers[tmp_int][i][3] << " " << chimes_4b_powers[tmp_int][i][4] << " "
                  << chimes_4b_powers[tmp_int][i][5] << " " << chimes_4b_params[tmp_int][i] << std::endl;
         }
-        //if (dense_coeffs) {
-        //  densify_4B(ncoeffs_4b[tmp_int], chimes_4b_powers[tmp_int], chimes_4b_params[tmp_int]);
-        //}
       }
 
       if (line.find("QUADMAPS:") != std::string::npos) {
@@ -1333,8 +1329,6 @@ void chimesFF::compute_2B(const double dx, const std::vector<double> &dr, const 
   double fcut;
   double fcutderiv;
 
-  // tmp.resize(poly_orders[0]+1) ;
-
   // Use references for readability.
   std::vector<double> &Tn = tmp.Tn;
   std::vector<double> &Tnd = tmp.Tnd;
@@ -1485,8 +1479,6 @@ void chimesFF::compute_3B(const std::vector<double> &dx, const std::vector<doubl
 
   const int natoms = 3;                            // Number of atoms in an interaction set
   const int npairs = natoms * (natoms - 1) / 2;    // Number of pairs in an interaction set
-
-  // tmp.resize(poly_orders[1]) ;
 
   std::vector<double> &Tn_ij = tmp.Tn_ij;
   std::vector<double> &Tn_ik = tmp.Tn_ik;
@@ -3686,13 +3678,6 @@ void chimesFF::poly_4B_dense_loop1(
       const double Tn_ij_ik_il = tn_ij * tn_ik * tn_il;
 
       e += coeff * Tn_ij_ik_il * Tn_jk_jl * tn_kl;
-
-      // deriv[0] = tnd_ij ;
-      // deriv[1] = tnd_ik ;
-      // deriv[2] = tnd_il ;
-      // deriv[3] = tnd_jk ;
-      // deriv[4] = tnd_jl ;
-      // deriv[5] = tnd_kl ;
 
       f0 += coeff * tnd_ij * tn_ik * tn_il * Tn_jk_jl * tn_kl;
 

@@ -1026,26 +1026,12 @@ void chimesFFKokkos<DeviceType>::get_penalty(const KK_FLOAT dx, const int& pair_
 
   if (dx - d_penalty_params[0] < c_chimes_2b_cutoff(pair_idx,0)) { // Then we're within the penalty-enforced region of distance space
     r_penalty = c_chimes_2b_cutoff(pair_idx,0) + d_penalty_params[0] - dx;
-
-    /*if (dx < c_chimes_2b_cutoff(pair_idx,0))
-      badness = 2;
-    else if (1 > this->badness) // Only update badness if candiate badness is worse than its current value
-      badness = 1;*/
   }
 
   if (r_penalty > 0.0) {
     E_penalty    = r_penalty * r_penalty * r_penalty * d_penalty_params[1];
 
     force_scalar = -3.0 * r_penalty * r_penalty * d_penalty_params[1];
-
-    //if (rank == 0) // Commenting out - we need all ranks to report if the penalty function has been sampled
-    //{
-        /*cout << "chimesFFKokkos: " << "Adding penalty in 2B Cheby calc, r < rmin+penalty_dist " << fixed
-             << dx << " "
-             << d_chimes_2b_cutoff(pair_idx,0) + d_penalty_params[0]
-             << " pair type: " << pair_idx << endl;
-        cout << "chimesFFKokkos: " << "\t...Penalty potential = "<< E_penalty << endl;*/
-    //}
   }
 }
 

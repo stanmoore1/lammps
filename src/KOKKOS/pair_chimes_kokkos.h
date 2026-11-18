@@ -283,8 +283,6 @@ class PairCHIMESKokkos : public PairCHIMES
   template<int WIDTH>
   void sort_mers_by_type(int nmers);
 
-  //void neigh_4B_item(const int& ii, int& offset, const bool& final) const;
-
   template<int NEIGHFLAG>
   KOKKOS_INLINE_FUNCTION
   void operator() (TagPairCHIMESCompute1Body<NEIGHFLAG>,const int& ii, EV_FLOAT&) const;

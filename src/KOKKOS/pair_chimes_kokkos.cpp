@@ -40,8 +40,6 @@
 #include "update.h" // Needed for mb neighlist updates and info printing for fitting
 #include "output.h" // Needed for infor printing for fitting -- dump 1 must be the "main" dump file used for fitting
 #include "utils.h"  // Needed for infor printing for fitting
-//#include <iostream>
-//#include <sstream>
 #include <cstring>
 #include <limits>
 #include <type_traits>
@@ -156,12 +154,6 @@ PairCHIMESKokkos<DeviceType>::~PairCHIMESKokkos()
   if (copymode) return;
 
   chimes_calculator = nullptr;
-
-  /*if (allocated)
-  {
-    memory->destroy(setflag);
-    memory->destroy(cutsq);
-  }*/
 
   memoryKK->destroy_kokkos(k_eatom,eatom);
   memoryKK->destroy_kokkos(k_vatom,vatom);
@@ -884,7 +876,6 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESComputeNeigh3Body, c
         continue;
 
       // Check whether cutoffs are within allowed ranges (padded by skin, squared)
-      //auto d_mapped_pair_idx = d_pair_int_trip_map[type_idx];
 
       const KK_FLOAT cutoff_0 = d_chimes_3b_cutoff(tripidx,d_pair_int_trip_map(type_idx,0),1) + skin;
       if (distsq_ij >= cutoff_0*cutoff_0) // ij
@@ -3262,9 +3253,6 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESCompute2Body<NEIGHFL
   const int ncount = d_numneigh[i];
 
   const tagint jtag = tag[j]; // Get j's global atom index (sort of like its "parent")
-
-  //if (jtag <= itag) // only allow calculation for j<i, since we've requested a full neighbor list
-  //  return;
 
   // Get distance using ghost atoms... don't need MIC since we're using ghost atoms
 

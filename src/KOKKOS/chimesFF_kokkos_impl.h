@@ -1264,8 +1264,6 @@ void chimesFFKokkos<DeviceType>::compute_2B(const KK_FLOAT dx, const KK_FLOAT* d
 
   poly_2B(poly, dpoly_dx, c_ncoeffs_2b[pair_idx], pair_idx, Tn, Tnd);
 
-  //const KK_FLOAT dx_inv = (dx > 0.0 ) ? 1.0 / dx : 1e20;
-
   if (eflag)
     energy += poly * fcut;
 
@@ -1388,12 +1386,6 @@ void chimesFFKokkos<DeviceType>::compute_3B(const KK_FLOAT* dx, const KK_FLOAT* 
 
   const int type_idx = typ_idxs[0]*natmtyps*natmtyps + typ_idxs[1]*natmtyps + typ_idxs[2];
   const int tripidx = c_atom_int_trip_map[type_idx];
-
-  //if (tripidx < 0) // Skipping an excluded interaction
-  //  return;
-
-  // Check whether cutoffs are within allowed ranges
-  //auto c_mapped_pair_idx = c_pair_int_trip_map[type_idx];
 
   // The many-body list is a skin-padded superset (rebuilt only at reneighbor),
   // so apply the exact cutoffs here.  Any pair beyond its cutoff makes the whole
@@ -2271,18 +2263,6 @@ void chimesFFKokkos<DeviceType>::compute_4B(const KK_FLOAT* dx, const KK_FLOAT* 
       + typ_idxs[1]*natmtyps*natmtyps + typ_idxs[2]*natmtyps + typ_idxs[3];
 
   const int quadidx = c_atom_int_quad_map[idx];
-
-  //if (quadidx < 0) // Skipping an excluded interaction
-  //  return;
-
-  //auto c_mapped_pair_idx = c_pair_int_quad_map[idx];
-
-  // Check whether cutoffs are within allowed ranges
-/*
-  for (int i=0; i<npairs; i++)
-      if (dx[i] >= c_chimes_4b_cutoff(quadidx,1,c_pair_int_quad_map(idx,i)))
-          return;
-*/
   // These speed up fcut calculations by a LOT
 
   // The many-body list is a skin-padded superset (rebuilt only at reneighbor),
@@ -3183,7 +3163,6 @@ void chimesFFKokkos<DeviceType>::poly_3B_dense_loop1(int max_poly, KK_FLOAT &e, 
   #pragma unroll
   for (int count = 0; count < ncoeffs_3b; count++) {
     int l = count / (max_poly * max_poly);
-    //if (l >= max_poly) { cout << "Internal error: l > max_poly: " << l << "\n"; }
     int m = (count / max_poly) % max_poly;
     int n = count % max_poly;
 
@@ -3387,9 +3366,6 @@ void chimesFFKokkos<DeviceType>::poly_4B_dense(KK_FLOAT &e, KK_FLOAT &f0, KK_FLO
   } else if (loop_style == 2) {
     poly_4B_dense_loop2(max_poly, e, f0, f1, f2, f3, f4, f5, ncoeffs_4b, quadidx, Tn_ij, Tn_ik,
                         Tn_il, Tn_jk, Tn_jl, Tn_kl, Tnd_ij, Tnd_ik, Tnd_il, Tnd_jk, Tnd_jl, Tnd_kl);
-  //} else if (loop_style == 3) {
-  //  poly_4B_dense_loop3(max_poly, e, f0, f1, f2, f3, f4, f5, ncoeffs_4b, quadidx, Tn_ij, Tn_ik,
-  //                      Tn_il, Tn_jk, Tn_jl, Tn_kl, Tnd_ij, Tnd_ik, Tnd_il, Tnd_jk, Tnd_jl, Tnd_kl);
   }
 }
 
