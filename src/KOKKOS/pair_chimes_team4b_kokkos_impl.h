@@ -147,15 +147,15 @@ KOKKOS_INLINE_FUNCTION
 int pair_chimes_t4_select(uint64_t m, int k)
 {
   int pos = 0;
-  int c = __builtin_popcountll(m & 0xffffffffull);
+  int c = Kokkos::Experimental::popcount_builtin(m & 0xffffffffull);
   if (k >= c) { k -= c; m >>= 32; pos += 32; }
-  c = __builtin_popcountll(m & 0xffffull);
+  c = Kokkos::Experimental::popcount_builtin(m & 0xffffull);
   if (k >= c) { k -= c; m >>= 16; pos += 16; }
-  c = __builtin_popcountll(m & 0xffull);
+  c = Kokkos::Experimental::popcount_builtin(m & 0xffull);
   if (k >= c) { k -= c; m >>= 8; pos += 8; }
-  c = __builtin_popcountll(m & 0xfull);
+  c = Kokkos::Experimental::popcount_builtin(m & 0xfull);
   if (k >= c) { k -= c; m >>= 4; pos += 4; }
-  c = __builtin_popcountll(m & 0x3ull);
+  c = Kokkos::Experimental::popcount_builtin(m & 0x3ull);
   if (k >= c) { k -= c; m >>= 2; pos += 2; }
   c = (int) (m & 1ull);
   if (k >= c) pos += 1;
@@ -555,8 +555,8 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
     const uint64_t jmask = mu[T4_MU_J];
     int vp = 0, vc = 0;
     if (tr < ns) {
-      vp = __builtin_popcountll(adjb[tr] & pair_chimes_t4_above(tr));
-      if ((jmask >> tr) & 1ull) vc = __builtin_popcountll(adjb[tr] & ge[tr] & ~(1ull << tr));
+      vp = Kokkos::Experimental::popcount_builtin(adjb[tr] & pair_chimes_t4_above(tr));
+      if ((jmask >> tr) & 1ull) vc = Kokkos::Experimental::popcount_builtin(adjb[tr] & ge[tr] & ~(1ull << tr));
     }
     int ip = vp, ic = vc;
     pair_chimes_t4_scan64(team, ip, ic);
@@ -683,10 +683,10 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
           if (((live >> a) & (live >> b) & (adjl[a] >> b)) & 1ull)
             lv = lmask & adjl[a] & adjl[b] & live;
           if (ug == 1) {
-            ecnt = __builtin_popcountll(lv);
+            ecnt = Kokkos::Experimental::popcount_builtin(lv);
           } else {
             for (int t = 0; t < nt; t++)
-              ecnt += (__builtin_popcountll(lv & tmask[t]) + ug - 1) / ug;
+              ecnt += (Kokkos::Experimental::popcount_builtin(lv & tmask[t]) + ug - 1) / ug;
           }
         }
       }
@@ -698,10 +698,10 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
 
     if (acc) {
       Kokkos::atomic_add(&mi[T4_MI_M], 1);
-      nbuilt += __builtin_popcountll(lmask);
+      nbuilt += Kokkos::Experimental::popcount_builtin(lmask);
       if (ecnt) {
         for (int t = 0; t < nt; t++) {
-          const int c = __builtin_popcountll(lv & tmask[t]);
+          const int c = Kokkos::Experimental::popcount_builtin(lv & tmask[t]);
           if (c) Kokkos::atomic_add(&hist[qbkt[k3 * nt + t]], (c + ug - 1) / ug);
         }
       }
@@ -722,14 +722,14 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
     if (acc && ecnt) {
       for (int t = 0; t < nt; t++) {
         uint64_t m = lv & tmask[t];
-        const int c = __builtin_popcountll(m);
+        const int c = Kokkos::Experimental::popcount_builtin(m);
         if (!c) continue;
         int pos = Kokkos::atomic_fetch_add(&hist[qbkt[k3 * nt + t]], (c + ug - 1) / ug);
         while (m) {
           unsigned int en = (unsigned int) (a | (b << 6));
           int g = 0;
           while (m && (g < ug)) {
-            const int l = __builtin_ctzll(m);
+            const int l = Kokkos::Experimental::countr_zero_builtin(m);
             m &= m - 1;
             en |= ((unsigned int) l) << (14 + 6 * g);
             g++;
@@ -790,7 +790,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
       // Entry of the slot pair (u,v), u != v.
       auto pair_entry = [&](const int s1, const int s2) {
         const int u = (s1 < s2) ? s1 : s2, v = (s1 < s2) ? s2 : s1;
-        return ns + pbase[u] + __builtin_popcountll(adjb[u] & pair_chimes_t4_above(u) & ((1ull << v) - 1ull));
+        return ns + pbase[u] + Kokkos::Experimental::popcount_builtin(adjb[u] & pair_chimes_t4_above(u) & ((1ull << v) - 1ull));
       };
 
       // Entries of the six pairs in compute_4B's order ij, ik, il, jk, jl, kl;
@@ -1310,7 +1310,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam4BDirect<NEIGHFL
         if (rem < 64) mk &= ((uint64_t) 1 << rem) - 1;
       }
       while (mk) {
-        const int kk = (wk << 6) + __builtin_ctzll(mk);
+        const int kk = (wk << 6) + Kokkos::Experimental::countr_zero_builtin(mk);
         mk &= mk - 1;
 
         const int k = d_neighbors(i,kk) & NEIGHMASK;
@@ -1345,7 +1345,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam4BDirect<NEIGHFL
             if (rem < 64) ml &= ((uint64_t) 1 << rem) - 1;
           }
           while (ml) {
-            const int ll = (wl << 6) + __builtin_ctzll(ml);
+            const int ll = (wl << 6) + Kokkos::Experimental::countr_zero_builtin(ml);
             ml &= ml - 1;
 
             const int l = d_neighbors(i,ll) & NEIGHMASK;

@@ -820,7 +820,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESComputeNeigh3Body, c
     }
 
     while (m) {
-      const int kk = (w << 6) + __builtin_ctzll(m);
+      const int kk = (w << 6) + Kokkos::Experimental::countr_zero_builtin(m);
       m &= m - 1;
 
       int k = d_neighbors(i,kk);
@@ -1005,7 +1005,7 @@ void PairCHIMESKokkos<DeviceType>::seed_4b_item(const int i, const int j) const
     }
 
     while (m) {
-      const int kk = (w << 6) + __builtin_ctzll(m);
+      const int kk = (w << 6) + Kokkos::Experimental::countr_zero_builtin(m);
       m &= m - 1;
 
       int k = d_neighbors(i,kk);
@@ -1245,7 +1245,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESComputeNeighExact,
       }
 
       while (m) {
-        const int kk = (w << 6) + __builtin_ctzll(m);
+        const int kk = (w << 6) + Kokkos::Experimental::countr_zero_builtin(m);
         m &= m - 1;
 
         const int k = d_neighbors(i,kk) & NEIGHMASK;
@@ -1346,7 +1346,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESComputeNeigh4Body, c
     }
 
     while (m) {
-      const int ll = (w << 6) + __builtin_ctzll(m);
+      const int ll = (w << 6) + Kokkos::Experimental::countr_zero_builtin(m);
       m &= m - 1;
 
       int l = d_neighbors(i,ll);
@@ -4502,7 +4502,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3BOverflow<NEIGH
         }
 
         while (m) {
-          const int kk = (w << 6) + __builtin_ctzll(m);
+          const int kk = (w << 6) + Kokkos::Experimental::countr_zero_builtin(m);
           m &= m - 1;
 
           int k = d_neighbors(i,kk);
