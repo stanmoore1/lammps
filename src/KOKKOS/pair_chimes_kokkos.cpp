@@ -363,16 +363,18 @@ void PairCHIMESKokkos<DeviceType>::mb_setup()
   // larger 4-body than 3-body maximum is fine: those models fail the nesting
   // check and use chimesFF's selection (see check_cluster_rules).
   if (maxcut_3b > maxcut_2b)
-    error->all(FLERR,"KOKKOS ChIMES assumes 2-body cutoffs >= 3-body cutoffs");
+    error->all(FLERR,"Pair style chimesFF/kk requires the largest 3-body cutoff {} of the ChIMES "
+               "model to be no larger than its largest 2-body cutoff {}", maxcut_3b, maxcut_2b);
 
   if ((comm->me == 0) && !(mb_rules_logged & 1)) {
     if (mb_exact_model)
-      utils::logmesg(lmp, "ChIMES/kk: {}; selecting clusters as pair style chimesFF does, "
-                     "without the faster cluster kernels\n",
+      utils::logmesg(lmp, "Pair style chimesFF/kk: {}; selecting clusters as pair style "
+                     "chimesFF does, without the faster cluster kernels\n",
                      chimes_calculatorKK.cutoff_nesting_issue());
     if (okey_mode && !okey_ok)
-      utils::logmesg(lmp, "ChIMES/kk: {}; ordering the atoms of each cluster by atom ID, "
-                     "as pair style chimesFF does\n", chimes_calculatorKK.order_dependence_issue());
+      utils::logmesg(lmp, "Pair style chimesFF/kk: {}; ordering the atoms of each cluster by "
+                     "atom ID, as pair style chimesFF does\n",
+                     chimes_calculatorKK.order_dependence_issue());
   }
   mb_rules_logged |= 1;
 
@@ -517,8 +519,8 @@ int PairCHIMESKokkos<DeviceType>::mb_chunk_limit(const int n, const bigint c2, c
   // One atom over the memory budget is built anyway.
   if (n <= 1) {
     if (cmax > CHIMES_LIST_MAX)
-      error->one(FLERR, "KOKKOS ChIMES: the clusters of a single atom exceed the size limit "
-                 "of the cluster lists");
+      error->one(FLERR, "Pair style chimesFF/kk: the clusters of a single atom exceed the size "
+                 "limit of the cluster lists");
     return 0;
   }
 
@@ -1983,8 +1985,8 @@ int PairCHIMESKokkos<DeviceType>::host_build_mb_neighlists(const int ilo, const 
   const size_t nmax = MAX(n3 / 3, n4 / 4);
   if (nmax > (size_t) CHIMES_LIST_MAX) {
     if (n <= 1)
-      error->one(FLERR, "KOKKOS ChIMES: the clusters of a single atom exceed the size limit "
-                 "of the cluster lists");
+      error->one(FLERR, "Pair style chimesFF/kk: the clusters of a single atom exceed the size "
+                 "limit of the cluster lists");
     const int m = MAX(1, MIN(n - 1, (int) (0.75 * (double) CHIMES_LIST_MAX / (double) nmax * n)));
     if (chunksize > 0) {
       chunk_cap = m;
@@ -2780,8 +2782,8 @@ void PairCHIMESKokkos<DeviceType>::compute_host(int eflag_in, int vflag_in)
 
     if ((nchunk > 1) && !(chunk_logged & 1)) {
       if (comm->me == 0)
-        utils::logmesg(lmp, "ChIMES/kk: evaluating the cluster lists in {} chunks of up to {} "
-                       "owned atoms\n", nchunk, nmax);
+        utils::logmesg(lmp, "Pair style chimesFF/kk: evaluating the cluster lists in {} chunks "
+                       "of up to {} owned atoms\n", nchunk, nmax);
       chunk_logged |= 1;
     }
   }
@@ -2904,9 +2906,9 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
     if (mb_exact) t4_on = false;
     if (images && !(mb_rules_logged & 2)) {
       if (comm->me == 0)
-        utils::logmesg(lmp, "ChIMES/kk: the many-body cutoff {} is not smaller than the box "
-                       "width {}, so a cluster can contain two periodic images of one atom; "
-                       "selecting clusters as pair style chimesFF does\n", cut, width);
+        utils::logmesg(lmp, "Pair style chimesFF/kk: the many-body cutoff {} is not smaller than "
+                       "the box width {}, so a cluster can contain two periodic images of one "
+                       "atom; selecting clusters as pair style chimesFF does\n", cut, width);
       mb_rules_logged |= 2;
     }
   }
@@ -2967,8 +2969,8 @@ void PairCHIMESKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
 
     if ((nchunk > 1) && !(chunk_logged & 1)) {
       if (comm->me == 0)
-        utils::logmesg(lmp, "ChIMES/kk: evaluating the cluster lists in {} chunks of up to {} "
-                       "owned atoms\n", nchunk, nmax);
+        utils::logmesg(lmp, "Pair style chimesFF/kk: evaluating the cluster lists in {} chunks "
+                       "of up to {} owned atoms\n", nchunk, nmax);
       chunk_logged |= 1;
     }
   }
@@ -4668,7 +4670,7 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch(EV_FLOAT &ev_out)
     case 6: team3b_launch_order<NEIGHFLAG,EVFLAG,6>(ev_out); break;
     case 7: team3b_launch_order<NEIGHFLAG,EVFLAG,7>(ev_out); break;
     case 8: team3b_launch_order<NEIGHFLAG,EVFLAG,8>(ev_out); break;
-    default: error->all(FLERR,"KOKKOS ChIMES: unsupported 3-body polynomial order");
+    default: error->all(FLERR,"Pair style chimesFF/kk: unsupported 3-body polynomial order");
   }
 }
 
