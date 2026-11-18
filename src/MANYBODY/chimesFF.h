@@ -410,7 +410,7 @@ class chimesFF {
   chimesFF(const chimesFF &other, LeanCopy);
   chimesFF(const chimesFF &) = default;
   chimesFF &operator=(const chimesFF &) = default;
-  ~chimesFF();
+  virtual ~chimesFF();
 
   void init(int mpi_rank);
 

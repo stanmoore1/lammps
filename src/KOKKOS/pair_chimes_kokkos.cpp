@@ -112,7 +112,7 @@ PairCHIMESKokkos<DeviceType>::PairCHIMESKokkos(LAMMPS *lmp) : PairCHIMES(lmp)
   chimes_calculatorKK.init(comm->me);   // chimesFF instance
 
   delete chimes_calculator;
-  chimes_calculator = (chimesFF*) (&chimes_calculatorKK);
+  chimes_calculator = &chimes_calculatorKK;
 
   d_mer_cnt = Kokkos::View<unsigned long long*,DeviceType>("pair:mer_cnt", MB_CNT_N);
   h_mer_cnt = Kokkos::create_mirror_view(d_mer_cnt);

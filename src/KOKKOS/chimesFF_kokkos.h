@@ -70,7 +70,7 @@ class chimesFFKokkos : public chimesFF
   ////////////////////////
 
   chimesFFKokkos();
-  ~chimesFFKokkos();
+  ~chimesFFKokkos() override;
 
   // Lean copy: see the definition.  Kokkos copies this object on every launch.
   chimesFFKokkos(const chimesFFKokkos &other);
