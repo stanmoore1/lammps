@@ -384,6 +384,7 @@ class PairCHIMESKokkos : public PairCHIMES
   size_t team3b_shmem(int cap, int eatom, int vatom) const;
   template<int NEIGHFLAG, int EVFLAG> void team3b_launch(EV_FLOAT &ev);
   template<int NEIGHFLAG, int EVFLAG, int ORDER> void team3b_launch_order(EV_FLOAT &ev);
+  template<int NEIGHFLAG, int EVFLAG> void team3b_finish(EV_FLOAT &ev);
   template<class Policy> void chimes_for(const char *name, const Policy &policy);   // see .cpp
 
   // Team scratch layout, shared by the host (sizing) and the kernel (carving).
@@ -633,10 +634,17 @@ class PairCHIMESKokkos : public PairCHIMES
   int t3_do2b = 0;              // the team kernel also evaluates the 2-body term
   int t3_team = 0;              // this step evaluates the 3-body term with the team kernel
   bool t3_clean[2];
+  bool t3_overflow = false;     // this step's team kernel may leave owners to the overflow pass
 
   // Kernel launches (see chimes_for()).  img_mode is CHIMES_IMAGES (default 1):
-  // launch from the pair style's own constant-memory images.
+  // launch from the pair style's own constant-memory images.  With them
+  // (conc_mode) the team 3-body kernel of a plain step runs on t3_space, an
+  // execution space instance of its own, beside the team 4-body kernels on the
+  // default one (see compute_chunk()); t3_side says whether this step's does.
   int img_mode = 0;
+  int conc_mode = 0;
+  bool t3_side = false;
+  typename DeviceType::execution_space *t3_space = nullptr;
   typename AT::t_int_1d d_t3_over;              // owners that did not fit
   Kokkos::View<double*,DeviceType> d_t3_epart;  // per-owner energy, energy-only steps
 

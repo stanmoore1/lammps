@@ -65,26 +65,30 @@ using namespace LAMMPS_NS;
 namespace {
 constexpr int CHIMES_PRESIZE_SCRATCH = 4096;
 
+template<int NB>
 __global__ void chimes_presize_scratch_kernel(int n, int *out)
 {
-  volatile char buf[CHIMES_PRESIZE_SCRATCH];
-  for (int i = 0; i < CHIMES_PRESIZE_SCRATCH; i += 64) buf[i] = (char) (n + i);
+  volatile char buf[NB];
+  for (int i = 0; i < NB; i += 64) buf[i] = (char) (n + i);
   int s = 0;
-  for (int i = 0; i < CHIMES_PRESIZE_SCRATCH; i += 64) s += buf[(i + n) % CHIMES_PRESIZE_SCRATCH];
+  for (int i = 0; i < NB; i += 64) s += buf[(i + n) % NB];
   if (n < 0) out[0] = s;
 }
 
-void chimes_presize_hip_scratch()
+template<int NB = CHIMES_PRESIZE_SCRATCH>
+void chimes_presize_hip_scratch(const Kokkos::HIP &space = Kokkos::HIP())
 {
-  static bool done = false;
-  if (done) return;
-  done = true;
+  static hipStream_t done[4] = {nullptr, nullptr, nullptr, nullptr};
+  for (auto &d : done) {
+    if (d == space.hip_stream()) return;
+    if (!d) { d = space.hip_stream(); break; }
+  }
   int ncu = 0;
-  if (hipDeviceGetAttribute(&ncu,hipDeviceAttributeMultiprocessorCount,Kokkos::HIP().hip_device())
+  if (hipDeviceGetAttribute(&ncu,hipDeviceAttributeMultiprocessorCount,space.hip_device())
       != hipSuccess)
     ncu = 0;
-  chimes_presize_scratch_kernel<<<64*(ncu > 0 ? ncu : 1),1024,0,Kokkos::HIP().hip_stream()>>>(0,nullptr);
-  Kokkos::HIP().fence();
+  chimes_presize_scratch_kernel<NB><<<64*(ncu > 0 ? ncu : 1),1024,0,space.hip_stream()>>>(0,nullptr);
+  space.fence();
 }
 
 // Launching the ChIMES kernels from images of the pair object in constant
@@ -139,6 +143,21 @@ ChimesImageRing &chimes_image_ring()
   return ring;
 }
 
+// Stream b waits (on the device) for what stream a has queued so far.
+void chimes_stream_wait(hipStream_t a, hipStream_t b)
+{
+  static hipEvent_t ev[2] = {nullptr, nullptr};
+  static int next = 0;
+  if (!ev[0]) {
+    chimes_hip_check(hipEventCreateWithFlags(&ev[0], hipEventDisableTiming), "ChIMES: hipEventCreate");
+    chimes_hip_check(hipEventCreateWithFlags(&ev[1], hipEventDisableTiming), "ChIMES: hipEventCreate");
+  }
+  hipEvent_t e = ev[next];
+  next ^= 1;
+  chimes_hip_check(hipEventRecord(e, a), "ChIMES: hipEventRecord");
+  chimes_hip_check(hipStreamWaitEvent(b, e, 0), "ChIMES: hipStreamWaitEvent");
+}
+
 template<class PairT, class Tag>
 struct ChimesImageTeam {
   int slot;
@@ -175,7 +194,9 @@ struct ChimesImageRange {
                             on every step and print them with those of the
                             quadruplet list, which is then built as well
      CHIMES_IMAGES=0        launch the kernels as Kokkos does, from its
-                            constant memory (HIP; see chimes_for())
+                            constant memory, all on the default execution
+                            space instance (HIP; see chimes_for() and
+                            compute_chunk())
 
    Each takes 0 or 1; any other value is ignored with a warning.
 ------------------------------------------------------------------------- */
@@ -239,6 +260,8 @@ PairCHIMESKokkos<DeviceType>::~PairCHIMESKokkos()
   if (copymode) return;
 
   chimes_calculator = nullptr;
+  delete t3_space;
+  t3_space = nullptr;
 
   memoryKK->destroy_kokkos(k_eatom,eatom);
   memoryKK->destroy_kokkos(k_vatom,vatom);
@@ -274,6 +297,14 @@ void PairCHIMESKokkos<DeviceType>::init_style()
   if constexpr (std::is_same_v<DeviceType,LMPDeviceType>) {
     chimes_presize_hip_scratch();
     img_mode = chimes_debug_switch(lmp, "CHIMES_IMAGES", 1);
+    conc_mode = img_mode;
+    // The side instance has a queue, and so a scratch allocation, of its own;
+    // it only runs the team 3-body kernel, which needs little.
+    if (conc_mode && !t3_space) {
+      typedef typename DeviceType::execution_space exec_space;
+      t3_space = new exec_space(Kokkos::Experimental::partition_space(exec_space(), 1)[0]);
+      chimes_presize_hip_scratch<512>(*t3_space);
+    }
   }
 #endif
 
@@ -3129,6 +3160,26 @@ void PairCHIMESKokkos<DeviceType>::compute_chunk(EV_FLOAT &ev, const bool last)
   ev += ev_tmp;
   ev_tmp = EV_FLOAT();
 
+  // On a plain step with the team 4-body kernels to follow, the team 3-body
+  // kernel goes to an execution space instance of its own, so the two run at
+  // the same time.  Their teams cannot share a CU (each fills its registers or
+  // shared memory), so the second to start waits for the first to hand out all
+  // its teams; what is gained is the CUs each leaves idle in its last teams.
+  // On TATB that is 1.2% of Loop time at 24,576 atoms and 1.2% at 10,368 (one
+  // MI300A GCD).  Both kernels only add to the forces, with atomics.  It needs
+  // the launches from images: from Kokkos' constant memory the second kernel
+  // would wait for the first to finish.
+  t3_side = false;
+#if defined(KOKKOS_ENABLE_HIP)
+  typedef typename DeviceType::execution_space exec_space;
+  if constexpr (!host_flag) {
+    t3_side = conc_mode && t3_space && t3_team && last && !evflag && t4_on &&
+      (chimes_calculatorKK.poly_orders[2] > 0);
+    // the masks, keys and lists the kernel reads come from the default instance
+    if (t3_side) chimes_stream_wait(exec_space().hip_stream(), t3_space->hip_stream());
+  }
+#endif
+
   //Compute3Body; the team kernel takes all owned atoms, with the last chunk
   if constexpr (!host_flag) {
     if (t3_team && last) {
@@ -3242,6 +3293,20 @@ void PairCHIMESKokkos<DeviceType>::compute_chunk(EV_FLOAT &ev, const bool last)
   }
   ev += ev_tmp;
   ev_tmp = EV_FLOAT();
+
+  // The overflow pass of the team 3-body kernel, on the default instance once
+  // the kernel on its own is done.
+  if constexpr (!host_flag) {
+    if (t3_side) {
+#if defined(KOKKOS_ENABLE_HIP)
+      chimes_stream_wait(t3_space->hip_stream(), exec_space().hip_stream());
+#endif
+      if (neighflag == HALF) team3b_finish<HALF,0>(ev_tmp);
+      else if (neighflag == HALFTHREAD) team3b_finish<HALFTHREAD,0>(ev_tmp);
+      t3_side = false;
+    }
+  }
+  ev += ev_tmp;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -4866,8 +4931,6 @@ size_t PairCHIMESKokkos<DeviceType>::team3b_shmem(const int cap, const int eatom
   return L.total + 16;
 }
 
-/* ---------------------------------------------------------------------- */
-
 /* ----------------------------------------------------------------------
    parallel_for over this pair object.  With HIP the kernel reads the object
    from a slot of chimes_img, staged for this launch (see ChimesImageRing),
@@ -4933,6 +4996,7 @@ template<class DeviceType>
 template<int NEIGHFLAG, int EVFLAG, int ORDER>
 void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
 {
+  typedef typename DeviceType::execution_space exec_space;
   if constexpr (host_flag) {
     (void) ev_out;
   } else {
@@ -4979,7 +5043,8 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
     // This parity's counters are cleared by the previous overflow pass; only
     // when there was none (or it ran for the other parity) clear them here.
     if (!t3_clean[par])
-      Kokkos::deep_copy(Kokkos::subview(d_t3_cnt, par, Kokkos::ALL), 0);
+      Kokkos::deep_copy(t3_side ? *t3_space : exec_space(),
+                        Kokkos::subview(d_t3_cnt, par, Kokkos::ALL), 0);
 
     const size_t shmem = team3b_shmem(t3_cap, t3_eatom, t3_vatom);
 
@@ -5000,13 +5065,39 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
                               KOKKOS_LAMBDA(const int n, double &e) { e += l_epart(n); }, esum);
       ev_out.evdwl += esum;
     } else {
-      Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER>,Team3BBounds>
-          policy(inum, tsize, 1);
-      policy.set_scratch_size(0, Kokkos::PerTeam(shmem));
-
-      if constexpr (EVFLAG) Kokkos::parallel_reduce("Team3Body", policy, *this, ev_out);
-      else chimes_for("Team3Body", policy);
+      if constexpr (EVFLAG) {
+        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER>,Team3BBounds>
+            policy(inum, tsize, 1);
+        policy.set_scratch_size(0, Kokkos::PerTeam(shmem));
+        Kokkos::parallel_reduce("Team3Body", policy, *this, ev_out);
+      } else {
+        // on the side instance when there is one (see compute_chunk())
+        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER>,Team3BBounds>
+            policy(t3_side ? *t3_space : exec_space(), inum, tsize, 1);
+        policy.set_scratch_size(0, Kokkos::PerTeam(shmem));
+        chimes_for("Team3Body", policy);
+      }
     }
+
+    t3_overflow = may_overflow;
+    if (!t3_side) team3b_finish<NEIGHFLAG,EVFLAG>(ev_out);
+  }
+}
+
+/* ----------------------------------------------------------------------
+   After the team 3-body kernel: the overflow pass for the owners it could
+   not hold, and the next step's slot capacity.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int NEIGHFLAG, int EVFLAG>
+void PairCHIMESKokkos<DeviceType>::team3b_finish(EV_FLOAT &ev_out)
+{
+  if constexpr (host_flag) {
+    (void) ev_out;
+  } else {
+    const bool may_overflow = t3_overflow;
+    const int par = t3_parity;
 
     if (may_overflow) {
       Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam3BOverflow<NEIGHFLAG,EVFLAG>>
