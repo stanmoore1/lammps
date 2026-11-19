@@ -4323,6 +4323,68 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
   const int nwc = (cap + 31) >> 5;      // row stride in words
   const int nwr = (ns + 31) >> 5;       // words actually in use
 
+#if defined(LMP_CHIMES_AMD_WAVE64)
+  // On wave64 AMD GPUs lane l of every wave holds candidate k = slot b0 + l in
+  // registers, with its (type_j, type_k) cutoff for one row type at a time
+  // (the slots are in type order, so the rows of one type are contiguous);
+  // the waves take the rows j = a of that type in turn, and one ballot per row
+  // gives 64 bits of its mask.  Per row then only a's values are read, a few
+  // rows' reads at once, where one thread per 32-bit word walks its k one
+  // dependent read chain after another.  The same tests on the same values.
+  {
+    const int lane = rank & 63;
+    const int wid = rank >> 6;
+    const int nwv = (T + 63) >> 6;
+    for (int b0 = 0; b0 < ns; b0 += 64) {
+      const int b = b0 + lane;
+      const bool bok = (b < ns);
+      const int ib = bok ? s_info[b] : 0;
+      const int q = ib & 0xff;
+      const int idx_b = bok ? s_idx[b] : -1;
+      const tagint tag_b = bok ? s_tag[b] : 0;
+      const KK_FLOAT xb0 = bok ? s_geo[4*b+0] : static_cast<KK_FLOAT>(0.0);
+      const KK_FLOAT xb1 = bok ? s_geo[4*b+1] : static_cast<KK_FLOAT>(0.0);
+      const KK_FLOAT xb2 = bok ? s_geo[4*b+2] : static_cast<KK_FLOAT>(0.0);
+      const int w0 = b0 >> 5;
+      for (int p = 0; p < nt; p++) {
+        const int et = p*nt + q;
+        const bool kok = bok && (ib & V3) && (s_tabi[et] >= 0);
+        const KK_FLOAT c2sq = s_tab[4*et+0];
+        const int a1 = s_start[p] + s_cnt[p];
+        // RB rows per pass, all their reads ahead of the mask stores
+        constexpr int RB = 4;
+        for (int a = s_start[p] + wid; a < a1; a += RB * nwv) {
+          // no branch per row: a missing last row reads row a again and is
+          // dropped by its ballot condition
+          unsigned long long m[RB];
+#pragma unroll
+          for (int r = 0; r < RB; r++) {
+            const int ar = a + r * nwv;
+            const bool live = (ar < a1);
+            const int rc = live ? ar : a;
+            const int ia = s_info[rc];
+            const int idx_a = s_idx[rc];
+            const tagint tag_a = s_tag[rc];
+            // get_distsq(j,k)
+            const KK_FLOAT dx = xb0 - s_geo[4*rc+0];
+            const KK_FLOAT dy = xb1 - s_geo[4*rc+1];
+            const KK_FLOAT dz = xb2 - s_geo[4*rc+2];
+            const KK_FLOAT rsq_jk = dx*dx + dy*dy + dz*dz;
+            m[r] = __ballot(live && kok && (ia & QJ) && (ia & V3) && (idx_b != idx_a) &&
+                            (tag_b >= tag_a) && (rsq_jk < maxcut_3b_padded_sq) && (rsq_jk < c2sq));
+          }
+#pragma unroll
+          for (int r = 0; r < RB; r++) {
+            const int ar = a + r * nwv;
+            // lanes 0 and 1 store the low and the high word
+            if ((lane < 2) && (ar < a1) && (w0 + lane < nwr))
+              s_rmask[ar*nwc + w0 + lane] = (uint32_t) (lane ? (m[r] >> 32) : m[r]);
+          }
+        }
+      }
+    }
+  }
+#else
   Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ns*nwr), [&](const int item) {
     const int a = item / nwr;
     const int w = item - a*nwr;
@@ -4354,6 +4416,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
 
     s_rmask[a*nwc + w] = m;
   });
+#endif
 
   team.team_barrier();
 
@@ -4404,7 +4467,28 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
       run += c;
     }
 
+#if defined(LMP_CHIMES_AMD_WAVE64)
+    // wave-shuffle scan of the run totals, one barrier (as team3b_flag_scan)
+    int base;
+    {
+      const int lane = rank & 63;
+      const int wid = rank >> 6;
+      int xs = run;
+      for (int d = 1; d < 64; d <<= 1) {
+        const int y = __shfl_up(xs, d, 64);
+        if (lane >= d) xs += y;
+      }
+      int *const ws = s_wsum + scan_buf * t3_nwave;
+      scan_buf ^= 1;
+      if ((lane == 63) || (rank == T - 1)) ws[wid] = xs;
+      team.team_barrier();
+      int off = 0;
+      for (int w = 0; w < wid; w++) off += ws[w];
+      base = off + xs - run;
+    }
+#else
     int base = team.team_scan(run);
+#endif
 
     for (int L = L0; L < L1; L++) {
       const int c = s_pre[L];
