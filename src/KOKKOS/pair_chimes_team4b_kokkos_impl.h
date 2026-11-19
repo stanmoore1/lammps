@@ -1626,21 +1626,21 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
   EV_FLOAT ev;
 
   if (eonly) {
-    Kokkos::parallel_for("CHIMESTeam4B_0",
+    chimes_for("CHIMESTeam4B_0",
         Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,2,0>,B0>(inum, tsz[0])
-        .set_scratch_size(0, Kokkos::PerTeam(shmem[0])), *this);
+        .set_scratch_size(0, Kokkos::PerTeam(shmem[0])));
     if (mid)
-      Kokkos::parallel_for("CHIMESTeam4B_M",
+      chimes_for("CHIMESTeam4B_M",
           Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,2,T4_TMID>,BM>(nteamm, tsz[3])
-          .set_scratch_size(0, Kokkos::PerTeam(shmem[3])), *this);
-    Kokkos::parallel_for("CHIMESTeam4B_1",
+          .set_scratch_size(0, Kokkos::PerTeam(shmem[3])));
+    chimes_for("CHIMESTeam4B_1",
         Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,2,1>,B1>(nteam1, tsz[1])
-        .set_scratch_size(0, Kokkos::PerTeam(shmem[1])), *this);
-    Kokkos::parallel_for("CHIMESTeam4B_2",
+        .set_scratch_size(0, Kokkos::PerTeam(shmem[1])));
+    chimes_for("CHIMESTeam4B_2",
         Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,2,2>,B2>(nteam2, tsz[2])
-        .set_scratch_size(0, Kokkos::PerTeam(shmem[2])), *this);
-    Kokkos::parallel_for("CHIMESTeam4BDirect",
-        Kokkos::RangePolicy<DeviceType,TagPairCHIMESTeam4BDirect<NEIGHFLAG,2>>(0, T4_NDIRECT), *this);
+        .set_scratch_size(0, Kokkos::PerTeam(shmem[2])));
+    chimes_for("CHIMESTeam4BDirect",
+        Kokkos::RangePolicy<DeviceType,TagPairCHIMESTeam4BDirect<NEIGHFLAG,2>>(0, T4_NDIRECT));
     const auto l_epart = d_t4_epart;
     const auto l_ilist = d_ilist;
     KK_ACC_FLOAT esum = 0.0;
@@ -1670,21 +1670,21 @@ void PairCHIMESKokkos<DeviceType>::team4b_compute(EV_FLOAT &ev_out)
     ev += e2;
     ev += e3;
   } else {
-    Kokkos::parallel_for("CHIMESTeam4B_0",
+    chimes_for("CHIMESTeam4B_0",
         Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,0,0>,B0>(inum, tsz[0])
-        .set_scratch_size(0, Kokkos::PerTeam(shmem[0])), *this);
+        .set_scratch_size(0, Kokkos::PerTeam(shmem[0])));
     if (mid)
-      Kokkos::parallel_for("CHIMESTeam4B_M",
+      chimes_for("CHIMESTeam4B_M",
           Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,0,T4_TMID>,BM>(nteamm, tsz[3])
-          .set_scratch_size(0, Kokkos::PerTeam(shmem[3])), *this);
-    Kokkos::parallel_for("CHIMESTeam4B_1",
+          .set_scratch_size(0, Kokkos::PerTeam(shmem[3])));
+    chimes_for("CHIMESTeam4B_1",
         Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,0,1>,B1>(nteam1, tsz[1])
-        .set_scratch_size(0, Kokkos::PerTeam(shmem[1])), *this);
-    Kokkos::parallel_for("CHIMESTeam4B_2",
+        .set_scratch_size(0, Kokkos::PerTeam(shmem[1])));
+    chimes_for("CHIMESTeam4B_2",
         Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam4B<NEIGHFLAG,0,2>,B2>(nteam2, tsz[2])
-        .set_scratch_size(0, Kokkos::PerTeam(shmem[2])), *this);
-    Kokkos::parallel_for("CHIMESTeam4BDirect",
-        Kokkos::RangePolicy<DeviceType,TagPairCHIMESTeam4BDirect<NEIGHFLAG,0>>(0, T4_NDIRECT), *this);
+        .set_scratch_size(0, Kokkos::PerTeam(shmem[2])));
+    chimes_for("CHIMESTeam4BDirect",
+        Kokkos::RangePolicy<DeviceType,TagPairCHIMESTeam4BDirect<NEIGHFLAG,0>>(0, T4_NDIRECT));
   }
 
   ev_out = ev;
