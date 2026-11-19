@@ -3701,6 +3701,38 @@ __device__ __forceinline__ float team3b_dpp(const float v)
                                                     0xf, 0xf, false));
 }
 
+// DPP move into the rows in ROWS only (row_mask); the other rows get 0.
+template<int CTRL, int ROWS>
+__device__ __forceinline__ double team3b_dpp_rows(const double v)
+{
+  const long long b = __double_as_longlong(v);
+  const int lo = __builtin_amdgcn_update_dpp(0, (int) b, CTRL, ROWS, 0xf, false);
+  const int hi = __builtin_amdgcn_update_dpp(0, (int) (b >> 32), CTRL, ROWS, 0xf, false);
+  return __longlong_as_double(((long long) hi << 32) | (unsigned int) lo);
+}
+
+template<int CTRL, int ROWS>
+__device__ __forceinline__ float team3b_dpp_rows(const float v)
+{
+  return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), CTRL, ROWS, 0xf, false));
+}
+
+// Sum of v over the 64 lanes of a wave, which must all be active; lane 63
+// gets it.  The sums within each 16-lane row (quads, then half rows, then
+// rows) and across the rows (row_bcast:15 and :31) are DPP moves, so the
+// order of the additions is fixed, and the wave needs no LDS atomic loop.
+template<class T>
+__device__ __forceinline__ T team3b_wave_sum(T v)
+{
+  v += team3b_dpp<0xB1>(v);                // quad_perm [1,0,3,2]
+  v += team3b_dpp<0x4E>(v);                // quad_perm [2,3,0,1]
+  v += team3b_dpp<0x141>(v);               // row_half_mirror
+  v += team3b_dpp<0x140>(v);               // row_mirror
+  v += team3b_dpp_rows<0x142,0xa>(v);      // row_bcast:15 into rows 1 and 3
+  v += team3b_dpp_rows<0x143,0xc>(v);      // row_bcast:31 into rows 2 and 3
+  return v;
+}
+
 // One k of a stage-2 batch (see the team 3-body kernel), for a 4-lane group
 // whose lane r holds rows r and r+4 of G/Gd.  The group takes the k slot and
 // the jk Chebyshev axis from its lane kk (src = that lane's ds_bpermute
@@ -4047,6 +4079,33 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     Kokkos::atomic_add(&s_Fi[3], ev.evdwl);
 #endif
   };
+  // Adds every thread's v[n] into the team sums dst[n].  On wave64 AMD GPUs
+  // each wave adds its sums (in KK_ACC_FLOAT) once, from one lane: one LDS
+  // atomic at the same address from all the lanes of a wave is compiled to a
+  // loop over the lanes.  The wave sums are DPP moves (team3b_wave_sum) when
+  // dpp is set, as on the force flush of the variants without per-atom
+  // tallies; elsewhere they are a rolled loop of shuffles, slower but much
+  // less code.  (The kernel body has to stay small enough for the compiler
+  // to inline it into its Kokkos launch wrapper; as a called function it
+  // would get only half of the registers.)
+  auto team_add = [&]<int N>(KK_FLOAT *const dst, const KK_FLOAT (&v)[N], const bool dpp) {
+#if defined(LMP_CHIMES_AMD_WAVE64)
+    KK_ACC_FLOAT sw[N];
+    for (int n = 0; n < N; n++) sw[n] = static_cast<KK_ACC_FLOAT>(v[n]);
+    if (dpp) {
+      for (int n = 0; n < N; n++) sw[n] = team3b_wave_sum(sw[n]);
+    } else {
+#pragma unroll 1
+      for (int d = 32; d >= 1; d >>= 1)
+        for (int n = 0; n < N; n++) sw[n] += __shfl_xor(sw[n], d, 64);
+    }
+    if ((rank & 63) == 63)
+      for (int n = 0; n < N; n++) Kokkos::atomic_add(&dst[n], static_cast<KK_FLOAT>(sw[n]));
+#else
+    (void) dpp;
+    for (int n = 0; n < N; n++) Kokkos::atomic_add(&dst[n], v[n]);
+#endif
+  };
   auto store_energy = [&]() {
 #if defined(LMP_CHIMES_AMD_WAVE64)
     KK_FLOAT e = 0.0;
@@ -4133,9 +4192,8 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     // No 3-body work here (or it is the overflow pass's): only i's 2-body
     // force remains.
     if (t3_do2b) {
-      Kokkos::atomic_add(&s_Fi[0], fi0);
-      Kokkos::atomic_add(&s_Fi[1], fi1);
-      Kokkos::atomic_add(&s_Fi[2], fi2);
+      const KK_FLOAT fi[3] = {fi0, fi1, fi2};
+      team_add(s_Fi, fi, false);
       if (EVFLAG == 2) wave_energy();
       team.team_barrier();
       if (rank == 0) {
@@ -4664,15 +4722,14 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
 
   // ---- 4. write each slot's force once, and i's ----
 
-  Kokkos::atomic_add(&s_Fi[0], fi0);
-  Kokkos::atomic_add(&s_Fi[1], fi1);
-  Kokkos::atomic_add(&s_Fi[2], fi2);
-  if (EVFLAG == 2) {
-    wave_energy();
-  } else if (EVFLAG) {
-    if (eflag_atom) Kokkos::atomic_add(&s_Fi[3], ei);
-    if (vflag_atom)
-      for (int n = 0; n < 6; n++) Kokkos::atomic_add(&s_Fi[4+n], vi[n]);
+  if (EVFLAG == 1) {
+    // i's energy and virial tallies too (zero, and not read, unless tallied)
+    const KK_FLOAT fe[10] = {fi0, fi1, fi2, ei, vi[0], vi[1], vi[2], vi[3], vi[4], vi[5]};
+    team_add(s_Fi, fe, false);
+  } else {
+    const KK_FLOAT fi[3] = {fi0, fi1, fi2};
+    team_add(s_Fi, fi, true);
+    if (EVFLAG == 2) wave_energy();
   }
 
   team.team_barrier();
