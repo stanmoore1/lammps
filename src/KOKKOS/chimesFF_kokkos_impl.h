@@ -2046,11 +2046,18 @@ void chimesFFKokkos<DeviceType>::team3_build_G2(const int type_idx, const int r,
 
   auto coeffs = Kokkos::subview(mono ? c_dense3_mono2 : c_dense3_params, type_idx, Kokkos::ALL);
 
+  // One pointer walks row r of the planes a, and row r1 is at a fixed offset
+  // from it (an immediate for DIM == 8).  The pointer stays live through the
+  // loop, so no row load is given a register that is still the address of a
+  // load in flight, which would have to wait for that load.
+  const int d1 = ((DIM == 8) || has1) ? 4*DIM : 0;
+  const KK_FLOAT *pr = &coeffs(r*DIM);
+
   KK_FLOAT cur0[DIM], cur1[DIM], nxt0[DIM], nxt1[DIM];
 #pragma unroll
   for (int c = 0; c < DIM; c++) {
-    cur0[c] = coeffs(r*DIM + c);
-    cur1[c] = coeffs(r1*DIM + c);
+    cur0[c] = pr[c];
+    cur1[c] = pr[d1 + c];
   }
 
   ChebyState st_ij;
@@ -2060,11 +2067,11 @@ void chimesFFKokkos<DeviceType>::team3_build_G2(const int type_idx, const int r,
     KK_FLOAT t0, d0;
     cheby_axis_step(ax_ij, a, st_ij, t0, d0);
 
-    const int na = (a + 1 < DIM) ? a + 1 : a;
+    if (a + 1 < DIM) pr += DIM*DIM;
 #pragma unroll
     for (int c = 0; c < DIM; c++) {
-      nxt0[c] = coeffs((na*DIM + r)*DIM + c);
-      nxt1[c] = coeffs((na*DIM + r1)*DIM + c);
+      nxt0[c] = pr[c];
+      nxt1[c] = pr[d1 + c];
     }
 
 #pragma unroll
