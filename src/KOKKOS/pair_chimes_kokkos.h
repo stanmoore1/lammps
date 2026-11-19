@@ -409,7 +409,7 @@ class PairCHIMESKokkos : public PairCHIMES
       F    = o; o += pad(sizeof(KK_FLOAT) * 3 * cap);   // force
       E    = o; o += pad(sizeof(KK_FLOAT) * (eatom ? cap : 0));
       V    = o; o += pad(sizeof(KK_FLOAT) * 6 * (vatom ? cap : 0));
-      tab  = o; o += pad(sizeof(KK_FLOAT) * 4 * nt * nt);
+      tab  = o; o += pad(sizeof(KK_FLOAT) * team3b_tabw * nt * nt);   // per type pair, see the kernel
       Fi   = o; o += pad(sizeof(KK_FLOAT) * 10);
       idx  = o; o += pad(sizeof(int) * cap);
       info = o; o += pad(sizeof(int) * cap);
@@ -632,6 +632,9 @@ class PairCHIMESKokkos : public PairCHIMES
   // triplet-list path); the rest is per-launch state the kernel reads.
   int team3b_mode = 1;
   static constexpr int team3b_tsize = 128;      // team size, a multiple of 64
+  // per (type_j, type_k) of the Team3B type table: the build cutoff squared, the
+  // jk outer and inner cutoffs, the Morse parameter, then team3_jk_consts
+  static constexpr int team3b_tabw = 9;
   int t3_cap = 0, t3_nwave = 0, t3_eatom = 0, t3_vatom = 0, t3_parity = 0;
   int t3_mono = 0;                              // stage 2 in the monomial basis (dense3_mono2)
   int t3_do2b = 0;              // the team kernel also evaluates the 2-body term

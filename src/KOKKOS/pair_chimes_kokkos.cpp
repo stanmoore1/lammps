@@ -3982,6 +3982,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
   KK_FLOAT *const s_E = (KK_FLOAT *) (base + L.E);
   KK_FLOAT *const s_V = (KK_FLOAT *) (base + L.V);
   KK_FLOAT *const s_tab = (KK_FLOAT *) (base + L.tab);
+  constexpr int TW = team3b_tabw;
   KK_FLOAT *const s_Fi = (KK_FLOAT *) (base + L.Fi);
   int *const s_idx = (int *) (base + L.idx);
   int *const s_info = (int *) (base + L.info);
@@ -4289,10 +4290,13 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
       morse = chimes_calculatorKK.morse_of_pair(chimes_calculatorKK.c_atom_int_pair_map(tj*nt + tk));
     }
 
-    s_tab[4*et+0] = c2sq;
-    s_tab[4*et+1] = cut2;
-    s_tab[4*et+2] = cut2in;
-    s_tab[4*et+3] = morse;
+    s_tab[TW*et+0] = c2sq;
+    s_tab[TW*et+1] = cut2;
+    s_tab[TW*et+2] = cut2in;
+    s_tab[TW*et+3] = morse;
+    KK_FLOAT jc[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+    if (tripidx >= 0) chimes_calculatorKK.team3_jk_consts(morse, cut2in, cut2, jc);
+    for (int n = 0; n < 5; n++) s_tab[TW*et+4+n] = jc[n];
     s_tabi[et] = (tripidx >= 0) ? type_idx : -1;
   };
 
@@ -4409,7 +4413,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
       for (int p = 0; p < nt; p++) {
         const int et = p*nt + q;
         const bool kok = bok && (ib & V3) && (s_tabi[et] >= 0);
-        const KK_FLOAT c2sq = s_tab[4*et+0];
+        const KK_FLOAT c2sq = s_tab[TW*et+0];
         const int a1 = s_start[p] + s_cnt[p];
         // RB rows per pass, all their reads ahead of the mask stores
         constexpr int RB = 4;
@@ -4468,7 +4472,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
           const KK_FLOAT dy = s_geo[4*b+1] - xa1;
           const KK_FLOAT dz = s_geo[4*b+2] - xa2;
           const KK_FLOAT rsq_jk = dx*dx + dy*dy + dz*dz;
-          if ((rsq_jk < maxcut_3b_padded_sq) && (rsq_jk < s_tab[4*et+0]))
+          if ((rsq_jk < maxcut_3b_padded_sq) && (rsq_jk < s_tab[TW*et+0]))
             m |= (uint32_t) 1 << (b - b0);
         }
       }
@@ -4609,9 +4613,12 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     KK_FLOAT stensor[6];
     for (int n = 0; n < 6; n++) stensor[n] = 0.0;
 
+    KK_FLOAT fc_jk, fcd_jk;
+    chimes_calculatorKK.team3_jk_fcut(r_jk, s_tab[TW*et+1], s_tab[TW*et+7], s_tab[TW*et+8],
+                                      fc_jk, fcd_jk);
     chimes_calculatorKK.compute_3B_team_force(
         dist_3b, dr_3b, s_fc[2*sa+0], s_fc[2*sa+1], s_fc[2*sb+0], s_fc[2*sb+1],
-        s_tab[4*et+1], poly, dpoly_dx, force_3b, stensor, energy);
+        fc_jk, fcd_jk, poly, dpoly_dx, force_3b, stensor, energy);
 
     fi0 += force_3b[0];
     fi1 += force_3b[1];
@@ -4790,10 +4797,10 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
           const KK_FLOAT djk2 = s_geo[4*sb+2] - s_geo[4*sa+2];
           r_jk = sqrt(djk0*djk0 + djk1*djk1 + djk2*djk2);
           // compute_3B's exact cutoff tests
-          valid = (ia & E3) && (s_info[sb] & E3) && (r_jk < s_tab[4*et+1]);
+          valid = (ia & E3) && (s_info[sb] & E3) && (r_jk < s_tab[TW*et+1]);
           if (valid)
-            axjk = chimes_calculatorKK.team3_jk_axis(r_jk, s_tab[4*et+3], s_tab[4*et+2],
-                                                     s_tab[4*et+1]);
+            axjk = chimes_calculatorKK.team3_jk_axis_tab(r_jk, s_tab[TW*et+4], s_tab[TW*et+5],
+                                                         s_tab[TW*et+6], s_tab[TW*et+2]);
         }
 
         const int nk = (K - bt < 4) ? K - bt : 4;
@@ -4870,11 +4877,11 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
 
       // compute_3B's exact cutoff tests: outside any of them the triplet
       // contributes nothing.
-      if ((ia & E3) && (ib & E3) && (r_jk < s_tab[4*et+1])) {
+      if ((ia & E3) && (ib & E3) && (r_jk < s_tab[TW*et+1])) {
         KK_FLOAT poly, dpoly_dx[3];
         chimes_calculatorKK.template compute_3B_team_poly<ORDER>(
-            r_jk, s_tabi[et], load_axis(sa), load_axis(sb), s_tab[4*et+3], s_tab[4*et+2],
-            s_tab[4*et+1], poly, dpoly_dx);
+            r_jk, s_tabi[et], load_axis(sa), load_axis(sb), s_tab[TW*et+3], s_tab[TW*et+2],
+            s_tab[TW*et+1], poly, dpoly_dx);
         finish_triplet(sa, sb, et, r_jk, poly, dpoly_dx);
       }
     }

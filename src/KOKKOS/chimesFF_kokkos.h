@@ -542,8 +542,8 @@ class chimesFFKokkos : public chimesFF
   // drop the geometry from registers while the polynomial runs and re-read
   // it afterwards.  compute_3B_team_poly takes the ij and ik axes cached per
   // neighbor and does compute_3B's jk setup and evaluator; compute_3B_team_force
-  // is compute_3B's cutoff product and force/stress formation, with the jk
-  // cutoff function evaluated there.  Together they are compute_3B's
+  // is compute_3B's cutoff product and force/stress formation, given the jk
+  // cutoff function (team3_jk_fcut).  Together they are compute_3B's
   // arithmetic, so the per-triplet results are the same.
   // poly_3B_dense_streamed with the next row of coefficients loaded before
   // the current one is used, so a row's loads overlap the previous row's
@@ -590,6 +590,47 @@ class chimesFFKokkos : public chimesFF
     return init_cheby_axis(r_jk, morse_jk, in_jk, out_jk);
   }
 
+  // The jk-pair constants of team3_jk_axis and of the jk cutoff function,
+  // which depend only on the pair type: {1/morse, x_avg, 1/x_diff} of
+  // init_cheby_axis and the ramp scale and midpoint of get_fcut's Tersoff
+  // cutoff, by those functions' expressions.  The kernel tabulates them per
+  // type pair, and team3_jk_axis_tab and team3_jk_fcut then give the bits
+  // team3_jk_axis and get_fcut give, without their divisions and
+  // exponentials per triplet.
+  KOKKOS_INLINE_FUNCTION
+  void team3_jk_consts(const KK_FLOAT morse, const KK_FLOAT inner_cutoff,
+                       const KK_FLOAT outer_cutoff, KK_FLOAT (&c)[5]) const;
+
+  KOKKOS_INLINE_FUNCTION
+  ChebyAxis team3_jk_axis_tab(KK_FLOAT dx, const KK_FLOAT inv_morse, const KK_FLOAT x_avg,
+                              const KK_FLOAT inv_x_diff, const KK_FLOAT inner_cutoff) const
+  {
+    // init_cheby_axis from here on, expression for expression
+    const KK_FLOAT dx_orig = dx;
+    const bool out_of_range = (dx < inner_cutoff);
+    if (out_of_range) dx = inner_cutoff;
+
+    const KK_FLOAT exprlen = exp(-dx * inv_morse);
+
+    ChebyAxis ax;
+    ax.x = (exprlen - x_avg) * inv_x_diff;
+    ax.x2 = static_cast<KK_FLOAT>(2.0) * ax.x;
+    ax.dx_dr = (-exprlen * inv_morse) * inv_x_diff;
+
+    if (out_of_range) {
+      ax.damp_fac = exp((dx_orig - inner_cutoff) / smooth_kk);
+      ax.damp_add = smooth_kk * (ax.damp_fac - static_cast<KK_FLOAT>(1.0));
+    } else {
+      ax.damp_fac = 1.0;
+      ax.damp_add = 0.0;
+    }
+    return ax;
+  }
+
+  KOKKOS_INLINE_FUNCTION
+  void team3_jk_fcut(const KK_FLOAT dx, const KK_FLOAT outer_cutoff, const KK_FLOAT fcut_dscale,
+                     const KK_FLOAT fcut_mid, KK_FLOAT &fcut, KK_FLOAT &fcutderiv) const;
+
   template<int ORDER>
   KOKKOS_FORCEINLINE_FUNCTION
   void compute_3B_team_poly(const KK_FLOAT r_jk, const int type_idx,
@@ -600,7 +641,7 @@ class chimesFFKokkos : public chimesFF
   KOKKOS_FORCEINLINE_FUNCTION
   void compute_3B_team_force(const KK_FLOAT *dx, const KK_FLOAT *dr, const KK_FLOAT fc_ij,
                              const KK_FLOAT fcd_ij, const KK_FLOAT fc_ik, const KK_FLOAT fcd_ik,
-                             const KK_FLOAT out_jk, const KK_FLOAT poly,
+                             const KK_FLOAT fc_jk, const KK_FLOAT fcd_jk, const KK_FLOAT poly,
                              const KK_FLOAT *dpoly_dx, KK_FLOAT *force, KK_FLOAT *stress,
                              KK_FLOAT &energy) const;
 
@@ -953,6 +994,11 @@ class chimesFFKokkos : public chimesFF
 
   KOKKOS_INLINE_FUNCTION
   void get_fcut(const KK_FLOAT dx, const KK_FLOAT outer_cutoff, KK_FLOAT & fcut, KK_FLOAT & fcutderiv) const;
+  KOKKOS_INLINE_FUNCTION
+  void tersoff_ramp(const KK_FLOAT dx, const KK_FLOAT fcut_mid, const KK_FLOAT fcut_dscale,
+                    KK_FLOAT &fcut, KK_FLOAT &fcutderiv) const;
+  // pi is CHIMES_PI (12 digits); see get_fcut
+  static constexpr KK_FLOAT TERSOFF_PI_PHASE = 6.587282140275116e-14;
 
   KOKKOS_INLINE_FUNCTION
   void get_penalty(const KK_FLOAT dx, const int & pair_idx, KK_FLOAT & E_penalty, KK_FLOAT & force_scalar) const;
@@ -986,13 +1032,38 @@ void chimesFFKokkos<DeviceType>::get_fcut(const KK_FLOAT dx, const KK_FLOAT oute
     // See src/MANYBODY/chimesFF.cpp (chimes_fcut_batch) for the CPU original.
     //
     // pi is CHIMES_PI (pi truncated to 12 digits); the cutoff is defined in
-    // terms of it, so sin(x + CHIMES_PI) is not exactly -sin(x).  PI_PHASE folds
+    // terms of it, so sin(x + CHIMES_PI) is not exactly -sin(x).  TERSOFF_PI_PHASE folds
     // that residual into the ramp midpoint so the series reproduces the original
     // argument.  a[] are the coefficients of sin(pi*s) = s*sum_k a[k]*s^(2k),
     // b[k] = (2k+1)*a[k] are those of its s-derivative pi*cos(pi*s).  (The same
     // values are in CHIMES_FCUT_AB, for team4b_fcut.)
 
-    constexpr KK_FLOAT PI_PHASE = 6.587282140275116e-14;
+    const KK_FLOAT THRESH = outer_cutoff - fcut_var_kk*outer_cutoff;
+
+    if (dx < THRESH) {         // Case 1: distance is less than the fcut kick-in distance
+      fcut = 1.0;
+      fcutderiv = 0.0;
+    } else if (dx > outer_cutoff) {    // Case 2: distance is greater than the cutoff
+      fcut = 0.0;
+      fcutderiv = 0.0;
+    } else {                   // Case 3: modified sine ramp, evaluated as a series
+      const KK_FLOAT fcut_span = outer_cutoff - THRESH;
+      const KK_FLOAT fcut_dscale = static_cast<KK_FLOAT>(1.0) / fcut_span;
+      const KK_FLOAT fcut_mid = static_cast<KK_FLOAT>(0.5)*(THRESH + outer_cutoff) - TERSOFF_PI_PHASE*fcut_span;
+      tersoff_ramp(dx, fcut_mid, fcut_dscale, fcut, fcutderiv);
+    }
+  }
+}
+
+/* ---------------------------------------------------------------------- */
+
+// The ramp of get_fcut's Tersoff cutoff at dx, from its midpoint and scale.
+template<class DeviceType>
+KOKKOS_INLINE_FUNCTION
+void chimesFFKokkos<DeviceType>::tersoff_ramp(const KK_FLOAT dx, const KK_FLOAT fcut_mid,
+                                              const KK_FLOAT fcut_dscale, KK_FLOAT &fcut,
+                                              KK_FLOAT &fcutderiv) const
+{
     constexpr KK_FLOAT a[10] = {
       3.14159265359000006157e+00, -5.16771278005099077291e+00,
       2.55016403987818485177e+00, -5.99264529321068328827e-01,
@@ -1006,32 +1077,64 @@ void chimesFFKokkos<DeviceType>::get_fcut(const KK_FLOAT dx, const KK_FLOAT oute
       6.06193647498415311148e-03, -3.28730301717777937277e-04,
       1.35184918025235052707e-05, -4.36020150948673113306e-07};
 
-    const KK_FLOAT THRESH = outer_cutoff - fcut_var_kk*outer_cutoff;
+  const KK_FLOAT s = (dx - fcut_mid) * fcut_dscale;
+  const KK_FLOAT y = s*s;
 
-    if (dx < THRESH) {         // Case 1: distance is less than the fcut kick-in distance
+  KK_FLOAT p = a[9];
+  KK_FLOAT q = b[9];
+  for (int k = 8; k >= 0; k--) {
+    p = p*y + a[k];
+    q = q*y + b[k];
+  }
+
+  fcut = static_cast<KK_FLOAT>(0.5) - static_cast<KK_FLOAT>(0.5) * (p * s);             // 0.5 + 0.5*sin(fcut0), fcut0 = pi*s + pi/2
+  fcutderiv = -static_cast<KK_FLOAT>(0.5) * q * fcut_dscale;     // 0.5*cos(fcut0)*d(fcut0)/ddx
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+KOKKOS_INLINE_FUNCTION
+void chimesFFKokkos<DeviceType>::team3_jk_consts(const KK_FLOAT morse, const KK_FLOAT inner_cutoff,
+                                                 const KK_FLOAT outer_cutoff,
+                                                 KK_FLOAT (&c)[5]) const
+{
+  // init_cheby_axis's transform constants
+  const KK_FLOAT inv_morse = static_cast<KK_FLOAT>(1.0) / morse;
+  const KK_FLOAT x_min = exp(-inner_cutoff * inv_morse);
+  const KK_FLOAT x_max = exp(-outer_cutoff * inv_morse);
+  const KK_FLOAT x_avg  = static_cast<KK_FLOAT>(0.5) * (x_max + x_min);
+  const KK_FLOAT x_diff = -static_cast<KK_FLOAT>(0.5) * (x_max - x_min);   // negated: special for Morse style
+  c[0] = inv_morse;
+  c[1] = x_avg;
+  c[2] = static_cast<KK_FLOAT>(1.0) / x_diff;
+
+  // get_fcut's Tersoff ramp scale and midpoint (unused by the cubic cutoff)
+  const KK_FLOAT THRESH = outer_cutoff - fcut_var_kk*outer_cutoff;
+  const KK_FLOAT fcut_span = outer_cutoff - THRESH;
+  c[3] = static_cast<KK_FLOAT>(1.0) / fcut_span;
+  c[4] = static_cast<KK_FLOAT>(0.5)*(THRESH + outer_cutoff) - TERSOFF_PI_PHASE*fcut_span;
+}
+
+template<class DeviceType>
+KOKKOS_INLINE_FUNCTION
+void chimesFFKokkos<DeviceType>::team3_jk_fcut(const KK_FLOAT dx, const KK_FLOAT outer_cutoff,
+                                               const KK_FLOAT fcut_dscale, const KK_FLOAT fcut_mid,
+                                               KK_FLOAT &fcut, KK_FLOAT &fcutderiv) const
+{
+  if (fcut_type == fcutType::TERSOFF) {
+    const KK_FLOAT THRESH = outer_cutoff - fcut_var_kk*outer_cutoff;
+    if (dx < THRESH) {
       fcut = 1.0;
       fcutderiv = 0.0;
-    } else if (dx > outer_cutoff) {    // Case 2: distance is greater than the cutoff
+    } else if (dx > outer_cutoff) {
       fcut = 0.0;
       fcutderiv = 0.0;
-    } else {                   // Case 3: modified sine ramp, evaluated as a series
-      const KK_FLOAT fcut_span = outer_cutoff - THRESH;
-      const KK_FLOAT fcut_dscale = static_cast<KK_FLOAT>(1.0) / fcut_span;
-      const KK_FLOAT fcut_mid = static_cast<KK_FLOAT>(0.5)*(THRESH + outer_cutoff) - PI_PHASE*fcut_span;
-
-      const KK_FLOAT s = (dx - fcut_mid) * fcut_dscale;
-      const KK_FLOAT y = s*s;
-
-      KK_FLOAT p = a[9];
-      KK_FLOAT q = b[9];
-      for (int k = 8; k >= 0; k--) {
-        p = p*y + a[k];
-        q = q*y + b[k];
-      }
-
-      fcut = static_cast<KK_FLOAT>(0.5) - static_cast<KK_FLOAT>(0.5) * (p * s);             // 0.5 + 0.5*sin(fcut0), fcut0 = pi*s + pi/2
-      fcutderiv = -static_cast<KK_FLOAT>(0.5) * q * fcut_dscale;     // 0.5*cos(fcut0)*d(fcut0)/ddx
+    } else {
+      tersoff_ramp(dx, fcut_mid, fcut_dscale, fcut, fcutderiv);
     }
+  } else {
+    get_fcut(dx, outer_cutoff, fcut, fcutderiv);
   }
 }
 

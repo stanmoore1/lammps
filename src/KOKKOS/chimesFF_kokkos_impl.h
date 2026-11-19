@@ -2178,7 +2178,8 @@ KOKKOS_FORCEINLINE_FUNCTION
 void chimesFFKokkos<DeviceType>::compute_3B_team_force(const KK_FLOAT *dx, const KK_FLOAT *dr,
                                                        const KK_FLOAT fc_ij, const KK_FLOAT fcd_ij,
                                                        const KK_FLOAT fc_ik, const KK_FLOAT fcd_ik,
-                                                       const KK_FLOAT out_jk, const KK_FLOAT poly,
+                                                       const KK_FLOAT fc_jk, const KK_FLOAT fcd_jk,
+                                                       const KK_FLOAT poly,
                                                        const KK_FLOAT *dpoly_dx, KK_FLOAT *force,
                                                        KK_FLOAT *stress, KK_FLOAT &energy) const
 {
@@ -2188,7 +2189,8 @@ void chimesFFKokkos<DeviceType>::compute_3B_team_force(const KK_FLOAT *dx, const
   fcutderiv[0] = fcd_ij;
   fcut[1] = fc_ik;
   fcutderiv[1] = fcd_ik;
-  get_fcut(dx[2], out_jk, fcut[2], fcutderiv[2]);
+  fcut[2] = fc_jk;
+  fcutderiv[2] = fcd_jk;
 
   // From here on, compute_3B verbatim.
 
