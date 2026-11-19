@@ -4415,8 +4415,10 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
         const bool kok = bok && (ib & V3) && (s_tabi[et] >= 0);
         const KK_FLOAT c2sq = s_tab[TW*et+0];
         const int a1 = s_start[p] + s_cnt[p];
-        // RB rows per pass, all their reads ahead of the mask stores
-        constexpr int RB = 4;
+        // RB rows per pass, all their reads ahead of the mask stores (one
+        // with the larger stage-1 evaluator, ORDER 8, whose per-atom kernel
+        // is otherwise too large to be inlined into its launch wrapper)
+        constexpr int RB = (ORDER <= 7) ? 4 : 1;
         for (int a = s_start[p] + wid; a < a1; a += RB * nwv) {
           // no branch per row: a missing last row reads row a again and is
           // dropped by its ballot condition
