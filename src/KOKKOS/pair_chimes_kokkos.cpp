@@ -4214,14 +4214,8 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
 
   const KK_FLOAT skin = mb_skin;
 
-  Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ns), [&](const int u) {
-    const int tu = s_tmpt[u];
-    int pos = 0;
-    for (int w = 0; w < ns; w++) {
-      const int tw = s_tmpt[w];
-      pos += (tw < tu) || ((tw == tu) && (w < u));
-    }
-
+  // Slot u's record, at its position pos in type order (tu = its type).
+  auto slot_record = [&](const int u, const int tu, const int pos) {
     const int j = d_neighbors(i,s_tmpj[u]) & NEIGHMASK;
 
     // The same expressions as get_distsq(i,j) / get_dist(i,j).
@@ -4275,22 +4269,11 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     s_tag[pos] = tag[j];
     s_info[pos] = tu | (q ? QJ : 0) | (v ? V3 : 0) | (e ? E3 : 0) |
                   ((ax.damp_fac != static_cast<KK_FLOAT>(1.0)) ? DMP : 0);
-  });
-
-  Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nt), [&](const int t) {
-    int c = 0, st = 0;
-    for (int w = 0; w < ns; w++) {
-      const int tw = s_tmpt[w];
-      c += (tw == t);
-      st += (tw < t);
-    }
-    s_cnt[t] = c;
-    s_start[t] = st;
-  });
+  };
 
   // Per (type_j, type_k): the packed type index, and the jk cutoffs and Morse
   // parameter exactly as ComputeNeigh3Body and compute_3B look them up.
-  Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nt*nt), [&](const int et) {
+  auto type_entry = [&](const int et) {
     const int tj = et / nt;
     const int tk = et - tj*nt;
     const int type_idx = ti*nt*nt + tj*nt + tk;
@@ -4311,7 +4294,84 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     s_tab[4*et+2] = cut2in;
     s_tab[4*et+3] = morse;
     s_tabi[et] = (tripidx >= 0) ? type_idx : -1;
-  });
+  };
+
+  // Slot u's position in type order is
+  //   pos(u) = #{w : t_w < t_u} + #{w < u : t_w == t_u}.
+  // With one slot per thread on wave64 AMD GPUs the positions and the
+  // per-type ranges come from one ballot per type and 64 slots (each wave
+  // forms all of them), not from a pass over all the slots per thread.
+  bool fast = false;
+  int pos_fast = 0;
+#if defined(LMP_CHIMES_AMD_WAVE64)
+  if (ns <= T) {
+    fast = true;
+    constexpr int MAXW = team3b_tsize / 64;   // waves of the largest team
+    const int lane = rank & 63;
+    const int wid = rank >> 6;
+    const int nwd = (ns + 63) >> 6;
+    const unsigned long long lt = (1ull << lane) - 1ull;
+    int tw[MAXW];
+#pragma unroll
+    for (int wd = 0; wd < MAXW; wd++) {
+      const int w = (wd << 6) + lane;
+      tw[wd] = ((wd < nwd) && (w < ns)) ? s_tmpt[w] : -1;
+    }
+    int tu = -1;
+#pragma unroll
+    for (int wd = 0; wd < MAXW; wd++)
+      if (wd == wid) tu = tw[wd];
+
+    int st = 0;
+    for (int t = 0; t < nt; t++) {
+      int c = 0, below = 0;
+#pragma unroll
+      for (int wd = 0; wd < MAXW; wd++) {
+        if (wd < nwd) {
+          const unsigned long long m = __ballot(tw[wd] == t);
+          if (wd < wid) below += __popcll(m);
+          else if (wd == wid) below += __popcll(m & lt);
+          c += __popcll(m);
+        }
+      }
+      if (tu == t) pos_fast = st + below;
+      if (rank == 0) {
+        s_cnt[t] = c;
+        s_start[t] = st;
+      }
+      st += c;
+    }
+  }
+#endif
+
+  for (int u = rank; u < ns; u += T) {
+    const int tu = s_tmpt[u];
+    int pos = pos_fast;
+    if (!fast) {
+      pos = 0;
+      for (int w = 0; w < ns; w++) {
+        const int tw = s_tmpt[w];
+        pos += (tw < tu) || ((tw == tu) && (w < u));
+      }
+    }
+    slot_record(u, tu, pos);
+  }
+
+  if (!fast) {
+    Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nt), [&](const int t) {
+      int c = 0, st = 0;
+      for (int w = 0; w < ns; w++) {
+        const int tw = s_tmpt[w];
+        c += (tw == t);
+        st += (tw < t);
+      }
+      s_cnt[t] = c;
+      s_start[t] = st;
+    });
+  }
+
+  // the type table from the last threads, which hold no slot when ns < T
+  for (int et = T - 1 - rank; et < nt*nt; et += T) type_entry(et);
 
   team.team_barrier();
 
