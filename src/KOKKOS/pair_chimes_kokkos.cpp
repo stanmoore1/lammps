@@ -4593,8 +4593,18 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
       uint32_t m = row_bits(sa, w, blo, bhi);
       const int pc = Kokkos::popcount(m);
       if (rr < pc) {
-        for (int t = 0; t < rr; t++) m &= m - 1;
-        sb = (w << 5) + Kokkos::countr_zero(m);
+        // the rr-th set bit of m, by halving the window that holds it
+        int bit = 0;
+#pragma unroll
+        for (int h = 16; h >= 1; h >>= 1) {
+          const int c = Kokkos::popcount(m & ((1u << h) - 1u));
+          if (rr >= c) {
+            rr -= c;
+            m >>= h;
+            bit += h;
+          }
+        }
+        sb = (w << 5) + bit;
         break;
       }
       rr -= pc;
