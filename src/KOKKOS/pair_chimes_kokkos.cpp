@@ -3919,9 +3919,9 @@ int PairCHIMESKokkos<DeviceType>::team3b_flag_scan(const team3b_member &team, in
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
-template<int NEIGHFLAG, int EVFLAG, int ORDER>
+template<int NEIGHFLAG, int EVFLAG, int ORDER, bool MONO>
 KOKKOS_INLINE_FUNCTION
-void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER>,
+void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER,MONO>,
                                                const team3b_member &team, EV_FLOAT &ev) const
 {
   using ChebyAxis = typename chimesFFKokkos<DeviceType>::ChebyAxis;
@@ -4479,7 +4479,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
 
 #if defined(LMP_CHIMES_AMD_WAVE64)
   if constexpr (ORDER <= 7) {
-    const bool mono = t3_mono;
+    constexpr bool mono = MONO;
 
     // Stage 2: the cube contracted over the ij axis once per row segment
     // (j slot, k type), by a 4-lane group whose lane r holds rows r and r+4
@@ -4584,7 +4584,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
 
         // ds_bpermute addresses of the group's lanes
         const int gbase = (rank & 0x3c) << 2;
-        if (mono) {
+        if constexpr (mono) {
           // this lane's triplet: ik and jk coordinates and damping slopes
           const ChebyAxis axik = load_axis(sb);
           const KK_FLOAT own_y = axik.x, own_ay = axik.damp_add * axik.dx_dr;
@@ -4709,13 +4709,14 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
-template<int NEIGHFLAG, int EVFLAG, int ORDER>
+template<int NEIGHFLAG, int EVFLAG, int ORDER, bool MONO>
 KOKKOS_INLINE_FUNCTION
-void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER>,
+void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER,MONO>,
                                                const team3b_member &team) const
 {
   EV_FLOAT ev;
-  this->template operator()<NEIGHFLAG,EVFLAG,ORDER>(TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER>(), team, ev);
+  this->template operator()<NEIGHFLAG,EVFLAG,ORDER,MONO>(
+      TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER,MONO>(), team, ev);
 }
 
 /* ----------------------------------------------------------------------
@@ -5000,11 +5001,6 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
   if constexpr (host_flag) {
     (void) ev_out;
   } else {
-#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
-    using Team3BBounds = Kokkos::LaunchBounds<CHIMES_T3B_LB_T,CHIMES_T3B_LB_B>;
-#else
-    using Team3BBounds = Kokkos::LaunchBounds<>;
-#endif
     const int nt = chimes_calculatorKK.natmtyps;
     const int tsize = MIN(team3b_tsize, CHIMES_T3B_LB_T);
 
@@ -5048,6 +5044,38 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
 
     const size_t shmem = team3b_shmem(t3_cap, t3_eatom, t3_vatom);
 
+    // Stage 2 in the monomial basis and in the Chebyshev basis are separate
+    // kernels: as one, every kernel would carry both evaluators, and the
+    // larger body can exceed what the compiler inlines into the Kokkos launch
+    // wrapper (it then becomes a called function with half the VGPRs).
+#if defined(LMP_CHIMES_AMD_WAVE64_ARCH)
+    if ((ORDER <= 7) && t3_mono)
+      team3b_launch_kernel<NEIGHFLAG,EVFLAG,ORDER,(ORDER <= 7)>(ev_out, tsize, shmem);
+    else
+#endif
+      team3b_launch_kernel<NEIGHFLAG,EVFLAG,ORDER,false>(ev_out, tsize, shmem);
+
+    t3_overflow = may_overflow;
+    if (!t3_side) team3b_finish<NEIGHFLAG,EVFLAG>(ev_out);
+  }
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType>
+template<int NEIGHFLAG, int EVFLAG, int ORDER, bool MONO>
+void PairCHIMESKokkos<DeviceType>::team3b_launch_kernel(EV_FLOAT &ev_out, const int tsize,
+                                                        const size_t shmem)
+{
+  typedef typename DeviceType::execution_space exec_space;
+  if constexpr (host_flag) {
+    (void) ev_out; (void) tsize; (void) shmem;
+  } else {
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    using Team3BBounds = Kokkos::LaunchBounds<CHIMES_T3B_LB_T,CHIMES_T3B_LB_B>;
+#else
+    using Team3BBounds = Kokkos::LaunchBounds<>;
+#endif
     // Global energy only (the virial from fdotr, no per-atom tallies): the
     // EVFLAG == 2 kernel, one partial energy per owner, summed here.
     const bool eonly = EVFLAG && !eflag_atom && !vflag_either && (t3_nwave <= 7);
@@ -5055,7 +5083,7 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
     if (eonly) {
       if ((int) d_t3_epart.extent(0) < inum)
         LAMMPS_NS::MemKK::realloc_kokkos(d_t3_epart, "pair:t3_epart", inum);
-      Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam3B<NEIGHFLAG,2,ORDER>,Team3BBounds>
+      Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam3B<NEIGHFLAG,2,ORDER,MONO>,Team3BBounds>
           policy(inum, tsize, 1);
       policy.set_scratch_size(0, Kokkos::PerTeam(shmem));
       chimes_for("Team3Body", policy);
@@ -5066,21 +5094,18 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
       ev_out.evdwl += esum;
     } else {
       if constexpr (EVFLAG) {
-        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER>,Team3BBounds>
+        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER,MONO>,Team3BBounds>
             policy(inum, tsize, 1);
         policy.set_scratch_size(0, Kokkos::PerTeam(shmem));
         Kokkos::parallel_reduce("Team3Body", policy, *this, ev_out);
       } else {
         // on the side instance when there is one (see compute_chunk())
-        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER>,Team3BBounds>
+        Kokkos::TeamPolicy<DeviceType,TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER,MONO>,Team3BBounds>
             policy(t3_side ? *t3_space : exec_space(), inum, tsize, 1);
         policy.set_scratch_size(0, Kokkos::PerTeam(shmem));
         chimes_for("Team3Body", policy);
       }
     }
-
-    t3_overflow = may_overflow;
-    if (!t3_side) team3b_finish<NEIGHFLAG,EVFLAG>(ev_out);
   }
 }
 

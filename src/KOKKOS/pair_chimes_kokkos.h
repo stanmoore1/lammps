@@ -141,8 +141,9 @@ class PairCHIMESKokkos : public PairCHIMES
   // triplets from its own neighbor list, keeps the neighbors' geometry, their
   // ij/ik Chebyshev axes and their force accumulators in team scratch, and
   // writes each neighbor's force once.  ORDER is the polynomial order of the
-  // dense cube (dense3_dim-1), fixed per kernel so one evaluator is compiled in.
-  template<int NEIGHFLAG, int EVFLAG, int ORDER>
+  // dense cube (dense3_dim-1), fixed per kernel so one evaluator is compiled in;
+  // MONO selects the monomial-basis stage 2 (t3_mono) the same way.
+  template<int NEIGHFLAG, int EVFLAG, int ORDER, bool MONO>
   struct TagPairCHIMESTeam3B{};
 
   // The owners whose neighbor set does not fit the team kernel's slot capacity,
@@ -352,14 +353,14 @@ class PairCHIMESKokkos : public PairCHIMES
 
   using team3b_member = typename Kokkos::TeamPolicy<DeviceType>::member_type;
 
-  template<int NEIGHFLAG, int EVFLAG, int ORDER>
+  template<int NEIGHFLAG, int EVFLAG, int ORDER, bool MONO>
   KOKKOS_INLINE_FUNCTION
-  void operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER>, const team3b_member &team,
+  void operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER,MONO>, const team3b_member &team,
                    EV_FLOAT &ev) const;
 
-  template<int NEIGHFLAG, int EVFLAG, int ORDER>
+  template<int NEIGHFLAG, int EVFLAG, int ORDER, bool MONO>
   KOKKOS_INLINE_FUNCTION
-  void operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER>, const team3b_member &team) const;
+  void operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVFLAG,ORDER,MONO>, const team3b_member &team) const;
 
   template<int NEIGHFLAG, int EVFLAG>
   KOKKOS_INLINE_FUNCTION
@@ -384,6 +385,8 @@ class PairCHIMESKokkos : public PairCHIMES
   size_t team3b_shmem(int cap, int eatom, int vatom) const;
   template<int NEIGHFLAG, int EVFLAG> void team3b_launch(EV_FLOAT &ev);
   template<int NEIGHFLAG, int EVFLAG, int ORDER> void team3b_launch_order(EV_FLOAT &ev);
+  template<int NEIGHFLAG, int EVFLAG, int ORDER, bool MONO>
+  void team3b_launch_kernel(EV_FLOAT &ev, int tsize, size_t shmem);
   template<int NEIGHFLAG, int EVFLAG> void team3b_finish(EV_FLOAT &ev);
   template<class Policy> void chimes_for(const char *name, const Policy &policy);   // see .cpp
 
