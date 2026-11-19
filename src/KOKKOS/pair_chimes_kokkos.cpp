@@ -4447,6 +4447,16 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     return m;
   };
 
+#if defined(LMP_CHIMES_AMD_WAVE64)
+  // Stage 2 (below) deals the non-empty segments out largest first, by a
+  // counting sort over 32 buckets of segment length.  The bucket counts are
+  // taken here, with the prefix: cleared before its barrier, counted after.
+  constexpr bool S2 = (ORDER <= 7);
+  int *const s_hist = (int *) (base + L.seg);
+  auto bucket = [](const int K) { return (K >= 32) ? 0 : 32 - K; };
+  if (S2 && (rank < 32)) s_hist[rank] = 0;
+#endif
+
   {
     // Each thread counts a contiguous run of segments, then one team scan of
     // the run totals.
@@ -4494,6 +4504,9 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
       const int c = s_pre[L];
       s_pre[L] = base;
       base += c;
+#if defined(LMP_CHIMES_AMD_WAVE64)
+      if (S2 && (c > 0)) Kokkos::atomic_add(&s_hist[bucket(c)], 1);
+#endif
     }
     if (rank == T - 1) s_pre[nL] = base;
   }
@@ -4658,30 +4671,23 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     // group receives in one round of ds_bpermute -- no Chebyshev recurrence
     // per k, and no LDS read of the k slot that waits on a ds_bpermute.
 
-    int *const s_hist = (int *) (base + L.seg);
     int *const s_cur = s_hist + 32;
     uint16_t *const s_seg = (uint16_t *) (s_hist + 64);
 
     const int per = (nL + T - 1) / T;
     const int L0 = rank * per;
     const int L1 = (L0 + per < nL) ? L0 + per : nL;
-    auto bucket = [](const int K) { return (K >= 32) ? 0 : 32 - K; };
 
-    if (rank < 32) s_hist[rank] = 0;
-    team.team_barrier();
-    for (int Ls = L0; Ls < L1; Ls++) {
-      const int K = s_pre[Ls+1] - s_pre[Ls];
-      if (K > 0) Kokkos::atomic_add(&s_hist[bucket(K)], 1);
-    }
-    team.team_barrier();
-    if (rank == 0) {
-      int run = 0;
-      for (int b = 0; b < 32; b++) {
-        const int c = s_hist[b];
-        s_cur[b] = run;
-        run += c;
+    // bucket starts: an exclusive scan of the 32 counts by wave 0
+    if (rank < 64) {
+      const int c = (rank < 32) ? s_hist[rank] : 0;
+      int xs = c;
+      for (int d = 1; d < 32; d <<= 1) {
+        const int y = __shfl_up(xs, d, 64);
+        if (rank >= d) xs += y;
       }
-      s_hist[0] = run;
+      if (rank < 32) s_cur[rank] = xs - c;
+      if (rank == 31) s_hist[0] = xs;
     }
     team.team_barrier();
     const int nseg = s_hist[0];
