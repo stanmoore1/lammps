@@ -1043,7 +1043,11 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
         Fq[0][3] = F3; Fq[0][4] = F4; Fq[0][5] = F5;
       }
 
-      // compute_4B from here on, per quadruplet of the unit.
+      // compute_4B from here on, per quadruplet of the unit.  The pairs ij, ik
+      // and jk are the unit's seed, shared by its quadruplets: their force
+      // scalars are summed over the lane's quadruplets and added once.
+      KK_FLOAT fs0 = 0.0, fs1 = 0.0, fs3 = 0.0;
+      bool fsd = false;
       for (int j = 0; j < UM; j++) {
         if ((j >= g) || ((j & (nl - 1)) != sub)) continue;
 
@@ -1078,10 +1082,11 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
         for (int p = 0; p < 6; p++)
           force_scalar[p] = (fcut_all * dpoly_dx[p] + fcutderiv[p] * fcut_5[p] * poly) * rinv[p];
 
-        Kokkos::atomic_add(&fsa[sa * FS], force_scalar[0]);
-        Kokkos::atomic_add(&fsa[sb * FS], force_scalar[1]);
+        fs0 += force_scalar[0];
+        fs1 += force_scalar[1];
+        fs3 += force_scalar[3];
+        fsd = true;
         Kokkos::atomic_add(&fsa[sc * FS], force_scalar[2]);
-        Kokkos::atomic_add(&fsa[ep3 * FS], force_scalar[3]);
         Kokkos::atomic_add(&fsa[ep4q[j] * FS], force_scalar[4]);
         Kokkos::atomic_add(&fsa[ep5q[j] * FS], force_scalar[5]);
 
@@ -1124,6 +1129,11 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
 
           ev_tally_mb<NEIGHFLAG>(4, 6, atmidxlst, energy, stensor, ev);
         }
+      }
+      if (fsd) {
+        Kokkos::atomic_add(&fsa[sa * FS], fs0);
+        Kokkos::atomic_add(&fsa[sb * FS], fs1);
+        Kokkos::atomic_add(&fsa[ep3 * FS], fs3);
       }
     }
 
