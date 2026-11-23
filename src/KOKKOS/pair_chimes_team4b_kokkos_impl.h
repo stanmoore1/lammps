@@ -70,7 +70,7 @@ static constexpr int T4_TMID = 3;     // the middle tier's TIER (see the overvie
 static constexpr int T4_UMAXM = 2;    // its quadruplets per queued unit
 static constexpr int T4_MIDMIN = 48;  // owners per CU below which it is skipped
 static constexpr int T4_UMAX = 3;     // most quadruplets per queued unit (2-bit count)
-static constexpr int T4_LLOG = 3;     // most lanes per unit: 2^T4_LLOG (AMD GPUs)
+static constexpr int T4_LLOG = 3;     // most lanes per unit: 2^T4_LLOG
 // Tier 0: quadruplets per unit (see team4b_owner) and teams per CU.  Three
 // teams need the kernel at <= 168 VGPRs, which leaves room for one quadruplet
 // per unit only.
@@ -256,6 +256,26 @@ int pair_chimes_t4_scan(const Member &team, const int v, int *wsum, int &total)
     if (lane >= d) x += y;
   }
   if (lane == 63) wsum[wv] = x;
+  team.team_barrier();
+  int base = 0, all = 0;
+  for (int w = 0; w < nw; w++) {
+    const int s = wsum[w];
+    if (w < wv) base += s;
+    all += s;
+  }
+  total = all;
+  return base + x - v;
+#elif defined(KOKKOS_ENABLE_CUDA) && defined(__CUDA_ARCH__)
+  // a warp-shuffle scan and one barrier (a Kokkos team with vector length 1
+  // numbers its threads in threadIdx.y, so tr & 31 is the lane)
+  const int tr = team.team_rank();
+  const int lane = tr & 31, wv = tr >> 5, nw = (team.team_size() + 31) >> 5;
+  int x = v;
+  for (int d = 1; d < 32; d <<= 1) {
+    const int y = __shfl_up_sync(0xffffffffu, x, d);
+    if (lane >= d) x += y;
+  }
+  if (lane == 31) wsum[wv] = x;
   team.team_barrier();
   int base = 0, all = 0;
   for (int w = 0; w < nw; w++) {
@@ -720,10 +740,10 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
   const int ug = t4_hoist ? MIN(t4_unit, UM) : 1;
 
   for (int cb0 = 0; cb0 < nc; ) {
-#if defined(LMP_CHIMES_AMD_WAVE64)
-    // wave 0, lane b: coefficient groups per unit of queue bucket b, for the
+#if defined(LMP_CHIMES_AMD_WAVE64) || (defined(KOKKOS_ENABLE_CUDA) && defined(__CUDA_ARCH__))
+    // thread b < 64: coefficient groups per unit of queue bucket b, for the
     // lanes per unit (loaded here, used after the seeds are formed)
-    static_assert(NBKT == 64, "team 4-body lanes per unit: one bucket per lane of a wave");
+    static_assert(NBKT == 64, "team 4-body lanes per unit: one bucket per thread of the first 64");
     const int bgrp = (tr < NBKT) ? d_t4_bng(ti * NBKT + tr) : 0;
 #endif
     const int cand = cb0 + tr;
@@ -784,7 +804,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
     {
       int hv = (tr < NBKT) ? hist[tr] : 0;
       const int h0 = hv;
-#if defined(LMP_CHIMES_AMD_WAVE64)
+#if defined(LMP_CHIMES_AMD_WAVE64) || (defined(KOKKOS_ENABLE_CUDA) && defined(__CUDA_ARCH__))
       int gv = h0 * bgrp;    // the coefficient groups of the bucket's units
 #else
       int gv = 0;
@@ -809,10 +829,43 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
           if (tr == 0) mi[T4_MI_UL + k - 1] = nb ? u : 0;
         }
       }
+#elif defined(KOKKOS_ENABLE_CUDA) && defined(__CUDA_ARCH__)
+      // The same, with the 64 buckets on the first two warps.  hv and gv are
+      // inclusive prefixes over all 64 buckets, so thread 63 holds the totals;
+      // they and each warp's last qualifying bucket go through wsum.
+      const bool lanes_on = t4_hoist && (t4_lanes > 1) && ((ts & 31) == 0) && (ts >= 64);
+      if (lanes_on && (tr == NBKT - 1)) {
+        wsum[0] = hv;
+        wsum[1] = gv;
+      }
 #endif
     }
 
     team.team_barrier();
+
+#if defined(KOKKOS_ENABLE_CUDA) && defined(__CUDA_ARCH__)
+    if (t4_hoist && (t4_lanes > 1) && ((ts & 31) == 0) && (ts >= 64)) {
+      if (tr < NBKT) {
+        const int nq = wsum[0];
+        const int ng = wsum[1];
+        // this bucket's units, from the exclusive starts
+        const int h0 = ((tr + 1 < NBKT) ? hist[tr + 1] : mi[T4_MI_QN]) - hist[tr];
+        const int glanes = bgrp * ((nq + ts - 1) / ts) * ts;
+        for (int k = 1; k <= T4_LLOG; k++) {
+          const unsigned m = __ballot_sync(0xffffffffu, (h0 > 0) && ((1 << k) <= t4_lanes) &&
+                                           (bgrp >= (1 << k)) && (glanes >= (ng << k)));
+          if ((tr & 31) == 0) wsum[2 + 2 * (k - 1) + (tr >> 5)] = m ? (tr & 32) + 32 - __clz(m) : 0;
+        }
+      }
+      team.team_barrier();
+      if (tr == 0)
+        for (int k = 1; k <= T4_LLOG; k++) {
+          const int nb = MAX(wsum[2 + 2 * (k - 1)], wsum[2 + 2 * (k - 1) + 1]);
+          mi[T4_MI_UL + k - 1] = nb ? ((nb < NBKT) ? hist[nb] : mi[T4_MI_QN]) : 0;
+        }
+      team.team_barrier();
+    }
+#endif
 
     if (acc && ecnt) {
       for (int t = 0; t < nt; t++) {
@@ -999,6 +1052,20 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
             Eq[j] += __shfl_xor(Eq[j], o, 64);
             for (int p = 0; p < 6; p++) Fq[j][p] += __shfl_xor(Fq[j][p], o, 64);
           }
+#elif defined(KOKKOS_ENABLE_CUDA) && defined(__CUDA_ARCH__)
+        // the same with warp shuffles; only the unit's nl aligned lanes take
+        // part, since the units of a warp differ in nl and in g
+        if (nl > 1) {
+          unsigned lid;
+          asm("mov.u32 %0, %%laneid;" : "=r"(lid));
+          const unsigned umask = ((1u << nl) - 1u) << (lid & ~(unsigned) (nl - 1));
+          for (int o = 1; o < nl; o <<= 1)
+            for (int j = 0; j < UM; j++) {
+              if ((j > 0) && (j >= g)) continue;
+              Eq[j] += __shfl_xor_sync(umask, Eq[j], o);
+              for (int p = 0; p < 6; p++) Fq[j][p] += __shfl_xor_sync(umask, Fq[j][p], o);
+            }
+        }
 #endif
       } else {
         // poly_4B_permuted, with each basis value read from shared memory at the
