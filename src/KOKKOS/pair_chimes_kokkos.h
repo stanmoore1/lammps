@@ -49,6 +49,13 @@ PairStyle(chimesFF/kk/host,PairCHIMESKokkos<LMPHostType>);
 #endif
 #endif
 
+// Stage 2 of the team 3-body kernel needs only shuffles inside a 4-lane group
+// (quad xor and broadcast) and a scan of 32 bucket counts, which both the
+// wave64 AMD fast paths and CUDA warp shuffles provide.
+#if defined(LMP_CHIMES_AMD_WAVE64) || (defined(KOKKOS_ENABLE_CUDA) && defined(__CUDA_ARCH__))
+#define LMP_CHIMES_S2 1
+#endif
+
 namespace LAMMPS_NS {
 
 struct PairCHIMEST4Layout;    // shared-memory layout of the 4-body owner-team kernel

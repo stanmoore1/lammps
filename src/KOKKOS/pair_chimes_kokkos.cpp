@@ -3733,13 +3733,7 @@ __device__ __forceinline__ T team3b_wave_sum(T v)
   return v;
 }
 
-// One k of a stage-2 batch (see the team 3-body kernel), for a 4-lane group
-// whose lane r holds rows r and r+4 of G/Gd.  The group takes the k slot and
-// the jk Chebyshev axis from its lane kk (src = that lane's ds_bpermute
-// address), rebuilds the jk arrays from the axis, and each lane contracts its
-// rows with them and its own ik elements; the quad sums of the four terms
-// (DPP) land in lane kk's poly/dpoly_dx.  The arrays are passed by reference
-// so they stay in registers.
+// Broadcast within a wave: v of the lane whose ds_bpermute byte address is src.
 __device__ __forceinline__ double team3b_bperm(const int src, const double v)
 {
   const long long b = __double_as_longlong(v);
@@ -3753,6 +3747,60 @@ __device__ __forceinline__ float team3b_bperm(const int src, const float v)
   return __int_as_float(__builtin_amdgcn_ds_bpermute(src, __float_as_int(v)));
 }
 
+#elif defined(LMP_CHIMES_S2)
+// CUDA versions of the stage-2 shuffles.  CTRL names the AMD quad_perm
+// pattern: 0xB1 swaps neighbouring lanes (xor 1), 0x4E swaps lane pairs
+// (xor 2).  team3b_bperm takes the AMD ds_bpermute byte address (4 * lane).
+// Only the four lanes of the calling lane's group take part: the groups of a
+// warp run different numbers of segments and k, so a full-warp mask would
+// wait for lanes that never arrive.
+__device__ __forceinline__ unsigned team3b_quad_mask()
+{
+  // the hardware lane: a Kokkos team with vector length 1 keeps its rank in
+  // threadIdx.y, so threadIdx.x is not the lane
+  unsigned lane;
+  asm("mov.u32 %0, %%laneid;" : "=r"(lane));
+  return 0xfu << (lane & 0x1c);
+}
+
+template<int CTRL>
+__device__ __forceinline__ double team3b_dpp(const double v)
+{
+  static_assert((CTRL == 0xB1) || (CTRL == 0x4E), "team3b_dpp: quad xor 1 or 2 only");
+  return __shfl_xor_sync(team3b_quad_mask(), v, (CTRL == 0xB1) ? 1 : 2);
+}
+
+template<int CTRL>
+__device__ __forceinline__ float team3b_dpp(const float v)
+{
+  static_assert((CTRL == 0xB1) || (CTRL == 0x4E), "team3b_dpp: quad xor 1 or 2 only");
+  return __shfl_xor_sync(team3b_quad_mask(), v, (CTRL == 0xB1) ? 1 : 2);
+}
+
+__device__ __forceinline__ double team3b_bperm(const int src, const double v)
+{
+  return __shfl_sync(team3b_quad_mask(), v, (src >> 2) & 31);
+}
+
+__device__ __forceinline__ float team3b_bperm(const int src, const float v)
+{
+  return __shfl_sync(team3b_quad_mask(), v, (src >> 2) & 31);
+}
+
+__device__ __forceinline__ int team3b_bperm(const int src, const int v)
+{
+  return __shfl_sync(team3b_quad_mask(), v, (src >> 2) & 31);
+}
+#endif
+
+#if defined(LMP_CHIMES_S2)
+// One k of a stage-2 batch (see the team 3-body kernel), for a 4-lane group
+// whose lane r holds rows r and r+4 of G/Gd.  The group takes the k slot and
+// the jk Chebyshev axis from its lane kk (src = that lane's ds_bpermute
+// address), rebuilds the jk arrays from the axis, and each lane contracts its
+// rows with them and its own ik elements; the quad sums of the four terms
+// (DPP) land in lane kk's poly/dpoly_dx.  The arrays are passed by reference
+// so they stay in registers.
 template<int ORDER, class FF>
 __device__ __forceinline__ void team3b_s2_step(const FF &ff, const typename FF::ChebyAxis &ax,
                                                const int kk, const int src, const int r,
@@ -4513,7 +4561,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     return m;
   };
 
-#if defined(LMP_CHIMES_AMD_WAVE64)
+#if defined(LMP_CHIMES_S2)
   // Stage 2 (below) deals the non-empty segments out largest first, by a
   // counting sort over 32 buckets of segment length.  The bucket counts are
   // taken here, with the prefix: cleared before its barrier, counted after.
@@ -4570,7 +4618,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
       const int c = s_pre[L];
       s_pre[L] = base;
       base += c;
-#if defined(LMP_CHIMES_AMD_WAVE64)
+#if defined(LMP_CHIMES_S2)
       if (S2 && (c > 0)) Kokkos::atomic_add(&s_hist[bucket(c)], 1);
 #endif
     }
@@ -4711,7 +4759,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     return ax;
   };
 
-#if defined(LMP_CHIMES_AMD_WAVE64)
+#if defined(LMP_CHIMES_S2)
   if constexpr (ORDER <= 7) {
     constexpr bool mono = MONO;
 
@@ -4748,6 +4796,7 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     const int L1 = (L0 + per < nL) ? L0 + per : nL;
 
     // bucket starts: an exclusive scan of the 32 counts by wave 0
+#if defined(LMP_CHIMES_AMD_WAVE64)
     if (rank < 64) {
       const int c = (rank < 32) ? s_hist[rank] : 0;
       int xs = c;
@@ -4755,6 +4804,15 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
         const int y = __shfl_up(xs, d, 64);
         if (rank >= d) xs += y;
       }
+#else
+    if (rank < 32) {
+      const int c = s_hist[rank];
+      int xs = c;
+      for (int d = 1; d < 32; d <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, xs, d);
+        if (rank >= d) xs += y;
+      }
+#endif
       if (rank < 32) s_cur[rank] = xs - c;
       if (rank == 31) s_hist[0] = xs;
     }
@@ -4829,7 +4887,11 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
 #pragma unroll 1
           for (int kk = 0; kk < nk; kk++) {
             const int src = gbase + (kk << 2);
+#if defined(LMP_CHIMES_AMD_WAVE64)
             const int sbk = __builtin_amdgcn_ds_bpermute(src, sb);
+#else
+            const int sbk = team3b_bperm(src, sb);
+#endif
             team3b_s2_step<ORDER>(chimes_calculatorKK, load_axis(sbk), kk, src, r, axjk,
                                   G0, Gd0, G1, Gd1, poly, dpoly_dx);
           }
@@ -5274,6 +5336,8 @@ void PairCHIMESKokkos<DeviceType>::team3b_launch_order(EV_FLOAT &ev_out)
     // kernels: as one, every kernel would carry both evaluators, and the
     // larger body can exceed what the compiler inlines into the Kokkos launch
     // wrapper (it then becomes a called function with half the VGPRs).
+    // The monomial kernel only on AMD GPUs: on an H100 it was slower than the
+    // Chebyshev stage 2 (TATB, 1.340 vs 1.318 s), so CUDA keeps Chebyshev.
 #if defined(LMP_CHIMES_AMD_WAVE64_ARCH)
     if ((ORDER <= 7) && t3_mono)
       team3b_launch_kernel<NEIGHFLAG,EVFLAG,ORDER,(ORDER <= 7)>(ev_out, tsize, shmem);
