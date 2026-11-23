@@ -395,8 +395,16 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
   using CF = chimesFFKokkos<DeviceType>;
   constexpr int NB = CF::T4_NB;
   constexpr int NBKT = CF::T4_NBUCKET;
-  constexpr int ES = (TIER == 0) ? T4_EDBL : T4_ESTR;    // entry stride
-  constexpr int FS = (TIER == 0) ? T4_EDBL : 1;          // accumulator stride
+  // Tier 0 keeps the accumulator in the entry on AMD GPUs (see T4_ESTR); with
+  // CUDA, where tier 0 takes nearly every owner (see T4_SMEM), it uses the
+  // 72-byte stride of the other tiers.
+#if defined(KOKKOS_ENABLE_CUDA)
+  constexpr bool AIN = false;
+#else
+  constexpr bool AIN = (TIER == 0);
+#endif
+  constexpr int ES = AIN ? T4_EDBL : T4_ESTR;    // entry stride
+  constexpr int FS = AIN ? T4_EDBL : 1;          // accumulator stride
   constexpr int EO_FC = 2 * NB;       // fc, fcd
   constexpr int EO_R = 2 * NB + 2;    // 1/r
   static_assert(EO_R + 1 == T4_ESTR, "team 4-body entry layout");
@@ -415,7 +423,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_owner(const t4_member_type &team, EV_F
   KK_FLOAT *const ent = (TIER == 2) ? (d_t4_gent.data() + (size_t) team.league_rank() * T4_GCAP * T4_EDBL)
                                     : (KK_FLOAT *) (shm + lay.ent);
   // the force scalar accumulator of entry e is fsa[e * FS]
-  KK_FLOAT *const fsa = ent + ((TIER == 0) ? T4_ESTR : ecap * T4_ESTR);
+  KK_FLOAT *const fsa = ent + (AIN ? T4_ESTR : ecap * T4_ESTR);
   KK_FLOAT *const sx = (KK_FLOAT *) (shm + lay.sx);
   KK_FLOAT *const sr2 = (KK_FLOAT *) (shm + lay.sr2);
   uint64_t *const adjb = (uint64_t *) (shm + lay.adjb);
