@@ -44,7 +44,13 @@ constexpr double CHIMES_MONO_MAX_GROWTH_SP = 32.0;
 // The coefficients of get_fcut's Tersoff ramp series, a[k] and b[k] interleaved
 // (the same values), for team4b_fcut, which reads them from this table one pair
 // per step of a rolled loop instead of holding all twenty in registers.
+// The loop indexes the table at run time, so device code reads it from memory:
+// CUDA needs it in constant memory, since a constexpr array lives on the host.
+#if defined(KOKKOS_ENABLE_CUDA) && defined(__CUDACC__)
+__constant__ constexpr KK_FLOAT CHIMES_FCUT_AB[20] = {
+#else
 constexpr KK_FLOAT CHIMES_FCUT_AB[20] = {
+#endif
   3.14159265359000006157e+00,  3.14159265359000006157e+00,
   -5.16771278005099077291e+00, -1.55031383401529723187e+01,
   2.55016403987818485177e+00,  1.27508201993909242589e+01,

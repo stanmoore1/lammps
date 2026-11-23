@@ -389,6 +389,9 @@ class PairCHIMESKokkos : public PairCHIMES
   void team3b_launch_kernel(EV_FLOAT &ev, int tsize, size_t shmem);
   template<int NEIGHFLAG, int EVFLAG> void team3b_finish(EV_FLOAT &ev);
   template<class Policy> void chimes_for(const char *name, const Policy &policy);   // see .cpp
+  // Public because it launches a KOKKOS_LAMBDA: CUDA does not allow an extended
+  // __host__ __device__ lambda inside a private or protected member function.
+  void order_keys();
 
   // Team scratch layout, shared by the host (sizing) and the kernel (carving).
   // Byte offsets, each array 16-byte aligned.
@@ -529,7 +532,6 @@ class PairCHIMESKokkos : public PairCHIMES
   typename AT::t_tagint_1d d_okey;
   int okey_mode = 1;            // CHIMES_OKEY: 0 = order atoms by their raw IDs
   int okey_valid = 0, okey_built = 0;
-  void order_keys();
 
   // Cluster selection (see check_cluster_rules()).  okey_ok: the model's
   // energies do not depend on the order of a cluster's atoms, so the ownership
