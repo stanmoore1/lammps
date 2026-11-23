@@ -83,6 +83,15 @@ static constexpr int T4_TEAMS0 = (sizeof(KK_FLOAT) == 4) ? 4 : 3;
 static constexpr int T4_UMAX0 = 2;
 static constexpr int T4_TEAMS0 = 2;
 #endif
+// Shared memory the tiers' budgets are shares of: an AMD CU's 64 KiB of LDS.
+// An H100 SM has 228 KiB; with twice the AMD budget, tier 0 holds every owner
+// of TATB at two teams per SM and tier 1, at one team per SM, is not needed
+// (larger budgets measured no faster).
+#if defined(KOKKOS_ENABLE_CUDA)
+static constexpr int T4_SMEM = 131072;
+#else
+static constexpr int T4_SMEM = 65536;
+#endif
 // Doubles per entry: (T,T') x 3, fc, fcd, 1/r, and the entry's force scalar
 // accumulator A.  Tiers other than 0 keep the accumulators in an array of
 // their own after the table: at a 72-byte stride the entries of 16 lanes
@@ -1484,21 +1493,22 @@ void PairCHIMESKokkos<DeviceType>::team4b_select()
 
     // Entries per tier: the most that fit the shared memory a team may use
     // (tier 0 a share that leaves room for teams0 teams per CU, tier 1 the
-    // whole 64 KiB), less the 16 bytes of alignment slack this kernel requests
+    // whole T4_SMEM), less the 16 bytes of alignment slack this kernel requests
     // and what Kokkos reserves (8 * (team size + 2) bytes).  Shared memory is
     // allocated in 512-byte granules.
     const int nt = chimes_calculatorKK.natmtyps;
     // At four teams per CU the share is one granule less than a quarter: the
     // allocation is a few bytes over the layout total and would round up.
-    const int share0 = (T4_TEAMS0 >= 4) ? (65536 / T4_TEAMS0) - 512 : (65536 / T4_TEAMS0);
-    const int budget[2] = {share0 & ~511, 65536};
+    const int smem = MIN(T4_SMEM, (int) Kokkos::TeamPolicy<DeviceType>::scratch_size_max(0));
+    const int share0 = (T4_TEAMS0 >= 4) ? (smem / T4_TEAMS0) - 512 : (smem / T4_TEAMS0);
+    const int budget[2] = {share0 & ~511, smem};
     int ecap2 = 0;                              // tier 0 at two teams per CU
     for (int t = 0; t < 2; t++) {
       const PairCHIMEST4Layout base = pair_chimes_t4_layout(0, t4_qcap, t4_tsize[t], nt, CF::T4_NBUCKET);
       const int reserve = 16 + 8 * (t4_tsize[t] + 2);
       const int avail = budget[t] - base.total - reserve;
       t4_ecap[t] = MAX(avail / (T4_EDBL * (int) sizeof(KK_FLOAT)), 2 * T4_SCAP);
-      if (t == 0) ecap2 = MAX((32768 - base.total - reserve) / (T4_EDBL * (int) sizeof(KK_FLOAT)), 2 * T4_SCAP);
+      if (t == 0) ecap2 = MAX((smem / 2 - base.total - reserve) / (T4_EDBL * (int) sizeof(KK_FLOAT)), 2 * T4_SCAP);
     }
     // The middle tier: two teams per CU.  It takes the owners tier 0 hands on
     // that fit its layout, depending on the owner count (see team4b_compute);
@@ -1506,7 +1516,7 @@ void PairCHIMESKokkos<DeviceType>::team4b_select()
     {
       const PairCHIMEST4Layout base = pair_chimes_t4_layout(0, t4_qcap, t4_tsize[3], nt, CF::T4_NBUCKET);
       const int reserve = 16 + 8 * (t4_tsize[3] + 2);
-      t4_ecap[3] = MAX((32768 - base.total - reserve) / (T4_EDBL * (int) sizeof(KK_FLOAT)), 2 * T4_SCAP);
+      t4_ecap[3] = MAX((smem / 2 - base.total - reserve) / (T4_EDBL * (int) sizeof(KK_FLOAT)), 2 * T4_SCAP);
     }
     if (t4_ecap[3] <= t4_ecap[0]) t4_ecap[3] = 0;
     t4_nsdirect = T4_SCAP;
