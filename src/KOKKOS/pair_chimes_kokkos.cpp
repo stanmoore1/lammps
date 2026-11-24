@@ -4150,6 +4150,17 @@ void PairCHIMESKokkos<DeviceType>::operator() (TagPairCHIMESTeam3B<NEIGHFLAG,EVF
     }
     if ((rank & 63) == 63)
       for (int n = 0; n < N; n++) Kokkos::atomic_add(&dst[n], static_cast<KK_FLOAT>(sw[n]));
+#elif defined(KOKKOS_ENABLE_CUDA) && defined(__CUDA_ARCH__)
+    // the same per warp: a butterfly of shuffles, then one shared atomic per
+    // warp (the whole warp is here: every thread of the team calls this)
+    (void) dpp;
+    KK_ACC_FLOAT sw[N];
+    for (int n = 0; n < N; n++) sw[n] = static_cast<KK_ACC_FLOAT>(v[n]);
+#pragma unroll 1
+    for (int d = 16; d >= 1; d >>= 1)
+      for (int n = 0; n < N; n++) sw[n] += __shfl_xor_sync(0xffffffffu, sw[n], d);
+    if ((rank & 31) == 31)
+      for (int n = 0; n < N; n++) Kokkos::atomic_add(&dst[n], static_cast<KK_FLOAT>(sw[n]));
 #else
     (void) dpp;
     for (int n = 0; n < N; n++) Kokkos::atomic_add(&dst[n], v[n]);
