@@ -184,6 +184,8 @@ action fix_addforce_kokkos.cpp
 action fix_addforce_kokkos.h
 action fix_addtorque_group_kokkos.cpp fix_addtorque_group.cpp
 action fix_addtorque_group_kokkos.h fix_addtorque_group.h
+action fix_append_atoms_kokkos.cpp fix_append_atoms.cpp
+action fix_append_atoms_kokkos.h fix_append_atoms.h
 action fix_aveforce_kokkos.cpp
 action fix_aveforce_kokkos.h
 action fix_addtorque_atom_kokkos.cpp fix_addtorque_atom.cpp

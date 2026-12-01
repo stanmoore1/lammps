@@ -273,8 +273,11 @@ neighbor lists silently wrong).  `bond special` is not portable (needs a device
 - Meta-styles over other styles' host pointers (a `/kk` would be a fake port):
   `compute reduce`, `reduce/region`, `slice`, `global/atom`, `fix pair`, `fix ave/atom`.
   They fall out of Tier 0 item 4.
-- Atom count or topology changes: `fix deposit`, `evaporate`, `pour`, `append/atoms`,
-  all of MC; `fix tfmc`.
+- Atom count or topology changes: `fix deposit`, `evaporate`, `pour`,
+  all of MC; `fix tfmc`.  Exception when such a fix also has per-atom work on every
+  step: `fix append/atoms/kk` runs its per-step freeze/thermostat kernel on the device
+  and adds atoms on the host (`atomKK->sync(Host, ALL_MASK)` / `modified(Host,
+  ALL_MASK)` around the base-class code) only on the rare append events.
 - Inherently serial: `fix thermal/conductivity`, `fix viscosity`, `compute
   born/matrix`, `stress/mop`, `fabric` (host `pair->single()`), `fix numdiff`,
   `numdiff/virial`, `fix gle`.  `fix move`, `fix deform/pressure` (host scalar work);

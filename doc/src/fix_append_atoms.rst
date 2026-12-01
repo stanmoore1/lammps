@@ -1,7 +1,10 @@
 .. index:: fix append/atoms
+.. index:: fix append/atoms/kk
 
 fix append/atoms command
 ========================
+
+Accelerator Variants: *append/atoms/kk*
 
 Syntax
 """"""
@@ -115,15 +118,17 @@ compute :doc:`chunk/atom <compute_chunk_atom>` style *bin/1d z*).
 Columns 1 and 2 of this array are the bin coordinate and the number of
 atoms, so *col* must be 3 or larger, e.g. the z velocity or the kinetic
 energy of the atoms.  The quantity must be large behind the wave and
-small ahead of it.  Bins without atoms are ignored.  The averages of the
-quantity over the bins in a distance *size* from the low and the high
-end of the profile (ignoring the first and the last bin) give its values
-behind and ahead of the wave.  The front is the bin closest to zhi where
-the quantity exceeds 10% of the step between them, or the midpoint
-between that bin and the bin farthest from zlo where it exceeds 60% of
-the step, if they are closer than *lead*/2.  So the front must be more
-than twice *size* away from zhi to be found: choose *lead* larger than
-twice *size*.  *freq* must be a multiple of the output frequency
+small ahead of it.  Bins without atoms are ignored, and so are the first
+and the last bin.  The value behind the wave is the maximum of the
+profile, the value ahead of it is the average over the bins in a
+distance *size* below the last *size* of the profile.  The wave enters
+at zlo: the front is the last bin of the contiguous range of bins,
+starting next to zlo, where the quantity exceeds the value ahead of the
+wave by more than 10% of the step between the two values, so that
+fluctuations ahead of the wave are not taken for the front.  Choose
+*lead* larger than twice *size*, so that atoms are added before the
+front reaches the bins that give the value ahead of the wave.
+*freq* must be a multiple of the output frequency
 :math:`N_{freq}` of the fix ave/chunk.
 
 .. versionchanged:: TBD
@@ -146,6 +151,15 @@ for units = real or metal.
 A *lattice* value means the distance units are in lattice spacings.
 The :doc:`lattice <lattice>` command must have been previously used to
 define the lattice spacings.
+
+----------
+
+.. include:: accel_styles.rst
+
+In the KOKKOS version, the freezing of the top layer and the thermostat
+run on the device, while the atoms are added on the host, which needs a
+transfer of the per-atom data to and from the device for each append
+event.
 
 ----------
 
