@@ -777,6 +777,7 @@ action region_plane_kokkos.cpp
 action region_plane_kokkos.h
 action region_prism_kokkos.cpp
 action region_prism_kokkos.h
+action region_math_kokkos.h
 action region_remap_kokkos.h
 action region_sphere_kokkos.cpp
 action region_sphere_kokkos.h

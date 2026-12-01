@@ -248,6 +248,10 @@ visualized using the *region* keyword of *dump image*.
 
 .. include:: accel_styles.rst
 
+The *wall/region/kk* style requires a region style with KOKKOS support:
+*block/kk*, *cone/kk*, *cylinder/kk*, *ellipsoid/kk*, *plane/kk*,
+*prism/kk*, or *sphere/kk* (see the :doc:`region <region>` command).
+
 ----------
 
 Restrictions

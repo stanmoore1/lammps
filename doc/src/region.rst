@@ -426,9 +426,10 @@ sub-regions can be defined with the *open* keyword.
 
 .. note::
 
-  Currently, only *block* and *sphere* style regions are supported by KOKKOS.  The
-  code using the region (such as a fix or compute) must also be
-  supported by KOKKOS or no acceleration will occur.
+  The *block*, *cone*, *cylinder*, *ellipsoid*, *plane*, *prism*, and
+  *sphere* styles are supported by KOKKOS; the *intersect* and *union*
+  styles are not.  The code using the region (such as a fix or compute)
+  must also be supported by KOKKOS or no acceleration will occur.
 
 ----------
 

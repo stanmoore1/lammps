@@ -228,6 +228,24 @@ endif()
 # End of FFT Testing Infrastructure
 # =============================================================================
 
+# device surface contacts of the KOKKOS region styles vs. the host contacts
+if(PKG_KOKKOS)
+  add_executable(test_region_surface_kokkos test_region_surface_kokkos.cpp)
+  target_link_libraries(test_region_surface_kokkos PRIVATE lammps GTest::GMockMain
+                        $<COMPILE_ONLY:Kokkos::kokkos>)
+  if(Kokkos_ENABLE_CUDA)
+    target_link_libraries(test_region_surface_kokkos PRIVATE CUDA::cudart)
+  endif()
+  if(Kokkos_ENABLE_OPENMP)
+    target_link_libraries(test_region_surface_kokkos PRIVATE OpenMP::OpenMP_CXX)
+  endif()
+  target_include_directories(test_region_surface_kokkos PRIVATE ${LAMMPS_SOURCE_DIR})
+  add_test(NAME RegionSurfaceKokkos COMMAND test_region_surface_kokkos)
+  set_tests_properties(RegionSurfaceKokkos PROPERTIES
+    LABELS "kokkos;utils"
+    ENVIRONMENT "OMP_PROC_BIND=false")
+endif()
+
 # Extra math tests for superellipsoids
 if(PKG_ASPHERE)
   add_executable(test_math_extra_superellipsoids test_math_extra_superellipsoids.cpp)
