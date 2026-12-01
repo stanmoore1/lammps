@@ -34,6 +34,12 @@ class ComputeCNAAtom : public Compute {
   double memory_usage() override;
 
  protected:
+  static constexpr int MAXNEAR = 16;
+  static constexpr int MAXCOMMON = 8;
+
+  enum { UNKNOWN, FCC, HCP, BCC, ICOS, OTHER };
+  enum { NCOMMON, NBOND, MAXBOND, MINBOND };
+
   int nmax;
   double cutsq;
   class NeighList *list;

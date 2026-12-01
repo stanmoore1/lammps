@@ -1,10 +1,11 @@
 .. index:: compute ackland/atom
+.. index:: compute ackland/atom/kk
 .. index:: compute ackland/atom/omp
 
 compute ackland/atom command
 ============================
 
-Accelerator Variants: *ackland/atom/omp*
+Accelerator Variants: *ackland/atom/kk*, *ackland/atom/omp*
 
 Syntax
 """"""

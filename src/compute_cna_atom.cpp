@@ -32,12 +32,6 @@
 
 using namespace LAMMPS_NS;
 
-static constexpr int MAXNEAR = 16;
-static constexpr int MAXCOMMON = 8;
-
-enum { UNKNOWN, FCC, HCP, BCC, ICOS, OTHER };
-enum { NCOMMON, NBOND, MAXBOND, MINBOND };
-
 /* ---------------------------------------------------------------------- */
 
 ComputeCNAAtom::ComputeCNAAtom(LAMMPS *lmp, int narg, char **arg) :
@@ -59,6 +53,8 @@ ComputeCNAAtom::ComputeCNAAtom(LAMMPS *lmp, int narg, char **arg) :
 
 ComputeCNAAtom::~ComputeCNAAtom()
 {
+  if (copymode) return;
+
   memory->destroy(nearest);
   memory->destroy(nnearest);
   memory->destroy(pattern);

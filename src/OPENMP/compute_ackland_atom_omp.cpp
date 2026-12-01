@@ -25,10 +25,6 @@
 
 using namespace LAMMPS_NS;
 
-// this mirrors the file-static enum in compute_ackland_atom.cpp
-
-enum { UNKNOWN, BCC, FCC, HCP, ICO };
-
 /* ---------------------------------------------------------------------- */
 
 ComputeAcklandAtomOMP::ComputeAcklandAtomOMP(LAMMPS *lmp, int narg, char **arg) :

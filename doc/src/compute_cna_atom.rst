@@ -1,10 +1,11 @@
 .. index:: compute cna/atom
+.. index:: compute cna/atom/kk
 .. index:: compute cna/atom/omp
 
 compute cna/atom command
 ========================
 
-Accelerator Variants: *cna/atom/omp*
+Accelerator Variants: *cna/atom/kk*, *cna/atom/omp*
 
 Syntax
 """"""

@@ -11,7 +11,7 @@ OPT.
 .. table_from_list::
    :columns: 4
 
-   * :doc:`ackland/atom (o) <compute_ackland_atom>`
+   * :doc:`ackland/atom (ko) <compute_ackland_atom>`
    * :doc:`adf <compute_adf>`
    * :doc:`aggregate/atom <compute_cluster_atom>`
    * :doc:`angle <compute_angle>`
@@ -28,7 +28,7 @@ OPT.
    * :doc:`chunk/atom <compute_chunk_atom>`
    * :doc:`chunk/spread/atom <compute_chunk_spread_atom>`
    * :doc:`cluster/atom <compute_cluster_atom>`
-   * :doc:`cna/atom (o) <compute_cna_atom>`
+   * :doc:`cna/atom (ko) <compute_cna_atom>`
    * :doc:`cnp/atom (o) <compute_cnp_atom>`
    * :doc:`com (k) <compute_com>`
    * :doc:`com/chunk <compute_com_chunk>`

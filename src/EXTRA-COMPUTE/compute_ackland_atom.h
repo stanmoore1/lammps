@@ -34,6 +34,8 @@ class ComputeAcklandAtom : public Compute {
   double memory_usage() override;
 
  protected:
+  enum { UNKNOWN, BCC, FCC, HCP, ICO };
+
   int nmax, maxneigh, legacy;
   double *distsq;
   int *nearest, *nearest_n0, *nearest_n1;

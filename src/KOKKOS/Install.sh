@@ -93,6 +93,8 @@ action comm_kokkos.cpp
 action comm_kokkos.h
 action comm_tiled_kokkos.cpp
 action comm_tiled_kokkos.h
+action compute_ackland_atom_kokkos.cpp compute_ackland_atom.cpp
+action compute_ackland_atom_kokkos.h compute_ackland_atom.h
 action compute_ave_sphere_atom_kokkos.cpp compute_ave_sphere_atom.cpp
 action compute_ave_sphere_atom_kokkos.h compute_ave_sphere_atom.h
 action compute_coord_atom_kokkos.cpp
@@ -101,6 +103,8 @@ action compute_entropy_atom_kokkos.cpp compute_entropy_atom.cpp
 action compute_entropy_atom_kokkos.h compute_entropy_atom.h
 action compute_centro_atom_kokkos.cpp
 action compute_centro_atom_kokkos.h
+action compute_cna_atom_kokkos.cpp
+action compute_cna_atom_kokkos.h
 action compute_com_kokkos.cpp
 action compute_com_kokkos.h
 action compute_gyration_kokkos.cpp

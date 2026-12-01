@@ -23,14 +23,6 @@
 
 using namespace LAMMPS_NS;
 
-// these mirror the file-static constants in compute_cna_atom.cpp
-
-static constexpr int MAXNEAR = 16;
-static constexpr int MAXCOMMON = 8;
-
-enum { UNKNOWN, FCC, HCP, BCC, ICOS, OTHER };
-enum { NCOMMON, NBOND, MAXBOND, MINBOND };
-
 /* ---------------------------------------------------------------------- */
 
 ComputeCNAAtomOMP::ComputeCNAAtomOMP(LAMMPS *lmp, int narg, char **arg) :
