@@ -462,6 +462,7 @@ void Region::options(int narg, char **arg)
    t <= 0, C is closest to A
    t >= 1, C is closest to B
    else closest point is between A and B
+   if A and B coincide, A is the closest point
 ------------------------------------------------------------------------- */
 
 void Region::point_on_line_segment(double *a, double *b, double *c, double *d)
@@ -470,7 +471,11 @@ void Region::point_on_line_segment(double *a, double *b, double *c, double *d)
 
   MathExtra::sub3(b, a, ba);
   MathExtra::sub3(c, a, ca);
-  double t = MathExtra::dot3(ca, ba) / MathExtra::dot3(ba, ba);
+
+  // a segment of zero length (e.g. the tip of a cone) is a point: avoid 0/0
+
+  const double lensq = MathExtra::dot3(ba, ba);
+  const double t = (lensq > 0.0) ? MathExtra::dot3(ca, ba) / lensq : 0.0;
   if (t <= 0.0) {
     d[0] = a[0];
     d[1] = a[1];

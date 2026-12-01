@@ -349,7 +349,11 @@ class RegBlockKokkos : public RegBlock, public KokkosBase  {
 
     sub3(b, a, ba);
     sub3(c, a, ca);
-    double t = dot3(ca, ba) / dot3(ba, ba);
+
+    // a segment of zero length (e.g. the tip of a cone) is a point: avoid 0/0
+
+    const double lensq = dot3(ba, ba);
+    const double t = (lensq > 0.0) ? dot3(ca, ba) / lensq : 0.0;
     if (t <= 0.0) {
       d[0] = a[0];
       d[1] = a[1];

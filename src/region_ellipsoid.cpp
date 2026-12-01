@@ -238,7 +238,8 @@ int RegEllipsoid::surface_interior(double *x, double cutoff)
       contact[0].delx = x[0] - (copysign(x0[0], x[0] - xc) + xc);
       contact[0].dely = x[1] - (copysign(x0[1], x[1] - yc) + yc);
       contact[0].delz = x[2] - (copysign(x0[2], x[2] - zc) + zc);
-      //      contact[0].radius = -radius;
+      // the curvature of the ellipsoid is not computed: report a flat wall
+      contact[0].radius = 0.0;
       contact[0].iwall = 0;
       contact[0].varflag = 1;
       return 1;
@@ -270,7 +271,8 @@ int RegEllipsoid::surface_interior(double *x, double cutoff)
         contact[0].dely = x[1] - (copysign(x0, x[1] - yc) + yc);
       }
       contact[0].delz = 0;
-      //     contact[0].radius = -radius;
+      // the curvature of the ellipsoid is not computed: report a flat wall
+      contact[0].radius = 0.0;
       contact[0].iwall = 0;
       contact[0].varflag = 1;
       return 1;
@@ -329,7 +331,8 @@ int RegEllipsoid::surface_exterior(double *x, double cutoff)
       contact[0].delx = x[0] - (copysign(x0[0], x[0] - xc) + xc);
       contact[0].dely = x[1] - (copysign(x0[1], x[1] - yc) + yc);
       contact[0].delz = x[2] - (copysign(x0[2], x[2] - zc) + zc);
-      //      contact[0].radius = radius;
+      // the curvature of the ellipsoid is not computed: report a flat wall
+      contact[0].radius = 0.0;
       contact[0].iwall = 0;
       contact[0].varflag = 1;
       return 1;
@@ -361,7 +364,8 @@ int RegEllipsoid::surface_exterior(double *x, double cutoff)
         contact[0].dely = x[1] - (copysign(x0, x[1] - yc) + yc);
       }
       contact[0].delz = 0;
-      //    contact[0].radius = radius;
+      // the curvature of the ellipsoid is not computed: report a flat wall
+      contact[0].radius = 0.0;
       contact[0].iwall = 0;
       contact[0].varflag = 1;
       return 1;
