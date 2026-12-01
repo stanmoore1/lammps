@@ -28,8 +28,13 @@ class FixWallPiston : public Fix {
   FixWallPiston(class LAMMPS *, int, char **);
   ~FixWallPiston() override;
   int setmask() override;
+  void init() override;
   void post_integrate() override;
   void initial_integrate(int) override;
+  void post_force(int) override;
+  double compute_vector(int) override;
+  void write_restart(FILE *) override;
+  void restart(char *) override;
 
  protected:
   int xloflag, xhiflag, yloflag, yhiflag, zloflag, zhiflag;
@@ -41,6 +46,19 @@ class FixWallPiston : public Fix {
   double t_target, t_period, t_extent;
   class RanMars *randomt;
   double *gfactor1, *gfactor2;
+
+  // piston trajectory from equal-style variables (profile keyword)
+
+  int profileflag, posvar, velvar;
+  char *posstr, *velstr;
+
+  // current position and velocity of the piston face, and the z momentum
+  // transferred to the reflected atoms in the current step
+
+  double zwall, vwall, pzwall;
+
+  double wall_state(double, double &);
+  double piston_pressure();
 };
 
 }    // namespace LAMMPS_NS

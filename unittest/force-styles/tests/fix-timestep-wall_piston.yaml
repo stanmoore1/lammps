@@ -1,7 +1,7 @@
 ---
-lammps_version: 2 Sep 2026
+lammps_version: 13 Nov 2026
 tags: no_respa kokkos
-date_generated: Fri Sep  4 16:06:08 2026
+date_generated: Tue Dec  1 01:07:03 2026
 epsilon: 5e-13
 skip_tests:
 prerequisites: |
@@ -15,6 +15,8 @@ post_commands: |
 input_file: in.fourmol
 input_coeffs: coeffs.fourmol
 natoms: 29
+global_vector: |-
+  3 -4.3300000000000001e+00  1.0000000000000000e-02  0.0000000000000000e+00
 run_pos: |2
     1 -2.7045559775384231e-01  2.4912159905679703e+00 -1.6695851791541580e-01
     2  3.1004029573899528e-01  2.9612354631094391e+00 -8.5466363037021453e-01

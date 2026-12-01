@@ -20,14 +20,12 @@
 #include "domain.h"
 #include "error.h"
 #include "force.h"
-#include "math_const.h"
 #include "random_mars.h"
 #include "update.h"
 
 #include <cmath>
 
 using namespace LAMMPS_NS;
-using MathConst::MY_2PI;
 
 /* ---------------------------------------------------------------------- */
 
@@ -78,6 +76,11 @@ void FixWallPistonKokkos<DeviceType>::init()
   if (!zloflag)
     error->all(FLERR,"Fix wall/piston/kk is only implemented for the zlo wall");
 
+  if (atom->mass) {
+    atomKK->k_mass.modify_host();
+    atomKK->k_mass.template sync<DeviceType>();
+  }
+
   if (tempflag) {
     const int ntypes = atom->ntypes;
     k_gfactor1 = DAT::tdual_kkfloat_1d("wall/piston:gfactor1",ntypes+1);
@@ -94,51 +97,9 @@ void FixWallPistonKokkos<DeviceType>::post_integrate()
 {
   // all of the piston trajectory is scalar host work
 
-  double zlo = z0;
-
   const double t = (update->ntimestep - update->beginstep) * update->dt;
-  const double tott = (update->endstep - update->beginstep) * update->dt;
-  const double tt = t * t;
-  const double ttt = tt * t;
-  const double tttt = tt * tt;
-  const double t0p5 = sqrt(t/tott);
-  const double t1p5 = t0p5*t0p5*t0p5;
-  const double t2p5 = t1p5*t0p5*t0p5;
-
-  if (rampflag) {
-    paccelx = maxvx / tott;
-    paccely = maxvy / tott;
-    paccelz = maxvz / tott;
-    zlo = z0 + 0.5 * paccelz * tt; vz = paccelz * t;
-  } else if (rampNL1flag) {
-    paccelz = maxvz / tott;
-    angfreq = MY_2PI / (0.5 * tott);
-    zlo = z0 + paccelz * (0.5*tt + 1.0/(angfreq*angfreq) -
-                          1.0/(angfreq*angfreq)*cos(angfreq*t));
-    vz = paccelz * (t + 1.0/angfreq*sin(angfreq*t));
-  } else if (rampNL2flag) {
-    paccelz = maxvz / tott;
-    angfreq = 3.0*MY_2PI / tott;
-    zlo = z0 + paccelz * (0.5*tt + 4.0/(3.0*angfreq*angfreq)*
-                          (1.0-cos(angfreq*t)) +
-                          1.0/(6.0*angfreq*angfreq)*(1.0-cos(2.0*angfreq*t)));
-    vz = paccelz * (t + 4.0/(3.0*angfreq)*sin(angfreq*t) +
-                    1.0/(3.0*angfreq)*sin(2.0*angfreq*t));
-  } else if (rampNL3flag) {
-    paccelz = maxvz / tott;
-    zlo = z0 + paccelz*tott*tott/2.5 * t2p5;
-    vz = paccelz * tott * t1p5;
-  } else if (rampNL4flag) {
-    paccelz = maxvz / tott;
-    zlo = z0 + paccelz/tott/3.0 * ttt;
-    vz = paccelz / tott * tt;
-  } else if (rampNL5flag) {
-    paccelz = maxvz / tott;
-    zlo = z0 + paccelz/tott/tott/4.0 * tttt;
-    vz = paccelz / tott / tott * ttt;
-  } else {
-    zlo = z0 + vz * t;
-  }
+  zwall = wall_state(t, vwall);
+  const double zlo = zwall;
 
   if ((update->ntimestep % 1000 == 0) && (comm->me == 0))
     utils::logmesg(lmp,"SHOCK: step {} t {} zpos {} vz {} az {} zlo {}\n",
@@ -148,8 +109,8 @@ void FixWallPistonKokkos<DeviceType>::post_integrate()
 
   d_x = atomKK->k_x.view<DeviceType>();
   d_v = atomKK->k_v.view<DeviceType>();
-  d_f = atomKK->k_f.view<DeviceType>();
   d_rmass = atomKK->k_rmass.view<DeviceType>();
+  d_mass = atomKK->k_mass.view<DeviceType>();
   d_type = atomKK->k_type.view<DeviceType>();
   d_mask = atomKK->k_mask.view<DeviceType>();
 
@@ -160,49 +121,75 @@ void FixWallPistonKokkos<DeviceType>::post_integrate()
     l_boxlo[k] = static_cast<KK_FLOAT>(domain->boxlo[k]);
     l_boxhi[k] = static_cast<KK_FLOAT>(domain->boxhi[k]);
   }
+  rmassflag = atom->rmass ? 1 : 0;
+
+  const int nlocal = atom->nlocal;
+
+  // reflect atoms behind the piston face; the reduction is the z momentum
+  // transferred to the reflected atoms
+
+  pzwall = 0.0;
+  copymode = 1;
+  if (roughflag)
+    Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType,TagFixWallPistonReflect<1>>(0,nlocal),
+                            *this,pzwall);
+  else
+    Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType,TagFixWallPistonReflect<0>>(0,nlocal),
+                            *this,pzwall);
+  copymode = 0;
+
+  atomKK->modified(execution_space,X_MASK | V_MASK);
+}
+
+/* ----------------------------------------------------------------------
+   Langevin thermostat for the region just ahead of the piston, in the
+   reference frame of the piston.  applied in post_force(), since forces
+   added in post_integrate() are cleared before the forces are computed.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+void FixWallPistonKokkos<DeviceType>::post_force(int /*vflag*/)
+{
+  atomKK->sync(execution_space,datamask_read);
+
+  d_x = atomKK->k_x.view<DeviceType>();
+  d_v = atomKK->k_v.view<DeviceType>();
+  d_f = atomKK->k_f.view<DeviceType>();
+  d_rmass = atomKK->k_rmass.view<DeviceType>();
+  d_type = atomKK->k_type.view<DeviceType>();
+
+  l_vz = static_cast<KK_FLOAT>(vz);
+  l_tsqrt = static_cast<KK_FLOAT>(sqrt(t_target));
+  l_zcut = static_cast<KK_FLOAT>(domain->boxlo[2] + t_extent);
+
+  if (atom->mass) {
+    for (int i = 1; i <= atom->ntypes; i++) {
+      gfactor1[i] = -atom->mass[i] / t_period / force->ftm2v;
+      gfactor2[i] = sqrt(atom->mass[i]) *
+        sqrt(24.0*force->boltz/t_period/update->dt/force->mvv2e) / force->ftm2v;
+      k_gfactor1.view_host()(i) = static_cast<KK_FLOAT>(gfactor1[i]);
+      k_gfactor2.view_host()(i) = static_cast<KK_FLOAT>(gfactor2[i]);
+    }
+    k_gfactor1.template modify<LMPHostType>();
+    k_gfactor2.template modify<LMPHostType>();
+    k_gfactor1.template sync<DeviceType>();
+    k_gfactor2.template sync<DeviceType>();
+  } else {
+    l_gamma1_pref = static_cast<KK_FLOAT>(-1.0 / t_period / force->ftm2v);
+    l_gamma2_pref = static_cast<KK_FLOAT>(
+      sqrt(24.0*force->boltz/t_period/update->dt/force->mvv2e) / force->ftm2v);
+  }
 
   const int nlocal = atom->nlocal;
 
   copymode = 1;
-  if (roughflag)
-    Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType,TagFixWallPistonReflect<1>>(0,nlocal),*this);
+  if (atom->mass)
+    Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType,TagFixWallPistonTemp<0>>(0,nlocal),*this);
   else
-    Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType,TagFixWallPistonReflect<0>>(0,nlocal),*this);
+    Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType,TagFixWallPistonTemp<1>>(0,nlocal),*this);
   copymode = 0;
 
-  // optional Langevin region ahead of the piston
-
-  if (tempflag) {
-    l_tsqrt = static_cast<KK_FLOAT>(sqrt(t_target));
-    l_zcut = static_cast<KK_FLOAT>(domain->boxlo[2] + t_extent);
-
-    if (atom->mass) {
-      for (int i = 1; i <= atom->ntypes; i++) {
-        gfactor1[i] = -atom->mass[i] / t_period / force->ftm2v;
-        gfactor2[i] = sqrt(atom->mass[i]) *
-          sqrt(24.0*force->boltz/t_period/update->dt/force->mvv2e) / force->ftm2v;
-        k_gfactor1.view_host()(i) = static_cast<KK_FLOAT>(gfactor1[i]);
-        k_gfactor2.view_host()(i) = static_cast<KK_FLOAT>(gfactor2[i]);
-      }
-      k_gfactor1.template modify<LMPHostType>();
-      k_gfactor2.template modify<LMPHostType>();
-      k_gfactor1.template sync<DeviceType>();
-      k_gfactor2.template sync<DeviceType>();
-    } else {
-      l_gamma1_pref = static_cast<KK_FLOAT>(-1.0 / t_period / force->ftm2v);
-      l_gamma2_pref = static_cast<KK_FLOAT>(
-        sqrt(24.0*force->boltz/t_period/update->dt/force->mvv2e) / force->ftm2v);
-    }
-
-    copymode = 1;
-    if (atom->mass)
-      Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType,TagFixWallPistonTemp<0>>(0,nlocal),*this);
-    else
-      Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType,TagFixWallPistonTemp<1>>(0,nlocal),*this);
-    copymode = 0;
-  }
-
-  atomKK->modified(execution_space,datamask_modify);
+  atomKK->modified(execution_space,F_MASK);
 }
 
 /* ----------------------------------------------------------------------
@@ -214,7 +201,7 @@ template<int ROUGH>
 // NOLINTNEXTLINE
 KOKKOS_INLINE_FUNCTION
 void FixWallPistonKokkos<DeviceType>::operator()(TagFixWallPistonReflect<ROUGH>,
-                                                 const int &i) const
+                                                 const int &i, double &pz) const
 {
   if (d_mask[i] & groupbit) {
 
@@ -229,8 +216,11 @@ void FixWallPistonKokkos<DeviceType>::operator()(TagFixWallPistonReflect<ROUGH>,
                                            (l_boxhi[1]-l_boxlo[1])-static_cast<KK_FLOAT>(0.5));
     }
     if (d_x(i,2) < l_zlo - roughoff) {
+      const KK_FLOAT vnew = static_cast<KK_FLOAT>(2.0) * l_vz - d_v(i,2);
+      const KK_FLOAT massone = rmassflag ? d_rmass(i) : d_mass(d_type(i));
+      pz += static_cast<double>(massone * (vnew - d_v(i,2)));
       d_x(i,2) = static_cast<KK_FLOAT>(2.0) * (l_zlo - roughoff) - d_x(i,2);
-      d_v(i,2) = static_cast<KK_FLOAT>(2.0) * l_vz - d_v(i,2);
+      d_v(i,2) = vnew;
     }
   }
 }
@@ -262,13 +252,11 @@ void FixWallPistonKokkos<DeviceType>::operator()(TagFixWallPistonTemp<RMASS>, co
   const KK_FLOAT r2 = static_cast<KK_FLOAT>(rand_gen.drand() - 0.5);
   rand_pool.free_state(rand_gen);
 
-  // the per-type branch of the base style damps v_z relative to the piston,
-  // the per-atom-mass branch damps the lab-frame v_z
+  // v_z is damped relative to the piston
 
   d_f(i,0) += static_cast<KK_ACC_FLOAT>(gamma1*d_v(i,0) + gamma2*r0);
   d_f(i,1) += static_cast<KK_ACC_FLOAT>(gamma1*d_v(i,1) + gamma2*r1);
-  if (RMASS) d_f(i,2) += static_cast<KK_ACC_FLOAT>(gamma1*d_v(i,2) + gamma2*r2);
-  else d_f(i,2) += static_cast<KK_ACC_FLOAT>(gamma1*(d_v(i,2)-l_vz) + gamma2*r2);
+  d_f(i,2) += static_cast<KK_ACC_FLOAT>(gamma1*(d_v(i,2)-l_vz) + gamma2*r2);
 }
 
 /* ---------------------------------------------------------------------- */

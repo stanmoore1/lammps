@@ -21,8 +21,10 @@
 #include "force.h"
 #include "lattice.h"
 #include "math_const.h"
+#include "input.h"
 #include "random_mars.h"
 #include "update.h"
+#include "variable.h"
 
 #include <cmath>
 #include <cstring>
@@ -34,10 +36,18 @@ using namespace MathConst;
 /* ---------------------------------------------------------------------- */
 
 FixWallPiston::FixWallPiston(LAMMPS *lmp, int narg, char **arg) :
-  Fix(lmp, narg, arg), randomt(nullptr), gfactor1(nullptr), gfactor2(nullptr)
+  Fix(lmp, narg, arg), randomt(nullptr), gfactor1(nullptr), gfactor2(nullptr), posstr(nullptr),
+  velstr(nullptr)
 {
   force_reneighbor = 1;
   next_reneighbor = -1;
+
+  // global vector: piston position, velocity, and pressure on the piston
+
+  vector_flag = 1;
+  size_vector = 3;
+  global_freq = 1;
+  extvector = 0;
 
   if (narg < 4) utils::missing_cmd_args(FLERR,"fix wall/piston", error);
 
@@ -52,7 +62,10 @@ FixWallPiston::FixWallPiston(LAMMPS *lmp, int narg, char **arg) :
   rampNL3flag = 0;
   rampNL4flag = 0;
   rampNL5flag = 0;
+  profileflag = 0;
+  posvar = velvar = -1;
   t_target = z0 = vx = vy = vz = 0.0;
+  zwall = vwall = pzwall = 0.0;
   xloflag = xhiflag = yloflag = yhiflag = zloflag = zhiflag = 0;
 
   int iarg = 3;
@@ -99,6 +112,7 @@ FixWallPiston::FixWallPiston(LAMMPS *lmp, int narg, char **arg) :
       gfactor2 = new double[atom->ntypes+1];
       iarg += 5;
     } else if (strcmp(arg[iarg],"rough") == 0) {
+      if (iarg+2 > narg) utils::missing_cmd_args(FLERR, "fix wall/piston rough", error);
       roughflag = 1;
       roughdist = utils::numeric(FLERR,arg[iarg+1],false,lmp);
       iarg += 2;
@@ -120,6 +134,20 @@ FixWallPiston::FixWallPiston(LAMMPS *lmp, int narg, char **arg) :
     } else if (strcmp(arg[iarg],"rampNL5") == 0) {
       rampNL5flag = 1;
       iarg++;
+    } else if (strcmp(arg[iarg],"profile") == 0) {
+      if (iarg+3 > narg) utils::missing_cmd_args(FLERR, "fix wall/piston profile", error);
+      if (!utils::strmatch(arg[iarg+1],"^v_"))
+        error->all(FLERR, iarg+1, "Fix wall/piston profile position must be an equal-style "
+                   "variable");
+      if (!utils::strmatch(arg[iarg+2],"^v_"))
+        error->all(FLERR, iarg+2, "Fix wall/piston profile velocity must be an equal-style "
+                   "variable");
+      profileflag = 1;
+      delete[] posstr;
+      posstr = utils::strdup(arg[iarg+1]+2);
+      delete[] velstr;
+      velstr = utils::strdup(arg[iarg+2]+2);
+      iarg += 3;
     } else if (strcmp(arg[iarg],"units") == 0) {
       if (iarg+2 > narg) error->all(FLERR,"Illegal fix wall/piston command");
       if (strcmp(arg[iarg+1],"box") == 0) scaleflag = 0;
@@ -129,8 +157,17 @@ FixWallPiston::FixWallPiston(LAMMPS *lmp, int narg, char **arg) :
     } else error->all(FLERR,"Illegal fix wall/piston command");
   }
 
+  // the state of the random number generator of the thermostat is stored
+  // in restart files, so that a restarted run continues the same sequence
+
+  if (tempflag) restart_global = 1;
+
   if (vx < 0.0 || vy < 0.0 || vz < 0.0)
     error->all(FLERR,"Illegal fix wall/piston velocity");
+  if (profileflag && (rampflag || rampNL1flag || rampNL2flag || rampNL3flag || rampNL4flag ||
+                      rampNL5flag || (vz != 0.0)))
+    error->all(FLERR, "Fix wall/piston profile keyword cannot be used with the vel or ramp "
+               "keywords");
   if ((xloflag || xhiflag) && domain->xperiodic)
     error->all(FLERR,"Cannot use wall in periodic dimension");
   if ((yloflag || yhiflag) && domain->yperiodic)
@@ -162,6 +199,8 @@ FixWallPiston::~FixWallPiston()
   delete[] gfactor2;
   delete[] gfactor1;
   delete randomt;
+  delete[] posstr;
+  delete[] velstr;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -172,7 +211,30 @@ int FixWallPiston::setmask()
   mask |= INITIAL_INTEGRATE;
   mask |= POST_INTEGRATE;
   mask |= POST_INTEGRATE_RESPA;
+  if (tempflag) mask |= POST_FORCE;
   return mask;
+}
+
+/* ---------------------------------------------------------------------- */
+
+void FixWallPiston::init()
+{
+  if (profileflag) {
+    posvar = input->variable->find(posstr);
+    if (posvar < 0)
+      error->all(FLERR, Error::NOLASTLINE, "Variable {} for fix wall/piston does not exist",
+                 posstr);
+    if (!input->variable->equalstyle(posvar))
+      error->all(FLERR, Error::NOLASTLINE, "Variable {} for fix wall/piston is invalid style",
+                 posstr);
+    velvar = input->variable->find(velstr);
+    if (velvar < 0)
+      error->all(FLERR, Error::NOLASTLINE, "Variable {} for fix wall/piston does not exist",
+                 velstr);
+    if (!input->variable->equalstyle(velvar))
+      error->all(FLERR, Error::NOLASTLINE, "Variable {} for fix wall/piston is invalid style",
+                 velstr);
+  }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -184,15 +246,9 @@ void FixWallPiston::initial_integrate(int /*vflag*/)
 
 /* ---------------------------------------------------------------------- */
 
-void FixWallPiston::post_integrate()
+double FixWallPiston::wall_state(double t, double &vzwall)
 {
   double zlo = z0;
-
-  double **x = atom->x;
-  double **v = atom->v;
-  int *mask = atom->mask;
-  int nlocal = atom->nlocal;
-  double t    = (update->ntimestep - update->beginstep) * update->dt;
   double tott = (update->endstep - update->beginstep) * update->dt;
   double tt = t * t;
   double ttt = tt * t;
@@ -249,16 +305,53 @@ void FixWallPiston::post_integrate()
       zlo = z0 + paccelz/tott/tott/4.0 * tttt;
       vz =  paccelz / tott / tott * ttt;
     } else error->all(FLERR, "NL ramp in wall/piston only implemented in zlo for now");
+  } else if (profileflag) {
+    zlo = z0 + input->variable->compute_equal(posvar);
+    vz = input->variable->compute_equal(velvar);
   } else {
     if (zloflag) zlo = z0 + vz * t;
   }
+
+  vzwall = vz;
+  return zlo;
+}
+
+/* ----------------------------------------------------------------------
+   pressure on the piston from the z momentum transferred to the atoms
+   reflected in the current step
+------------------------------------------------------------------------- */
+
+double FixWallPiston::piston_pressure()
+{
+  double pzall;
+  MPI_Allreduce(&pzwall, &pzall, 1, MPI_DOUBLE, MPI_SUM, world);
+  const double area = (domain->boxhi[0] - domain->boxlo[0]) * (domain->boxhi[1] - domain->boxlo[1]);
+  return pzall / update->dt / force->ftm2v / area * force->nktv2p;
+}
+
+/* ---------------------------------------------------------------------- */
+
+void FixWallPiston::post_integrate()
+{
+  double **x = atom->x;
+  double **v = atom->v;
+  int *mask = atom->mask;
+  int *type = atom->type;
+  double *mass = atom->mass;
+  double *rmass = atom->rmass;
+  int nlocal = atom->nlocal;
+  double t = (update->ntimestep - update->beginstep) * update->dt;
+
+  zwall = wall_state(t, vwall);
+  const double zlo = zwall;
 
   if ((update->ntimestep % 1000 == 0) && (comm->me == 0))
     utils::logmesg(lmp,"SHOCK: step {} t {} zpos {} vz {} az {} zlo {}\n",
                    update->ntimestep, t, zlo, vz, paccelz, domain->boxlo[2]);
 
-  // VIRIAL PRESSURE CONTRIBUTION?
+  // reflect atoms behind the piston face and tally their change of momentum
 
+  pzwall = 0.0;
   for (int i = 0; i < nlocal; i++) {
     if (mask[i] & groupbit) {
       roughoff = 0.0;
@@ -269,14 +362,28 @@ void FixWallPiston::post_integrate()
                                    (domain->boxhi[1]-domain->boxlo[1])-0.5);
       }
       if (zloflag && x[i][2] < zlo - roughoff) {
+        const double vnew = 2.0 * vz - v[i][2];
+        pzwall += (rmass ? rmass[i] : mass[type[i]]) * (vnew - v[i][2]);
         x[i][2] = 2.0 * (zlo - roughoff) - x[i][2];
-        v[i][2] = 2.0 * vz - v[i][2];
+        v[i][2] = vnew;
       }
     }
   }
-  double **f = atom->f;
-  int  *type = atom->type;
+}
 
+/* ----------------------------------------------------------------------
+   Langevin thermostat for the region just ahead of the piston, in the
+   reference frame of the piston.  applied in post_force(), since forces
+   added in post_integrate() are cleared before the forces are computed.
+------------------------------------------------------------------------- */
+
+void FixWallPiston::post_force(int /*vflag*/)
+{
+  double **x = atom->x;
+  double **v = atom->v;
+  double **f = atom->f;
+  int *type = atom->type;
+  int nlocal = atom->nlocal;
   double gamma1,gamma2;
   double tsqrt = sqrt(t_target);
 
@@ -314,8 +421,64 @@ void FixWallPiston::post_integrate()
         gamma2 *= tsqrt;
         f[i][0] += gamma1*v[i][0] + gamma2*(randomt->uniform()-0.5);
         f[i][1] += gamma1*v[i][1] + gamma2*(randomt->uniform()-0.5);
-        f[i][2] += gamma1*v[i][2] + gamma2*(randomt->uniform()-0.5);
+        f[i][2] += gamma1*(v[i][2]-vz) + gamma2*(randomt->uniform()-0.5);
       }
     }
+  }
+}
+
+/* ----------------------------------------------------------------------
+   global vector: piston position, velocity, and pressure on the piston
+------------------------------------------------------------------------- */
+
+double FixWallPiston::compute_vector(int n)
+{
+  if (n == 0) return zwall;
+  if (n == 1) return vwall;
+  return piston_pressure();
+}
+
+/* ----------------------------------------------------------------------
+   pack the states of the random number generators of all MPI ranks
+------------------------------------------------------------------------- */
+
+void FixWallPiston::write_restart(FILE *fp)
+{
+  if (!tempflag) return;
+
+  int nsize = RanMars::STATE_SIZE * comm->nprocs + 1;
+  auto *list = new double[nsize];
+  if (comm->me == 0) list[0] = comm->nprocs;
+  double state[RanMars::STATE_SIZE];
+  randomt->get_state(state);
+  MPI_Gather(state, RanMars::STATE_SIZE, MPI_DOUBLE, list + 1, RanMars::STATE_SIZE, MPI_DOUBLE, 0,
+             world);
+
+  if (comm->me == 0) {
+    int size = nsize * sizeof(double);
+    fwrite(&size, sizeof(int), 1, fp);
+    fwrite(list, sizeof(double), nsize, fp);
+  }
+  delete[] list;
+}
+
+/* ----------------------------------------------------------------------
+   restore the random number generator states, if the number of MPI ranks
+   is the same as in the run that wrote the restart file
+------------------------------------------------------------------------- */
+
+void FixWallPiston::restart(char *buf)
+{
+  if (!tempflag) return;
+
+  auto *list = (double *) buf;
+  const int nprocs = (int) list[0];
+  if (nprocs != comm->nprocs) {
+    if (comm->me == 0)
+      error->warning(FLERR, "Different number of MPI ranks: cannot restore the state of the "
+                     "random number generator of fix wall/piston");
+  } else {
+    const int stride = RanMars::state_size(list + 1);
+    randomt->set_state(list + 1 + comm->me * stride);
   }
 }
