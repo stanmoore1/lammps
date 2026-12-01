@@ -35,8 +35,12 @@ class FixAppendAtoms : public Fix {
   void initial_integrate(int) override;
   void post_force(int) override;
 
- private:
+ protected:
   int get_spatial();
+  void store_template();
+  int append_lattice();
+  int append_template();
+
   int spatflag, xloflag, xhiflag, yloflag, yhiflag, zloflag, zhiflag;
   int ranflag, tempflag, xseed, tseed;
   double ranx, rany, ranz, t_target, t_period, t_extent;
@@ -48,6 +52,18 @@ class FixAppendAtoms : public Fix {
   int advance, advance_sum;
   double size, spatlead;
   char *spatialid;
+  int spatcol;
+  class Fix *spatialfix;
+
+  // copies of the atoms of a group appended instead of a lattice
+  // (template keyword): types and positions of the atoms in the x/y
+  // column of this MPI rank, if it adds atoms
+
+  int templateflag, templategroup, template_stored;
+  char *templateid;
+  double template_zmax;
+  std::vector<int> template_type;
+  std::vector<double> template_x;
   double tfactor;
   double *gfactor1, *gfactor2;
 };

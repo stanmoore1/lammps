@@ -14,7 +14,8 @@ Syntax
 * append/atoms = style name of this fix command
 * face = *zhi*
 * zero or more keyword/value pairs may be appended
-* keyword = *basis* or *size* or *freq* or *temp* or *random* or *units*
+* one or more keyword/value pairs; *freq* is required
+* keyword = *basis* or *size* or *freq* or *spatial* or *template* or *temp* or *random* or *units*
 
   .. parsed-literal::
 
@@ -22,9 +23,14 @@ Syntax
          M = which basis atom
          itype = atom type (1-N) to assign to this basis atom
        *size* args = Lz
-         Lz = z size of lattice region appended in a single event(distance units)
+         Lz = z size of lattice region appended in a single event (distance units)
        *freq* args = freq
          freq = the number of timesteps between append events
+       *spatial* args = f_ID[col] lead
+         f_ID[col] = column of the global array of a fix ave/chunk with bins along z
+         lead = add atoms only when the wave front is closer than this to zhi (distance units)
+       *template* args = group-ID
+         group-ID = append copies of the atoms of this group instead of lattice points
        *temp* args = target damp seed extent
          target = target temperature for the region between zhi-extent and zhi (temperature units)
          damp = damping parameter (time units)
@@ -46,6 +52,11 @@ Examples
    fix 4 all append/atoms zhi size 15.0 freq 5 units box
    fix A all append/atoms zhi size 1.0 freq 1000 units lattice
 
+   compute bins all chunk/atom bin/1d z lower 5.0 units box
+   fix prof all ave/chunk 10 10 100 bins vz
+   group cell region topcell
+   fix grow all append/atoms zhi freq 100 size 1314.0 units box template cell spatial f_prof[3] 3000.0
+
 Description
 """""""""""
 
@@ -55,10 +66,17 @@ from zlo.  This allows the system to grow with time to accommodate an
 expanding wave.  A simulation box must already exist, which is
 typically created via the :doc:`create_box <create_box>` command.
 Before using this command, a lattice must also be defined using the
-:doc:`lattice <lattice>` command.
+:doc:`lattice <lattice>` command, unless the *template* keyword is used.
+
+Atoms are added every *freq* timesteps, or, with the *spatial* keyword,
+only on those of these timesteps when the wave front is close to zhi.
 
 This fix will automatically freeze atoms on the zhi edge of the
-system, so that overlaps are avoided when new atoms are appended.
+system, so that overlaps are avoided when new atoms are appended: the
+velocities and forces of the atoms within *size* of zhi are set to zero.
+Newly added atoms thus start at rest, and are released when the next
+layer is added.  Per-atom properties defined by :doc:`fix property/atom
+<fix_property_atom>` are not initialized for the new atoms.
 
 The *basis* keyword specifies an atom type that will be assigned to
 specific basis atoms as they are created.  See the
@@ -68,6 +86,50 @@ atoms are assigned type = 1 unless this keyword specifies differently.
 
 The *size* keyword defines the size in :math:`z` of the chunk of material to
 be added.
+
+.. versionadded:: TBD
+
+The *template* keyword appends copies of the atoms of a group instead
+of lattice points, e.g. of one periodic unit cell of a polycrystal, so
+that the added material has the same microstructure as the rest of the
+sample.  The group must be one period of a structure that is periodic
+along :math:`z` with the period *size*, e.g. one of the copies of a
+unit cell made with the :doc:`replicate <replicate>` command, and must
+span the whole simulation box in :math:`x` and :math:`y`.  The types and
+positions of its atoms are stored when the first run with this fix
+starts.  Each append event adds copies of these atoms shifted along
+:math:`z` by the integer number of periods that continues the periodic
+structure on top of the system, so it is best to use the topmost
+period.  The shift is determined from the current zhi, so surface
+relaxation of the top of the sample of up to half a period does not
+matter.  The x and y domain decomposition must not change after the
+first run, e.g. by the :doc:`balance <balance>` command.
+
+.. versionadded:: TBD
+
+The *spatial* keyword adds atoms only when the wave front comes closer
+than *lead* to zhi.  The front is located on the profile of a quantity
+along :math:`z`, which is column *col* of the global array of a
+:doc:`fix ave/chunk <fix_ave_chunk>` with bins along :math:`z` (the
+compute :doc:`chunk/atom <compute_chunk_atom>` style *bin/1d z*).
+Columns 1 and 2 of this array are the bin coordinate and the number of
+atoms, so *col* must be 3 or larger, e.g. the z velocity or the kinetic
+energy of the atoms.  The quantity must be large behind the wave and
+small ahead of it.  Bins without atoms are ignored.  The averages of the
+quantity over the bins in a distance *size* from the low and the high
+end of the profile (ignoring the first and the last bin) give its values
+behind and ahead of the wave.  The front is the bin closest to zhi where
+the quantity exceeds 10% of the step between them, or the midpoint
+between that bin and the bin farthest from zlo where it exceeds 60% of
+the step, if they are closer than *lead*/2.  So the front must be more
+than twice *size* away from zhi to be found: choose *lead* larger than
+twice *size*.  *freq* must be a multiple of the output frequency
+:math:`N_{freq}` of the fix ave/chunk.
+
+.. versionchanged:: TBD
+
+   The *spatial* keyword was undocumented and did not work with fix
+   ave/chunk.
 
 The *random* keyword will give the atoms random displacements around
 their lattice points to simulate some initial temperature.
@@ -118,5 +180,6 @@ Related commands
 Default
 """""""
 
-The keyword defaults are size = 0.0, freq = 0, units = lattice.  All
-added atoms are of type 1 unless the basis keyword is used.
+The keyword defaults are size = 0.0 and units = lattice.  The *freq*
+keyword has no default.  All added atoms are of type 1 unless the basis
+keyword is used.

@@ -47,6 +47,13 @@ target_link_libraries(test_lattice_region PRIVATE lammps GTest::GMock)
 add_test(NAME LatticeRegion COMMAND test_lattice_region)
 add_kokkos_test(NAME LatticeRegion COMMAND test_lattice_region)
 
+if(PKG_SHOCK)
+  add_executable(test_fix_append_atoms test_fix_append_atoms.cpp)
+  target_link_libraries(test_fix_append_atoms PRIVATE lammps GTest::GMockMain)
+  add_test(NAME FixAppendAtoms COMMAND test_fix_append_atoms)
+  add_kokkos_test(NAME FixAppendAtoms COMMAND test_fix_append_atoms)
+endif()
+
 add_executable(test_fix_spring_chunk test_fix_spring_chunk.cpp)
 target_link_libraries(test_fix_spring_chunk PRIVATE lammps GTest::GMock)
 add_test(NAME FixSpringChunk COMMAND test_fix_spring_chunk)

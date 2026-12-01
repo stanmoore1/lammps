@@ -14,16 +14,18 @@
 
 #include "fix_append_atoms.h"
 
+#include "arg_info.h"
 #include "atom.h"
 #include "atom_vec.h"
 #include "comm.h"
-#include "modify.h"
 #include "domain.h"
-#include "lattice.h"
-#include "update.h"
-#include "random_mars.h"
 #include "error.h"
 #include "force.h"
+#include "group.h"
+#include "lattice.h"
+#include "modify.h"
+#include "random_mars.h"
+#include "update.h"
 
 #include <cmath>
 #include <cstring>
@@ -33,11 +35,17 @@ using namespace FixConst;
 
 static constexpr double BIG = 1.0e30;
 
+// fractions of the step of the profile at the leading and trailing edge of the wave
+
+static constexpr double LEADING_EDGE = 0.1;
+static constexpr double TRAILING_EDGE = 0.6;
+
 /* ---------------------------------------------------------------------- */
 
 FixAppendAtoms::FixAppendAtoms(LAMMPS *lmp, int narg, char **arg) :
   Fix(lmp, narg, arg), randomx(nullptr), randomt(nullptr), basistype(nullptr),
-  spatialid(nullptr), gfactor1(nullptr), gfactor2(nullptr)
+  spatialid(nullptr), spatialfix(nullptr), gfactor1(nullptr), gfactor2(nullptr),
+  templateid(nullptr)
 {
   force_reneighbor = 1;
   next_reneighbor = -1;
@@ -48,8 +56,13 @@ FixAppendAtoms::FixAppendAtoms(LAMMPS *lmp, int narg, char **arg) :
   // default settings
 
   scaleflag = 1;
-  spatflag=0;
+  spatflag = 0;
+  spatcol = 0;
+  spatlead = 0.0;
+  freq = 0;
   size = 0.0;
+  templateflag = templategroup = template_stored = 0;
+  template_zmax = 0.0;
   xloflag = xhiflag = yloflag = yhiflag = zloflag = zhiflag = 0;
 
   tempflag = 0;
@@ -59,11 +72,10 @@ FixAppendAtoms::FixAppendAtoms(LAMMPS *lmp, int narg, char **arg) :
   rany = 0.0;
   ranz = 0.0;
 
-  if (domain->lattice->nbasis == 0)
-    error->all(FLERR,"Fix append/atoms requires a lattice be defined");
+  // a lattice is only needed without the template keyword: checked below
 
   nbasis = domain->lattice->nbasis;
-  basistype = new int[nbasis];
+  basistype = new int[MAX(nbasis,1)];
   for (int i = 0; i < nbasis; i++) basistype[i] = 1;
 
   int iarg = 0;
@@ -115,14 +127,28 @@ FixAppendAtoms::FixAppendAtoms(LAMMPS *lmp, int narg, char **arg) :
       freq = utils::inumeric(FLERR,arg[iarg+1],false,lmp);
       iarg += 2;
     } else if (strcmp(arg[iarg],"spatial") == 0) {
-      if (iarg+3 > narg) error->all(FLERR,"Illegal fix append/atoms command");
-      if (strcmp(arg[iarg+1],"f_") == 0)
-        error->all(FLERR, "Bad fix ID in fix append/atoms command");
+      if (iarg+3 > narg) utils::missing_cmd_args(FLERR, "fix append/atoms spatial", error);
+
+      // f_ID[col]: column col of the global array of a fix ave/chunk
+
+      ArgInfo argi(arg[iarg+1], ArgInfo::FIX);
+      if ((argi.get_type() != ArgInfo::FIX) || (argi.get_dim() != 1))
+        error->all(FLERR, iarg+1, "Fix append/atoms spatial requires a column of a fix "
+                   "ave/chunk in the form f_ID[col]");
       spatflag = 1;
       delete[] spatialid;
-      spatialid = utils::strdup(arg[iarg+1]+2);
+      spatialid = utils::strdup(argi.get_name());
+      spatcol = argi.get_index1();
       spatlead = utils::numeric(FLERR,arg[iarg+2],false,lmp);
+      if (spatlead <= 0.0)
+        error->all(FLERR, iarg+2, "Fix append/atoms spatial distance must be > 0.0");
       iarg += 3;
+    } else if (strcmp(arg[iarg],"template") == 0) {
+      if (iarg+2 > narg) utils::missing_cmd_args(FLERR, "fix append/atoms template", error);
+      templateflag = 1;
+      delete[] templateid;
+      templateid = utils::strdup(arg[iarg+1]);
+      iarg += 2;
     } else if (strcmp(arg[iarg],"basis") == 0) {
       if (iarg+3 > narg) error->all(FLERR,"Illegal fix append/atoms command");
       int ibasis = utils::inumeric(FLERR,arg[iarg+1],false,lmp);
@@ -182,6 +208,15 @@ FixAppendAtoms::FixAppendAtoms(LAMMPS *lmp, int narg, char **arg) :
 
   if (domain->triclinic == 1)
     error->all(FLERR,"Cannot append atoms to a triclinic box");
+  if (freq <= 0)
+    error->all(FLERR, "Fix append/atoms requires the freq keyword with a value > 0");
+  if (!templateflag && (domain->lattice->nbasis == 0))
+    error->all(FLERR,"Fix append/atoms requires a lattice be defined");
+  if (templateflag) {
+    templategroup = group->find(templateid);
+    if (templategroup < 0)
+      error->all(FLERR, "Fix append/atoms template group {} does not exist", templateid);
+  }
 
   // setup scaling
 
@@ -196,6 +231,10 @@ FixAppendAtoms::FixAppendAtoms(LAMMPS *lmp, int narg, char **arg) :
   if (xloflag || xhiflag) size *= xscale;
   if (yloflag || yhiflag) size *= yscale;
   if (zloflag || zhiflag) size *= zscale;
+  if (spatflag) spatlead *= zscale;
+  if (templateflag && (size <= 0.0))
+    error->all(FLERR, "Fix append/atoms template requires the size keyword with the period "
+               "of the template along z");
 
   if (ranflag) {
     ranx *= xscale;
@@ -208,7 +247,10 @@ FixAppendAtoms::FixAppendAtoms(LAMMPS *lmp, int narg, char **arg) :
 
 FixAppendAtoms::~FixAppendAtoms()
 {
+  if (copymode) return;
+
   delete[] basistype;
+  delete[] templateid;
 
   if (ranflag) delete randomx;
   if (spatflag) delete[] spatialid;
@@ -242,100 +284,165 @@ void FixAppendAtoms::initial_integrate(int /*vflag*/)
 void FixAppendAtoms::init()
 {
   if (spatflag) {
-    Fix *ifix = modify->get_fix_by_id(spatialid);
-    if (!ifix) error->all(FLERR,"Fix ID {} for fix ave/chunk does not exist", spatialid);
-    if (!utils::strmatch(ifix->style, "^ave/chunk"))
-      error->all(FLERR,"Fix {} for spatial keyword is not fix style ave/chunk", spatialid);}
+    spatialfix = modify->get_fix_by_id(spatialid);
+    if (!spatialfix)
+      error->all(FLERR, Error::NOLASTLINE, "Fix ID {} for fix append/atoms spatial does not exist",
+                 spatialid);
+    if (!utils::strmatch(spatialfix->style, "^ave/chunk"))
+      error->all(FLERR, Error::NOLASTLINE, "Fix {} for fix append/atoms spatial is not fix style "
+                 "ave/chunk", spatialid);
+    if ((spatcol < 3) || (spatcol > spatialfix->size_array_cols))
+      error->all(FLERR, Error::NOLASTLINE, "Fix append/atoms spatial column {} is not a value "
+                 "column of fix {}", spatcol, spatialid);
+    if (freq % spatialfix->global_freq)
+      error->all(FLERR, Error::NOLASTLINE, "Fix append/atoms freq must be a multiple of the "
+                 "output frequency of fix {}", spatialid);
+    if (templateflag && (spatlead <= size) && (comm->me == 0))
+      error->warning(FLERR, "Fix append/atoms spatial distance is not larger than the size of "
+                     "the frozen top layer");
+  }
 }
 
 /* ---------------------------------------------------------------------- */
 
 void FixAppendAtoms::setup(int vflag)
 {
-  /*** CALL TO CREATE GROUP?  SEE POST_FORCE ***/
+  if (templateflag && !template_stored) store_template();
   post_force(vflag);
+}
+
+/* ----------------------------------------------------------------------
+   store the types and positions of the atoms of the template group.
+   the MPI ranks broadcast their template atoms in turn; the ranks that
+   append atoms keep the atoms in their x/y column of the domain, so no
+   rank needs to store the whole template
+------------------------------------------------------------------------- */
+
+void FixAppendAtoms::store_template()
+{
+  const int tbit = group->bitmask[templategroup];
+  double **x = atom->x;
+  int *type = atom->type;
+  int *mask = atom->mask;
+  const int nlocal = atom->nlocal;
+
+  std::vector<double> mine;
+  double zmax = -BIG;
+  for (int i = 0; i < nlocal; i++) {
+    if (mask[i] & tbit) {
+      mine.push_back(type[i]);
+      mine.push_back(x[i][0]);
+      mine.push_back(x[i][1]);
+      mine.push_back(x[i][2]);
+      zmax = MAX(zmax, x[i][2]);
+    }
+  }
+  MPI_Allreduce(&zmax, &template_zmax, 1, MPI_DOUBLE, MPI_MAX, world);
+
+  bigint ntemplate = mine.size() / 4;
+  bigint ntotal;
+  MPI_Allreduce(&ntemplate, &ntotal, 1, MPI_LMP_BIGINT, MPI_SUM, world);
+  if (ntotal == 0)
+    error->all(FLERR, Error::NOLASTLINE, "Fix append/atoms template group {} has no atoms",
+               templateid);
+
+  const int addflag = (comm->layout != Comm::LAYOUT_TILED) ?
+      (comm->myloc[2] == comm->procgrid[2] - 1) : (comm->mysplit[2][1] == 1.0);
+  const double *sublo = domain->sublo;
+  const double *subhi = domain->subhi;
+
+  template_type.clear();
+  template_x.clear();
+  std::vector<double> buf;
+  for (int iproc = 0; iproc < comm->nprocs; iproc++) {
+    int n = (iproc == comm->me) ? mine.size() : 0;
+    MPI_Bcast(&n, 1, MPI_INT, iproc, world);
+    if (iproc == comm->me) buf = mine;
+    else buf.resize(n);
+    MPI_Bcast(buf.data(), n, MPI_DOUBLE, iproc, world);
+    if (!addflag) continue;
+    for (int m = 0; m < n; m += 4) {
+      if ((buf[m+1] >= sublo[0]) && (buf[m+1] < subhi[0]) &&
+          (buf[m+2] >= sublo[1]) && (buf[m+2] < subhi[1])) {
+        template_type.push_back(static_cast<int>(buf[m]));
+        template_x.push_back(buf[m+1]);
+        template_x.push_back(buf[m+2]);
+        template_x.push_back(buf[m+3]);
+      }
+    }
+  }
+  template_stored = 1;
 }
 
 /* ---------------------------------------------------------------------- */
 
 int FixAppendAtoms::get_spatial()
 {
-  if (update->ntimestep % freq == 0) {
-    Fix *fix = modify->get_fix_by_id(spatialid);
-    if (!fix) error->all(FLERR,"Fix ID {} for fix ave/chunk does not exist", spatialid);
+  // the wave front is located on rank 0 from the profile of a fix ave/chunk
+  // with bins along z: column 1 = bin coordinate, column 2 = number of atoms
 
-    int failed = 0;
-    int count = 0;
-    while (failed < 2) {
-      double tmp = fix->compute_vector(2*count);
-      if (tmp == 0.0) failed++;
-      else failed = 0;
-      count++;
-    }
-    auto *pos = new double[count-2];
-    auto *val = new double[count-2];
-    for (int loop=0; loop < count-2; loop++) {
-      pos[loop] = fix->compute_vector(2*loop);
-      val[loop] = fix->compute_vector(2*loop+1);
-    }
-
-    // always ignore the first and last
-
-    double binsize = 2.0;
-    double min_energy=0.0;
-    double max_energy=0.0;
-    int header = static_cast<int> (size / binsize);
-    advance = 0;
-
-    for (int loop=1; loop <= header; loop++) {
-        max_energy += val[loop];
-    }
-    for (int loop=count-2-2*header; loop <=count-3-header; loop++) {
-      min_energy += val[loop];
-    }
-    max_energy /= header;
-    min_energy /= header;
-
-    double shockfront_min = 0.0;
-    double shockfront_max = 0.0;
-    double shockfront_loc = 0.0;
-    int front_found1 = 0;
-    for (int loop=count-3-header; loop > header; loop--) {
-      if (front_found1 == 1) continue;
-      if (val[loop] > min_energy + 0.1*(max_energy - min_energy)) {
-        shockfront_max = pos[loop];
-        front_found1=1;
+  int advance = 0;
+  if (comm->me == 0) {
+    std::vector<double> pos, val;
+    const int nrows = spatialfix->size_array_rows;
+    for (int i = 0; i < nrows; i++) {
+      if (spatialfix->compute_array(i, 1) > 0.0) {
+        pos.push_back(spatialfix->compute_array(i, 0));
+        val.push_back(spatialfix->compute_array(i, spatcol - 1));
       }
     }
-    int front_found2 = 0;
-    for (int loop=header+1; loop <=count-3-header; loop++) {
-      if (val[loop] > min_energy + 0.6*(max_energy - min_energy)) {
-        shockfront_min = pos[loop];
-        front_found2=1;
+
+    // average the values in the "header" bins next to the piston (high)
+    // and ahead of the wave (low), ignoring the first and last bin.
+    // the leading edge of the front is the bin nearest to zhi above 10%
+    // of the step, the trailing edge the bin farthest from zlo above 60%
+
+    const int n = pos.size();
+    const double binsize = (n > 1) ? (pos[1] - pos[0]) : 0.0;
+    const int header = (binsize > 0.0) ? MAX(1, static_cast<int>(size / binsize)) : 1;
+
+    if (n >= 2 * header + 3) {
+      double max_val = 0.0, min_val = 0.0;
+      for (int i = 1; i <= header; i++) max_val += val[i];
+      for (int i = n - 2 * header; i <= n - 1 - header; i++) min_val += val[i];
+      max_val /= header;
+      min_val /= header;
+
+      double front_lead = 0.0, front_trail = 0.0, front = 0.0;
+      int found_lead = 0, found_trail = 0;
+      for (int i = n - 1 - header; i > header; i--) {
+        if (val[i] > min_val + LEADING_EDGE * (max_val - min_val)) {
+          front_lead = pos[i];
+          found_lead = 1;
+          break;
+        }
+      }
+      for (int i = header + 1; i <= n - 1 - header; i++) {
+        if (val[i] > min_val + TRAILING_EDGE * (max_val - min_val)) {
+          front_trail = pos[i];
+          found_trail = 1;
+        }
+      }
+      if (found_lead && found_trail && (front_lead - front_trail > spatlead / 2.0))
+        front = front_lead;
+      else if (found_lead && found_trail)
+        front = 0.5 * (front_lead + front_trail);
+      else if (found_lead)
+        front = front_lead;
+      else if (found_trail)
+        front = front_trail;
+
+      if ((found_lead || found_trail) && (domain->boxhi[2] - front < spatlead)) {
+        advance = 1;
+        utils::logmesg(lmp, "Fix append/atoms: wave front at z = {:.8g} within {:.8g} of zhi = "
+                       "{:.8g}: adding atoms on step {}\n", front, spatlead, domain->boxhi[2],
+                       update->ntimestep);
       }
     }
-    if      (front_found1 + front_found2 == 0) shockfront_loc = 0.0;
-    else if (front_found1 + front_found2 == 1)
-      shockfront_loc = shockfront_max + shockfront_min;
-    else if (front_found1 == 1 && front_found2 == 1 &&
-             shockfront_max-shockfront_min > spatlead/2.0)
-      shockfront_loc = shockfront_max;
-    else shockfront_loc = (shockfront_max + shockfront_min) / 2.0;
-    if (comm->me == 0)
-      printf("SHOCK: %g %g %g %g %g\n", shockfront_loc, shockfront_min,
-             shockfront_max, domain->boxlo[2], domain->boxhi[2]);
-
-    if (domain->boxhi[2] - shockfront_loc < spatlead) advance = 1;
-
-    delete[] pos;
-    delete[] val;
   }
 
-  advance_sum = 0;
-  MPI_Allreduce(&advance,&advance_sum,1,MPI_INT,MPI_SUM,world);
-
-  if (advance_sum > 0) return 1;
-  else return 0;
+  MPI_Bcast(&advance, 1, MPI_INT, 0, world);
+  return advance;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -417,105 +524,143 @@ void FixAppendAtoms::post_force(int /*vflag*/)
 
 void FixAppendAtoms::pre_exchange()
 {
-  int ntimestep = update->ntimestep;
-  int addnode = 0;
+  if (update->ntimestep % freq) return;
+  if (spatflag && (get_spatial() == 0)) return;
 
-  if (ntimestep % freq == 0) {
-    if (spatflag==1) if (get_spatial()==0) return;
+  const int nlocal_previous = atom->nlocal;
+  int addnode = templateflag ? append_template() : append_lattice();
 
-    int addflag = 0;
-    if (comm->layout != Comm::LAYOUT_TILED) {
-      if (comm->myloc[2] == comm->procgrid[2]-1) addflag = 1;
-    } else {
-      if (comm->mysplit[2][1] == 1.0) addflag = 1;
+  // initialize per-atom quantities of other fixes for the new atoms
+
+  for (int i = nlocal_previous; i < atom->nlocal; i++) modify->create_attribute(i);
+
+  bigint addtotal = 0;
+  bigint addone = addnode;
+  MPI_Allreduce(&addone, &addtotal, 1, MPI_LMP_BIGINT, MPI_SUM, world);
+
+  if (addtotal) {
+    domain->reset_box();
+    atom->natoms += addtotal;
+    if (atom->natoms < 0)
+      error->all(FLERR,"Too many total atoms");
+    if (atom->tag_enable) atom->tag_extend();
+    if (atom->map_style != Atom::MAP_NONE) {
+      atom->nghost = 0;
+      atom->map_init();
+      atom->map_set();
     }
+  }
+}
 
-    if (addflag) {
-      double bboxlo[3],bboxhi[3];
+/* ----------------------------------------------------------------------
+   add a layer of lattice points of thickness size on top of the system
+------------------------------------------------------------------------- */
 
-      bboxlo[0] = domain->sublo[0]; bboxhi[0] = domain->subhi[0];
-      bboxlo[1] = domain->sublo[1]; bboxhi[1] = domain->subhi[1];
-      bboxlo[2] = domain->subhi[2]; bboxhi[2] = domain->subhi[2]+size;
+int FixAppendAtoms::append_lattice()
+{
+  int addnode = 0;
+  int addflag = 0;
+  if (comm->layout != Comm::LAYOUT_TILED) {
+    if (comm->myloc[2] == comm->procgrid[2]-1) addflag = 1;
+  } else {
+    if (comm->mysplit[2][1] == 1.0) addflag = 1;
+  }
 
-      double xmin,ymin,zmin,xmax,ymax,zmax;
-      xmin = ymin = zmin = BIG;
-      xmax = ymax = zmax = -BIG;
+  if (addflag) {
+    double bboxlo[3],bboxhi[3];
 
-      domain->lattice->bbox(1,bboxlo[0],bboxlo[1],bboxlo[2],xmin,ymin,zmin,xmax,ymax,zmax);
-      domain->lattice->bbox(1,bboxhi[0],bboxlo[1],bboxlo[2],xmin,ymin,zmin,xmax,ymax,zmax);
-      domain->lattice->bbox(1,bboxlo[0],bboxhi[1],bboxlo[2],xmin,ymin,zmin,xmax,ymax,zmax);
-      domain->lattice->bbox(1,bboxhi[0],bboxhi[1],bboxlo[2],xmin,ymin,zmin,xmax,ymax,zmax);
-      domain->lattice->bbox(1,bboxlo[0],bboxlo[1],bboxhi[2],xmin,ymin,zmin,xmax,ymax,zmax);
-      domain->lattice->bbox(1,bboxhi[0],bboxlo[1],bboxhi[2],xmin,ymin,zmin,xmax,ymax,zmax);
-      domain->lattice->bbox(1,bboxlo[0],bboxhi[1],bboxhi[2],xmin,ymin,zmin,xmax,ymax,zmax);
-      domain->lattice->bbox(1,bboxhi[0],bboxhi[1],bboxhi[2],xmin,ymin,zmin,xmax,ymax,zmax);
+    bboxlo[0] = domain->sublo[0]; bboxhi[0] = domain->subhi[0];
+    bboxlo[1] = domain->sublo[1]; bboxhi[1] = domain->subhi[1];
+    bboxlo[2] = domain->subhi[2]; bboxhi[2] = domain->subhi[2]+size;
 
-      int ilo,ihi,jlo,jhi,klo,khi;
-      ilo = static_cast<int> (xmin);
-      jlo = static_cast<int> (ymin);
-      klo = static_cast<int> (zmin);
-      ihi = static_cast<int> (xmax);
-      jhi = static_cast<int> (ymax);
-      khi = static_cast<int> (zmax);
+    double xmin,ymin,zmin,xmax,ymax,zmax;
+    xmin = ymin = zmin = BIG;
+    xmax = ymax = zmax = -BIG;
 
-      if (xmin < 0.0) ilo--;
-      if (ymin < 0.0) jlo--;
-      if (zmin < 0.0) klo--;
+    domain->lattice->bbox(1,bboxlo[0],bboxlo[1],bboxlo[2],xmin,ymin,zmin,xmax,ymax,zmax);
+    domain->lattice->bbox(1,bboxhi[0],bboxlo[1],bboxlo[2],xmin,ymin,zmin,xmax,ymax,zmax);
+    domain->lattice->bbox(1,bboxlo[0],bboxhi[1],bboxlo[2],xmin,ymin,zmin,xmax,ymax,zmax);
+    domain->lattice->bbox(1,bboxhi[0],bboxhi[1],bboxlo[2],xmin,ymin,zmin,xmax,ymax,zmax);
+    domain->lattice->bbox(1,bboxlo[0],bboxlo[1],bboxhi[2],xmin,ymin,zmin,xmax,ymax,zmax);
+    domain->lattice->bbox(1,bboxhi[0],bboxlo[1],bboxhi[2],xmin,ymin,zmin,xmax,ymax,zmax);
+    domain->lattice->bbox(1,bboxlo[0],bboxhi[1],bboxhi[2],xmin,ymin,zmin,xmax,ymax,zmax);
+    domain->lattice->bbox(1,bboxhi[0],bboxhi[1],bboxhi[2],xmin,ymin,zmin,xmax,ymax,zmax);
 
-      double **basis = domain->lattice->basis;
-      double x[3];
-      double *sublo = domain->sublo;
-      double *subhi = domain->subhi;
+    int ilo,ihi,jlo,jhi,klo,khi;
+    ilo = static_cast<int> (xmin);
+    jlo = static_cast<int> (ymin);
+    klo = static_cast<int> (zmin);
+    ihi = static_cast<int> (xmax);
+    jhi = static_cast<int> (ymax);
+    khi = static_cast<int> (zmax);
 
-      int i,j,k,m;
-      for (k = klo; k <= khi; k++) {
-        for (j = jlo; j <= jhi; j++) {
-          for (i = ilo; i <= ihi; i++) {
-            for (m = 0; m < nbasis; m++) {
-              x[0] = i + basis[m][0];
-              x[1] = j + basis[m][1];
-              x[2] = k + basis[m][2];
+    if (xmin < 0.0) ilo--;
+    if (ymin < 0.0) jlo--;
+    if (zmin < 0.0) klo--;
 
-              int flag = 0;
-              // convert from lattice coords to box coords
-              domain->lattice->lattice2box(x[0],x[1],x[2]);
+    double **basis = domain->lattice->basis;
+    double x[3];
+    double *sublo = domain->sublo;
+    double *subhi = domain->subhi;
 
-              if (x[0] >= sublo[0] && x[0] < subhi[0] &&
-                  x[1] >= sublo[1] && x[1] < subhi[1] &&
-                  x[2] >= subhi[2] && x[2] < subhi[2]+size) flag = 1;
-              else if (domain->dimension == 2 && x[1] >= domain->boxhi[1] &&
-                       comm->myloc[1] == comm->procgrid[1]-1 &&
-                       x[0] >= sublo[0] && x[0] < subhi[0]) flag = 1;
+    int i,j,k,m;
+    for (k = klo; k <= khi; k++) {
+      for (j = jlo; j <= jhi; j++) {
+        for (i = ilo; i <= ihi; i++) {
+          for (m = 0; m < nbasis; m++) {
+            x[0] = i + basis[m][0];
+            x[1] = j + basis[m][1];
+            x[2] = k + basis[m][2];
 
-              if (flag) {
-                if (ranflag) {
-                  x[0] += ranx * 2.0*(randomx->uniform()-0.5);
-                  x[1] += rany * 2.0*(randomx->uniform()-0.5);
-                  x[2] += ranz * 2.0*(randomx->uniform()-0.5);
-                }
-                addnode++;
-                atom->avec->create_atom(basistype[m],x);
+            int flag = 0;
+            // convert from lattice coords to box coords
+            domain->lattice->lattice2box(x[0],x[1],x[2]);
+
+            if (x[0] >= sublo[0] && x[0] < subhi[0] &&
+                x[1] >= sublo[1] && x[1] < subhi[1] &&
+                x[2] >= subhi[2] && x[2] < subhi[2]+size) flag = 1;
+            else if (domain->dimension == 2 && x[1] >= domain->boxhi[1] &&
+                     comm->myloc[1] == comm->procgrid[1]-1 &&
+                     x[0] >= sublo[0] && x[0] < subhi[0]) flag = 1;
+
+            if (flag) {
+              if (ranflag) {
+                x[0] += ranx * 2.0*(randomx->uniform()-0.5);
+                x[1] += rany * 2.0*(randomx->uniform()-0.5);
+                x[2] += ranz * 2.0*(randomx->uniform()-0.5);
               }
+              addnode++;
+              atom->avec->create_atom(basistype[m],x);
             }
           }
         }
       }
     }
-    int addtotal = 0;
-    MPI_Barrier(world);
-    MPI_Allreduce(&addnode,&addtotal,1,MPI_INT,MPI_SUM,world);
-
-    if (addtotal) {
-      domain->reset_box();
-      atom->natoms += addtotal;
-      if (atom->natoms < 0)
-        error->all(FLERR,"Too many total atoms");
-      if (atom->tag_enable) atom->tag_extend();
-      if (atom->map_style != Atom::MAP_NONE) {
-        atom->nghost = 0;
-        atom->map_init();
-        atom->map_set();
-      }
-    }
   }
+
+  return addnode;
+}
+
+/* ----------------------------------------------------------------------
+   add a copy of the template atoms on top of the system, shifted along
+   z by the number of template periods (size) that continues the periodic
+   structure of the template
+------------------------------------------------------------------------- */
+
+int FixAppendAtoms::append_template()
+{
+  const int addflag = (comm->layout != Comm::LAYOUT_TILED) ?
+      (comm->myloc[2] == comm->procgrid[2] - 1) : (comm->mysplit[2][1] == 1.0);
+  if (!addflag) return 0;
+
+  const double shift = size * (std::lround((domain->boxhi[2] - template_zmax) / size) + 1);
+  const int n = template_type.size();
+  double x[3];
+  for (int m = 0; m < n; m++) {
+    x[0] = template_x[3*m];
+    x[1] = template_x[3*m+1];
+    x[2] = template_x[3*m+2] + shift;
+    atom->avec->create_atom(template_type[m], x);
+  }
+  return n;
 }
