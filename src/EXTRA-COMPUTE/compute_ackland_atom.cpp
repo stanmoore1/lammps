@@ -37,8 +37,6 @@
 
 using namespace LAMMPS_NS;
 
-enum{UNKNOWN,BCC,FCC,HCP,ICO};
-
 /* ---------------------------------------------------------------------- */
 
 ComputeAcklandAtom::ComputeAcklandAtom(LAMMPS *lmp, int narg, char **arg) :
@@ -62,10 +60,10 @@ ComputeAcklandAtom::ComputeAcklandAtom(LAMMPS *lmp, int narg, char **arg) :
   int iarg = 3;
   while (narg > iarg) {
     if (strcmp("legacy",arg[iarg]) == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Invalid compute ackland/atom command");
+      if (iarg+2 > narg) utils::missing_cmd_args(FLERR, "compute ackland/atom legacy", error);
       legacy = utils::logical(FLERR,arg[iarg+1],false,lmp);
       iarg += 2;
-    }
+    } else error->all(FLERR, iarg, "Unknown compute ackland/atom keyword: {}", arg[iarg]);
   }
 }
 
@@ -73,6 +71,8 @@ ComputeAcklandAtom::ComputeAcklandAtom(LAMMPS *lmp, int narg, char **arg) :
 
 ComputeAcklandAtom::~ComputeAcklandAtom()
 {
+  if (copymode) return;
+
   memory->destroy(structure);
   memory->destroy(distsq);
   memory->destroy(nearest);
