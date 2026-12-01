@@ -35,10 +35,9 @@ using namespace FixConst;
 
 static constexpr double BIG = 1.0e30;
 
-// fractions of the step of the profile at the leading and trailing edge of the wave
+// fraction of the step of the profile at the front of the wave
 
-static constexpr double LEADING_EDGE = 0.1;
-static constexpr double TRAILING_EDGE = 0.6;
+static constexpr double FRONT_FRACTION = 0.1;
 
 /* ---------------------------------------------------------------------- */
 
@@ -66,6 +65,8 @@ FixAppendAtoms::FixAppendAtoms(LAMMPS *lmp, int narg, char **arg) :
   xloflag = xhiflag = yloflag = yhiflag = zloflag = zhiflag = 0;
 
   tempflag = 0;
+  tseed = 0;
+  t_target = t_period = t_extent = 0.0;
 
   ranflag = 0;
   ranx = 0.0;
@@ -392,51 +393,39 @@ int FixAppendAtoms::get_spatial()
       }
     }
 
-    // average the values in the "header" bins next to the piston (high)
-    // and ahead of the wave (low), ignoring the first and last bin.
-    // the leading edge of the front is the bin nearest to zhi above 10%
-    // of the step, the trailing edge the bin farthest from zlo above 60%
+    // the value ahead of the wave is the average over the "header" bins in a
+    // distance size below the last header bins; the value behind the wave is
+    // the maximum of the profile (ignoring the first and last bin).  the wave
+    // enters at zlo: the front is the last bin of the contiguous range of bins
+    // above the threshold (FRONT_FRACTION of the step between the two values)
+    // that starts at the second bin, so that fluctuations ahead of the wave
+    // are not taken for the front.
 
     const int n = pos.size();
     const double binsize = (n > 1) ? (pos[1] - pos[0]) : 0.0;
     const int header = (binsize > 0.0) ? MAX(1, static_cast<int>(size / binsize)) : 1;
 
     if (n >= 2 * header + 3) {
-      double max_val = 0.0, min_val = 0.0;
-      for (int i = 1; i <= header; i++) max_val += val[i];
-      for (int i = n - 2 * header; i <= n - 1 - header; i++) min_val += val[i];
-      max_val /= header;
-      min_val /= header;
+      double ahead = 0.0;
+      for (int i = n - 2 * header; i <= n - 1 - header; i++) ahead += val[i];
+      ahead /= header;
 
-      double front_lead = 0.0, front_trail = 0.0, front = 0.0;
-      int found_lead = 0, found_trail = 0;
-      for (int i = n - 1 - header; i > header; i--) {
-        if (val[i] > min_val + LEADING_EDGE * (max_val - min_val)) {
-          front_lead = pos[i];
-          found_lead = 1;
-          break;
-        }
-      }
-      for (int i = header + 1; i <= n - 1 - header; i++) {
-        if (val[i] > min_val + TRAILING_EDGE * (max_val - min_val)) {
-          front_trail = pos[i];
-          found_trail = 1;
-        }
-      }
-      if (found_lead && found_trail && (front_lead - front_trail > spatlead / 2.0))
-        front = front_lead;
-      else if (found_lead && found_trail)
-        front = 0.5 * (front_lead + front_trail);
-      else if (found_lead)
-        front = front_lead;
-      else if (found_trail)
-        front = front_trail;
+      int imax = 1;
+      for (int i = 2; i <= n - 2; i++)
+        if (val[i] > val[imax]) imax = i;
+      const double threshold = ahead + FRONT_FRACTION * (val[imax] - ahead);
 
-      if ((found_lead || found_trail) && (domain->boxhi[2] - front < spatlead)) {
-        advance = 1;
-        utils::logmesg(lmp, "Fix append/atoms: wave front at z = {:.8g} within {:.8g} of zhi = "
-                       "{:.8g}: adding atoms on step {}\n", front, spatlead, domain->boxhi[2],
-                       update->ntimestep);
+      if ((val[imax] > ahead) && (val[1] > threshold)) {
+        int ifront = 1;
+        while ((ifront + 1 <= n - 2) && (val[ifront + 1] > threshold)) ifront++;
+        const double front = pos[ifront];
+
+        if (domain->boxhi[2] - front < spatlead) {
+          advance = 1;
+          utils::logmesg(lmp, "Fix append/atoms: wave front at z = {:.8g} within {:.8g} of "
+                         "zhi = {:.8g}: adding atoms on step {}\n", front, spatlead,
+                         domain->boxhi[2], update->ntimestep);
+        }
       }
     }
   }
@@ -526,7 +515,15 @@ void FixAppendAtoms::pre_exchange()
 {
   if (update->ntimestep % freq) return;
   if (spatflag && (get_spatial() == 0)) return;
+  add_atoms();
+}
 
+/* ----------------------------------------------------------------------
+   add a layer of atoms on top of the system
+------------------------------------------------------------------------- */
+
+void FixAppendAtoms::add_atoms()
+{
   const int nlocal_previous = atom->nlocal;
   int addnode = templateflag ? append_template() : append_lattice();
 

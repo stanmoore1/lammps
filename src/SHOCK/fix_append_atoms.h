@@ -36,6 +36,7 @@ class FixAppendAtoms : public Fix {
   void post_force(int) override;
 
  protected:
+  virtual void add_atoms();
   int get_spatial();
   void store_template();
   int append_lattice();
