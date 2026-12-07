@@ -1,5 +1,8 @@
 # Plumed2 support for PLUMED package
 
+if(POLICY CMP0009)
+  cmake_policy(SET CMP0009 NEW)
+endif()
 # set policy to use the time of extraction as timestamps of files unpacked from downloaded
 # archives, so that updating an archive version triggers rebuilding all dependent objects
 if(POLICY CMP0135)
@@ -12,8 +15,14 @@ mark_as_advanced(PLUMED_SUFFIX)
 
 if(BUILD_MPI)
   set(PLUMED_CONFIG_MPI "--enable-mpi")
-  set(PLUMED_CONFIG_CC  ${CMAKE_MPI_C_COMPILER})
-  set(PLUMED_CONFIG_CXX  ${CMAKE_MPI_CXX_COMPILER})
+  if(MPI_C_COMPILER)
+    set(PLUMED_CONFIG_CC  ${MPI_C_COMPILER})
+  else()
+    set(PLUMED_CONFIG_CC  ${CMAKE_C_COMPILER})
+  endif()
+  if(MPI_CXX_COMPILER)
+    set(PLUMED_CONFIG_CXX  ${MPI_CXX_COMPILER})
+  endif()
   set(PLUMED_CONFIG_CPP "-I ${MPI_CXX_INCLUDE_PATH}")
   set(PLUMED_CONFIG_LIB "${MPI_CXX_LIBRARIES}")
   set(PLUMED_CONFIG_DEP "mpi4win_build")
@@ -60,7 +69,7 @@ if((CMAKE_SYSTEM_NAME STREQUAL "Windows") AND (CMAKE_CROSSCOMPILING))
     URL_HASH SHA256=${PLUMED_SHA256}
     BUILD_IN_SOURCE 1
     # restore the timestamp order that autotools generated files require (see AutotoolsTouch.cmake)
-    PATCH_COMMAND ${CMAKE_COMMAND} -D SOURCE_DIR=<SOURCE_DIR> -P ${LAMMPS_DIR}/cmake/Modules/AutotoolsTouch.cmake
+    PATCH_COMMAND ${CMAKE_COMMAND} -D SOURCE_DIR=<SOURCE_DIR> -P ${CMAKE_SOURCE_DIR}/AutotoolsTouch.cmake
     CONFIGURE_COMMAND ${CROSS_CONFIGURE} --disable-shared --disable-bsymbolic --disable-dlopen
                                          --disable-python --enable-cxx=${PLUMED_CXX_STANDARD}
                                          --enable-modules=-adjmat:+crystallization:-dimred:+drr:+eds:-fisst:+funnel:+logmfd:+manyrestraints:+maze:+opes:+multicolvar:-pamm:-piv:+s2cm:-sasa:-ves
@@ -138,7 +147,7 @@ else()
     elseif(PLUMED_MODE STREQUAL "SHARED")
       set(PLUMED_BUILD_BYPRODUCTS "<INSTALL_DIR>/lib/${CMAKE_SHARED_LIBRARY_PREFIX}plumed${CMAKE_SHARED_LIBRARY_SUFFIX};<INSTALL_DIR>/lib/${CMAKE_SHARED_LIBRARY_PREFIX}plumedKernel${CMAKE_SHARED_LIBRARY_SUFFIX}")
     elseif(PLUMED_MODE STREQUAL "RUNTIME")
-      set(PLUMED_BUILD_BYPRODUCTS "<INSTALL_DIR>/lib/${CMAKE_STATIC_LIBRARY_PREFIX}plumedWrapper${CMAKE_STATIC_LIBRARY_PREFIX}")
+      set(PLUMED_BUILD_BYPRODUCTS "<INSTALL_DIR>/lib/${CMAKE_STATIC_LIBRARY_PREFIX}plumedWrapper${CMAKE_STATIC_LIBRARY_SUFFIX}")
     endif()
 
     include(ExternalProject)

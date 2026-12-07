@@ -104,7 +104,7 @@ where N is the number of LAMMPS atom types:
 * N element names = mapping of Tersoff/MOD elements to atom types
 
 As an example, imagine the Si.tersoff_mod file has Tersoff values for Si.
-If your LAMMPS simulation has 3 Si atoms types, you would use the following
+If your LAMMPS simulation has 3 Si atom types, you would use the following
 pair_coeff command:
 
 .. code-block:: LAMMPS
@@ -205,11 +205,6 @@ for pair interactions.
 
 The *shift* keyword is not supported by the *tersoff/gpu*,
 *tersoff/intel*, *tersoff/table* or *tersoff/table/omp* variants.
-
-.. versionchanged:: TBD
-
-   The *shift* keyword is now also supported by the *tersoff/mod/kk* and
-   *tersoff/mod/c/kk* variants.
 
 The *tersoff/mod* potential files provided with LAMMPS (see the potentials
 directory) are parameterized for metal :doc:`units <units>`.  You can

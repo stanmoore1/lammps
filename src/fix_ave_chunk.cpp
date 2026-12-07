@@ -34,10 +34,13 @@
 using namespace LAMMPS_NS;
 using namespace FixConst;
 
+namespace {
 enum { SCALAR, VECTOR };
 enum { SAMPLE, ALL };
 enum { NOSCALE, ATOM };
 enum { ONE, RUNNING, WINDOW };
+const char *const ave_string[] = {"one", "running", "window"};
+}    // namespace
 
 /* ---------------------------------------------------------------------- */
 
@@ -275,7 +278,7 @@ FixAveChunk::FixAveChunk(LAMMPS *lmp, int narg, char **arg) :
         error->all(FLERR, val.iarg, "Fix ave/chunk compute {} does not calculate a per-atom array",
                    val.id);
       if (val.argindex && (val.argindex > val.val.c->size_peratom_cols))
-        error->all(FLERR, val.iarg, "Fix ave/chunk compute {} vector is accessed out-of-range{}",
+        error->all(FLERR, val.iarg, "Fix ave/chunk compute {} array is accessed out-of-range{}",
                    val.id, utils::errorurl(20));
 
     } else if (val.which == ArgInfo::FIX) {
@@ -292,7 +295,7 @@ FixAveChunk::FixAveChunk(LAMMPS *lmp, int narg, char **arg) :
         error->all(FLERR, val.iarg, "Fix ave/chunk fix {} does not calculate a per-atom array",
                    val.id);
       if (val.argindex && val.argindex > val.val.f->size_peratom_cols)
-        error->all(FLERR, val.iarg, "Fix ave/chunk fix {} vector is accessed out-of-range{}",
+        error->all(FLERR, val.iarg, "Fix ave/chunk fix {} array is accessed out-of-range{}",
                    val.id, utils::errorurl(20));
     } else if (val.which == ArgInfo::VARIABLE) {
       val.val.v = input->variable->find(val.id.c_str());
@@ -320,7 +323,8 @@ FixAveChunk::FixAveChunk(LAMMPS *lmp, int narg, char **arg) :
   if (fp && comm->me == 0) {
     clearerr(fp);
     if (title1) fprintf(fp,"%s\n",title1);
-    else fprintf(fp,"# Chunk-averaged data for fix %s and group %s\n", id, group);
+    else fprintf(fp,"# Chunk-averaged data for fix %s and group %s ave %s version %d\n",
+                 id, group, ave_string[ave], lmp->num_ver);
     if (title2) fprintf(fp,"%s\n",title2);
     else fprintf(fp,"# Timestep Number-of-chunks Total-count\n");
     if (title3) fprintf(fp,"%s\n",title3);

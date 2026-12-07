@@ -5,7 +5,8 @@ existing ones honest.  The OPENMP package (~330 files) threads force styles,
 neighbor builds, and a growing set of computes; a full-package audit (PR #5163,
 2026-08) produced the bug-class catalog at the end of this guide.  There are TWO
 distinct porting models: force styles use the ThrOMP machinery, computes
-deliberately do not.
+deliberately do not.  What remains to port, ranked by effort, is in
+`accelerator-porting-backlog.md`.
 
 ## Architecture: FixOMP, ThrData, ThrOMP
 
@@ -142,11 +143,37 @@ classes -- check for each of them when touching or reviewing an `/omp` file:
    chunking `[lfrom,lto)` over owned atoms only silently skips ghosts
    (the FixNeighHistoryOMP newton-on segfault class).
 
+Two more classes found after the audit:
+
+10. **Compiler-conditional OpenMP directives**: `#if defined(_OPENMP) &&
+    !defined(__NVCC__)` around `omp barrier`/`master`/`atomic` removed them from
+    every KOKKOS/CUDA build, because `nvcc_wrapper` compiles ALL sources there
+    (reaxff/omp segfaults, silently wrong comb/omp charges).  Never guard OpenMP
+    directives on the compiler; nvcc handles them.
+11. **Lazily filled shared caches**: per-atom data computed on demand by whichever
+    thread needs it first, published with a plain "done" flag, races on weakly
+    ordered CPUs (ARM64): readers can see the flag before the data (TIP4P M-site
+    cache in the tip4p `/omp` pair styles).  Fill such data in a separate
+    `omp for` pass (implicit barrier) before it is read.
+
 Related policy: a pair style that creates an internal fix (e.g. neighbor
 history) should request it with `trysuffix=1` only if its own `/omp` children
 actually work with the threaded fix variant; serial-only pair styles pass
 `trysuffix=0` so `-sf omp` does not attach a threaded internal fix behind a
 serial pair style.
+
+OpenMP versions: LAMMPS builds natively on Windows with MSVC, which implements
+only OpenMP 2.0 (`_OPENMP` is 200203 there).  Constructs added later do not
+compile: `#pragma omp atomic read`, `write`, `update`, `capture`, `simd`, tasks.
+Use a plain `#pragma omp atomic` with `x binop= expr` (`+=`, `|=`, ...), a named
+`critical` section, `flush`, or `std::atomic` for atomic loads and stores, and
+search new code for `omp atomic` followed by one of those keywords before
+committing.  At the other end, GCC 16 warns (`-Wdeprecated-openmp`) about
+`omp master` (deprecated in OpenMP 5.1) and `reduction(-:x)` (deprecated in 5.2).
+Write `reduction(+:x)`, which combines the values the same way, and select the
+directive by version as `pair_adp_omp.cpp` does: `#if _OPENMP >= 202011` ->
+`#pragma omp masked`, else `#pragma omp master`.  `_OPENMP` is 201511 for GCC 15,
+202111 for GCC 16, and 202011 for clang 21.
 
 Runtime race detection (beyond code review): a ThreadSanitizer build of the
 OPENMP unit tests needs the OpenMP-aware tooling (libarcher / `OMP_TOOL`)

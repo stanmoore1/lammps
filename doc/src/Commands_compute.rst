@@ -34,6 +34,7 @@ OPT.
    * :doc:`com/chunk <compute_com_chunk>`
    * :doc:`composition/atom (ko) <compute_composition_atom>`
    * :doc:`contact/atom (o) <compute_contact_atom>`
+   * :doc:`continuum/chunk <compute_continuum_chunk>`
    * :doc:`coord/atom (ko) <compute_coord_atom>`
    * :doc:`count/type <compute_count_type>`
    * :doc:`damage/atom <compute_damage_atom>`
@@ -84,6 +85,7 @@ OPT.
    * :doc:`ke/atom/eff <compute_ke_atom_eff>`
    * :doc:`ke/eff <compute_ke_eff>`
    * :doc:`ke/rigid <compute_ke_rigid>`
+   * :doc:`mbar <compute_mbar>`
    * :doc:`mliap <compute_mliap>`
    * :doc:`momentum <compute_momentum>`
    * :doc:`msd <compute_msd>`
@@ -93,6 +95,7 @@ OPT.
    * :doc:`omega/chunk <compute_omega_chunk>`
    * :doc:`orientorder/atom (ko) <compute_orientorder_atom>`
    * :doc:`pace <compute_pace>`
+   * :doc:`pace/atom <compute_pace>`
    * :doc:`pair <compute_pair>`
    * :doc:`pair/local <compute_pair_local>`
    * :doc:`pe <compute_pe>`
@@ -119,6 +122,7 @@ OPT.
    * :doc:`reduce/chunk <compute_reduce_chunk>`
    * :doc:`reduce/region <compute_reduce>`
    * :doc:`rheo/property/atom <compute_rheo_property_atom>`
+   * :doc:`rigid/atom <compute_rigid_atom>`
    * :doc:`rigid/local <compute_rigid_local>`
    * :doc:`saed <compute_saed>`
    * :doc:`slcsa/atom <compute_slcsa_atom>`
@@ -179,6 +183,7 @@ OPT.
    * :doc:`temp/region/eff <compute_temp_region_eff>`
    * :doc:`temp/rotate <compute_temp_rotate>`
    * :doc:`temp/sphere (k) <compute_temp_sphere>`
+   * :doc:`temp/tspin <compute_temp_tspin>`
    * :doc:`temp/uef <compute_temp_uef>`
    * :doc:`ti <compute_ti>`
    * :doc:`torque/chunk <compute_torque_chunk>`

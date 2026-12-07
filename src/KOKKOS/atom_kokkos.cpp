@@ -241,6 +241,14 @@ void *AtomKokkos::extract(const char *name)
 
 void AtomKokkos::sync(const ExecutionSpace space, uint64_t mask)
 {
+  // before the early return below; readers never name MASS_MASK
+  sync_mass(space, MASS_MASK);
+
+  // skip arrays excluded by an overlapping force region
+
+  mask &= ~datamask_exclude;
+  if (!mask) return;
+
   if ((space == Device || space == HostKK) && lmp->kokkos->auto_sync) {
 
     // sync HostKK -> Host if needed
@@ -256,12 +264,34 @@ void AtomKokkos::sync(const ExecutionSpace space, uint64_t mask)
   for (int n = 0; n < nprop_atom; n++) fix_prop_atom[n]->sync(space, mask);
 }
 
+/* ----------------------------------------------------------------------
+   the per-type masses are only written on the host; sync() calls this every
+   time, modified() only when MASS_MASK is named
+------------------------------------------------------------------------- */
+
+void AtomKokkos::sync_mass(const ExecutionSpace space, uint64_t mask)
+{
+  if (!(mask & MASS_MASK) || !mass) return;
+
+  if (space == Host) k_mass.sync_host();
+  else if (space == HostKK) k_mass.sync_hostkk();
+  else k_mass.sync_device();
+}
+
 /* ---------------------------------------------------------------------- */
 
 void AtomKokkos::modified(const ExecutionSpace space, uint64_t mask)
 {
+  // skip arrays excluded by an overlapping force region
+
+  mask &= ~datamask_exclude;
+  if (!mask) return;
+
   avecKK->modified(space, mask);
   for (int n = 0; n < nprop_atom; n++) fix_prop_atom[n]->modified(space, mask);
+
+  // only the host writes the per-type masses
+  if ((mask & MASS_MASK) && mass && (space == Host)) k_mass.modify_host();
 
   if ((space == Device || space == HostKK) && lmp->kokkos->auto_sync) {
     avecKK->sync(Host, mask);
@@ -326,8 +356,7 @@ void AtomKokkos::sort()
 
   if (!sort_legacy) {
     int flag = 1;
-    for (int iextra = 0; iextra < atom->nextra_grow; iextra++) {
-      auto fix_iextra = modify->fix[atom->extra_grow[iextra]];
+    for (auto *fix_iextra : atom->extra_grow) {
       if (!fix_iextra->sort_device) {
         flag = 0;
         if (comm->me == 0)
@@ -370,8 +399,7 @@ void AtomKokkos::sort()
     // be host-current here and claimed again below.  ALL_MASK above covers only
     // the arrays that Atom owns.
 
-    for (int iextra = 0; iextra < atom->nextra_grow; iextra++) {
-      auto fix_iextra = modify->fix[atom->extra_grow[iextra]];
+    for (auto *fix_iextra : atom->extra_grow) {
       if (!fix_iextra->kokkosable) continue;
       KokkosBase *kkbase = dynamic_cast<KokkosBase *>(fix_iextra);
       if (kkbase) kkbase->sync_host_for_sort();
@@ -382,8 +410,7 @@ void AtomKokkos::sort()
     Atom::sort();
     lmp->kokkos->auto_sync = prev_auto_sync;
 
-    for (int iextra = 0; iextra < atom->nextra_grow; iextra++) {
-      auto fix_iextra = modify->fix[atom->extra_grow[iextra]];
+    for (auto *fix_iextra : atom->extra_grow) {
       if (!fix_iextra->kokkosable) continue;
       KokkosBase *kkbase = dynamic_cast<KokkosBase *>(fix_iextra);
       if (kkbase) kkbase->modified_host_for_sort();
@@ -428,9 +455,8 @@ void AtomKokkos::sort_device()
 
   avecKK->sort_kokkos(Sorter);
 
-  if (atom->nextra_grow) {
-    for (int iextra = 0; iextra < atom->nextra_grow; iextra++) {
-      auto fix_iextra = modify->fix[atom->extra_grow[iextra]];
+  if (!atom->extra_grow.empty()) {
+    for (auto *fix_iextra : atom->extra_grow) {
       KokkosBase *kkbase = dynamic_cast<KokkosBase*>(fix_iextra);
 
       kkbase->sort_kokkos(Sorter);

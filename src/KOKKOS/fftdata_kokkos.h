@@ -125,7 +125,7 @@
     #define FFT_KOKKOS_MKL_PREC DFTI_DOUBLE
   #endif
 #elif defined(FFT_KOKKOS_MKL)
-  #include "mkl_dft.h"
+  #include "mkl_dfti.h"
   #if defined(FFT_SINGLE)
     typedef float _Complex FFT_KOKKOS_DATA;
     #define FFT_KOKKOS_MKL_PREC DFTI_SINGLE
@@ -263,11 +263,5 @@ typedef tdual_int_64::t_host_um t_int_64_um;
 
 typedef struct FFTArrayTypes<LMPDeviceType> FFT_DAT;
 typedef struct FFTArrayTypes<LMPHostType> FFT_HAT;
-
-
-#if defined(FFT_KOKKOS_KISS)
-#include "kissfft_kokkos.h" // uses t_FFT_DATA_1d, needs to come last
-#endif
-
 
 #endif

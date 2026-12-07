@@ -360,8 +360,17 @@ std::string platform::compiler_info()
 {
   std::string buf = "(Unknown)";
 #if defined(__INTEL_LLVM_COMPILER)
-  double version = static_cast<double>(__INTEL_LLVM_COMPILER) * 0.01;
-  buf = fmt::format("Intel LLVM C++ {:.1f} / {}", version, __VERSION__);
+  // __INTEL_LLVM_COMPILER is VVVVRP before version 2021.2.0 and VVVVRRPP since
+#if __INTEL_LLVM_COMPILER < 1000000L
+  constexpr int major = __INTEL_LLVM_COMPILER / 100;
+  constexpr int minor = (__INTEL_LLVM_COMPILER / 10) % 10;
+  constexpr int patch = __INTEL_LLVM_COMPILER % 10;
+#else
+  constexpr int major = __INTEL_LLVM_COMPILER / 10000;
+  constexpr int minor = (__INTEL_LLVM_COMPILER / 100) % 100;
+  constexpr int patch = __INTEL_LLVM_COMPILER % 100;
+#endif
+  buf = fmt::format("Intel LLVM C++ {}.{}.{} / {}", major, minor, patch, __VERSION__);
 #elif defined(__ibmxl__)
   buf = fmt::format("IBM XL C/C++ (Clang) {}.{}.{}", __ibmxl_version__, __ibmxl_release__,
                     __ibmxl_modification__);
@@ -369,13 +378,6 @@ std::string platform::compiler_info()
   buf = fmt::format("Clang C++ {}", __VERSION__);
 #elif defined(__PGI)
   buf = fmt::format("PGI C++ {}.{}", __PGIC__, __PGIC_MINOR__);
-#elif defined(__INTEL_COMPILER)
-#if !defined(__VERSION__)
-#define __VERSION__ __INTEL_COMPILER_BUILD_DATE
-#endif
-  double version = static_cast<double>(__INTEL_COMPILER) * 0.01;
-  buf = fmt::format("Intel Classic C++ {:.2f}.{} / {}", version, __INTEL_COMPILER_UPDATE,
-                    __VERSION__);
 #elif defined(__MINGW64__)
   buf = fmt::format("MinGW-w64 64bit {}.{} / GNU C++ {}", __MINGW64_VERSION_MAJOR,
                     __MINGW64_VERSION_MINOR, __VERSION__);
@@ -532,6 +534,30 @@ std::string platform::compress_info()
   if (none_found) buf += "None\n";
   return buf;
 }
+
+/* ----------------------------------------------------------------------
+   check if process has superuser (root) or administrator privileges
+------------------------------------------------------------------------- */
+
+bool platform::is_superuser()
+{
+#if defined(_WIN32)
+  // a process started with "Run as administrator" has an elevated access token
+  bool elevated = false;
+  HANDLE token = nullptr;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    TOKEN_ELEVATION elevation;
+    DWORD size = sizeof(elevation);
+    if (GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size))
+      elevated = (elevation.TokenIsElevated != 0);
+    CloseHandle(token);
+  }
+  return elevated;
+#else
+  return (geteuid() == 0);
+#endif
+}
+
 /* ----------------------------------------------------------------------
    set environment variable
 ------------------------------------------------------------------------- */
@@ -610,8 +636,6 @@ std::string platform::find_exe_path(const std::string &cmd)
 #ifdef _WIN32
   // windows always looks in "." and does it first
   pathdirs.insert(pathdirs.begin(), ".");
-#else
-  struct stat info;
 #endif
   for (const auto &dir : pathdirs) {
     std::string exe = path_join(dir, cmd);
@@ -619,12 +643,10 @@ std::string platform::find_exe_path(const std::string &cmd)
     const char *extensions[] = {".exe", ".com", ".bat", nullptr};
     for (auto ext = extensions; *ext != nullptr; ++ext) {
       auto exe_path = exe + *ext;
-      if (file_is_readable(exe_path)) return exe_path;
+      if (file_is_executable(exe_path)) return exe_path;
     }
 #else
-    memset(&info, 0, sizeof(info));
-    if (stat(exe.c_str(), &info) != 0) continue;
-    if ((info.st_mode & (S_IXOTH | S_IXGRP | S_IXUSR)) != 0) return exe;
+    if (file_is_executable(exe)) return exe;
 #endif
   }
   return "";
@@ -1027,6 +1049,23 @@ bool platform::file_is_writable(const std::string &path)
 }
 
 /* ----------------------------------------------------------------------
+   check if path is a regular file that can be executed
+------------------------------------------------------------------------- */
+
+bool platform::file_is_executable(const std::string &path)
+{
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec)) return false;
+#if defined(_WIN32)
+  // Windows has no execute permission, so check for known file name extensions
+  const auto ext = utils::lowercase(std::filesystem::path(path).extension().string());
+  return (ext == ".exe") || (ext == ".com") || (ext == ".bat") || (ext == ".cmd");
+#else
+  return access(path.c_str(), X_OK) == 0;
+#endif
+}
+
+/* ----------------------------------------------------------------------
    read first line of file to see if it is a redirect file of a git checkout
    on a file system without symlinks
 ------------------------------------------------------------------------- */
@@ -1034,13 +1073,21 @@ bool platform::file_is_writable(const std::string &path)
 std::string platform::file_redirect(const std::string &path)
 {
 #if defined(_WIN32)
-  // read the first (and only) line and see if it is a valid path
+  // read the first (and only) line and see if it is a valid path.  As for a symbolic link,
+  // a relative path is relative to the folder of the redirect file; it is also tried
+  // relative to the current working directory, where both are the same for files in it.
   SafeFilePtr fp = fopen(path.c_str(), "r");
   if (fp) {
     char buffer[1024];
     if (fgets(buffer, 1024, fp)) {
       auto target = utils::trim(buffer);
-      if (platform::file_is_readable(target)) return target;
+      if (!target.empty()) {
+        if (!std::filesystem::path(target).is_absolute()) {
+          auto relative = platform::path_join(platform::path_dirname(path), target);
+          if (platform::file_is_readable(relative)) return relative;
+        }
+        if (platform::file_is_readable(target)) return target;
+      }
     }
   }
 #endif
@@ -1104,7 +1151,6 @@ FILE *platform::compressed_read(const std::string &file)
 {
   FILE *fp = nullptr;
 
-#if defined(LAMMPS_GZIP)
   const auto &compress = find_compress_type(file);
   if (compress.style == ::compress_info::NONE) return nullptr;
 
@@ -1123,7 +1169,6 @@ FILE *platform::compressed_read(const std::string &file)
   if (!find_exe_path(compress.command).empty())
     // put quotes around file name so that they may contain blanks
     fp = popen((compress.command + compress.uncompressflags + "\"" + file + "\""), "r");
-#endif
   return fp;
 }
 
@@ -1135,7 +1180,6 @@ FILE *platform::compressed_write(const std::string &file)
 {
   FILE *fp = nullptr;
 
-#if defined(LAMMPS_GZIP)
   const auto &compress = find_compress_type(file);
   if (compress.style == ::compress_info::NONE) return nullptr;
   if (!file_is_writable(file)) return nullptr;
@@ -1148,8 +1192,23 @@ FILE *platform::compressed_write(const std::string &file)
     // put quotes around file name for shell command so that they may contain blanks
     fp = popen((compress.command + compress.compressflags + "\"" + file + "\""), "w");
   }
-#endif
   return fp;
+}
+
+/* ----------------------------------------------------------------------
+   explain why opening a pipe to a compressed file failed
+------------------------------------------------------------------------- */
+
+std::string platform::compressed_open_error(const std::string &file)
+{
+  // get system error first, since searching for the program may change errno
+  auto syserror = utils::getsyserror();
+  const auto &compress = find_compress_type(file);
+  if ((compress.style != ::compress_info::NONE) && find_exe_path(compress.command).empty())
+    return fmt::format("Program '{}' required for '.{}' files was not found in any folder listed "
+                       "in the PATH environment variable",
+                       compress.command, compress.extension);
+  return syserror;
 }
 
 /* ---------------------------------------------------------------------- */

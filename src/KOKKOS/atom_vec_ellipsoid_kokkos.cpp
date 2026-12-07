@@ -24,7 +24,6 @@
 #include "math_const.h"
 #include "memory.h"
 #include "memory_kokkos.h"
-#include "modify.h"
 
 #include <cstring>
 
@@ -114,9 +113,7 @@ void AtomVecEllipsoidKokkos::grow(int n)
   memoryKK->grow_kokkos(atomKK->k_torque,atomKK->torque,nmax,"atom:torque");
   memoryKK->grow_kokkos(atomKK->k_ellipsoid,atomKK->ellipsoid,nmax,"atom:ellipsoid");
 
-  if (atom->nextra_grow)
-    for (int iextra = 0; iextra < atom->nextra_grow; iextra++)
-      modify->fix[atom->extra_grow[iextra]]->grow_arrays(nmax);
+  for (auto *ifix : atom->extra_grow) ifix->grow_arrays(nmax);
 
   grow_pointers();
   atomKK->sync(Host,ALL_MASK);
@@ -210,6 +207,7 @@ void AtomVecEllipsoidKokkos::sort_kokkos(Kokkos::BinSort<KeyViewType, BinOp> &So
 
 /* ------------------------------------------------------------------------- */
 
+namespace {
 template<class DeviceType>
 struct AtomVecEllipsoidKokkos_PackCommBonus {
   typedef DeviceType device_type;
@@ -252,6 +250,7 @@ struct AtomVecEllipsoidKokkos_PackCommBonus {
     }
   }
 };
+}    // namespace
 
 /* ------------------------------------------------------------------------- */
 
@@ -274,6 +273,7 @@ void AtomVecEllipsoidKokkos::pack_comm_bonus_kokkos(const int &n, const DAT::tdu
 
 /* ---------------------------------------------------------------------- */
 
+namespace {
 template<class DeviceType>
 struct AtomVecEllipsoidKokkos_UnpackCommBonus {
   typedef DeviceType device_type;
@@ -315,6 +315,7 @@ struct AtomVecEllipsoidKokkos_UnpackCommBonus {
     }
   }
 };
+}    // namespace
 
 /* ---------------------------------------------------------------------- */
 
@@ -341,6 +342,7 @@ void AtomVecEllipsoidKokkos::unpack_comm_bonus_kokkos(const int &n, const int &f
 
 /* ---------------------------------------------------------------------- */
 
+namespace {
 template<class DeviceType>
 struct AtomVecEllipsoidKokkos_PackCommSelfBonus {
   typedef DeviceType device_type;
@@ -372,6 +374,7 @@ struct AtomVecEllipsoidKokkos_PackCommSelfBonus {
     }
   }
 };
+}    // namespace
 
 /* ---------------------------------------------------------------------- */
 
@@ -398,6 +401,7 @@ void AtomVecEllipsoidKokkos::pack_comm_self_bonus_kokkos(const int &n,
 
 /* ---------------------------------------------------------------------- */
 
+namespace {
 template<class DeviceType>
 struct AtomVecEllipsoidKokkos_PackCommSelfFusedBonus {
   typedef DeviceType device_type;
@@ -449,6 +453,7 @@ struct AtomVecEllipsoidKokkos_PackCommSelfFusedBonus {
     }
   }
 };
+}    // namespace
 
 /* ---------------------------------------------------------------------- */
 
@@ -474,6 +479,7 @@ void AtomVecEllipsoidKokkos::pack_comm_self_fused_bonus_kokkos(const int &n,
 
 /* ---------------------------------------------------------------------- */
 
+namespace {
 template<class DeviceType>
 struct AtomVecEllipsoidKokkos_PackBorderBonus {
   typedef DeviceType device_type;
@@ -524,6 +530,7 @@ struct AtomVecEllipsoidKokkos_PackBorderBonus {
     }
   }
 };
+}    // namespace
 
 /* ---------------------------------------------------------------------- */
 
@@ -549,6 +556,7 @@ void AtomVecEllipsoidKokkos::pack_border_bonus_kokkos(int n, DAT::tdual_int_1d k
 
 /* ------------------------------------------------------------------------- */
 
+namespace {
 template<class DeviceType>
 struct AtomVecEllipsoidKokkos_UnpackBorderBonus {
   typedef DeviceType device_type;
@@ -609,6 +617,7 @@ struct AtomVecEllipsoidKokkos_UnpackBorderBonus {
     }
   }
 };
+}    // namespace
 
 /* ------------------------------------------------------------------------- */
 
@@ -648,6 +657,7 @@ void AtomVecEllipsoidKokkos::unpack_border_bonus_kokkos(const int &n, const int 
 
 /* ---------------------------------------------------------------------- */
 
+namespace {
 template<class DeviceType>
 struct AtomVecEllipsoidKokkos_PackExchangeBonus {
   typedef DeviceType device_type;
@@ -722,9 +732,11 @@ struct AtomVecEllipsoidKokkos_PackExchangeBonus {
     }
   }
 };
+}    // namespace
 
 /* ---------------------------------------------------------------------- */
 
+namespace {
 template<class DeviceType>
 struct AtomVecEllipsoidKokkos_BackfillEllipsoid {
   typedef DeviceType device_type;
@@ -775,6 +787,7 @@ struct AtomVecEllipsoidKokkos_BackfillEllipsoid {
     }
   }
 };
+}    // namespace
 
 /* ---------------------------------------------------------------------- */
 
@@ -826,6 +839,7 @@ void AtomVecEllipsoidKokkos::pack_exchange_bonus_kokkos(const int &nsend,
 
 /* ---------------------------------------------------------------------- */
 
+namespace {
 template<class DeviceType>
 struct AtomVecEllipsoidKokkos_UnpackExchangeBonus {
   typedef DeviceType device_type;
@@ -881,6 +895,7 @@ struct AtomVecEllipsoidKokkos_UnpackExchangeBonus {
     }
   }
 };
+}    // namespace
 
 /* ---------------------------------------------------------------------- */
 
