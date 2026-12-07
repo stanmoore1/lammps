@@ -1,7 +1,10 @@
 .. index:: pair_style granular
+.. index:: pair_style granular/kk
 
 pair_style granular command
 ===========================
+
+Accelerator Variants: *granular/kk*
 
 Syntax
 """"""
@@ -356,6 +359,21 @@ set of sub-models.  Any unused quantities are zeroed.
 
 These extra quantities can be accessed by the :doc:`compute pair/local
 <compute_pair_local>` command, as *p1*, *p2*, ..., *p12*\ .
+
+----------
+
+.. include:: accel_styles.rst
+
+The *granular/kk* variant supports only a subset of the sub-models:
+the *hooke*, *hertz*, and *hertz/material* normal models; the
+*velocity*, *mass_velocity*, *viscoelastic*, *tsuji*, and
+*coeff_restitution* damping models; and the *linear_nohistory*,
+*linear_history*, *linear_history_classic*, *mindlin_classic*,
+*mindlin*, and *mindlin/force* tangential models.  It does not
+support rolling, twisting, or heat models, the *synchronized_verlet*
+keyword, or the rigid body masses of a :doc:`fix rigid <fix_rigid>`
+command.  It requires a half neighbor list, and *newton pair off*
+when a sub-model stores contact history.
 
 ----------
 

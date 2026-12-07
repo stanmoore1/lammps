@@ -79,6 +79,9 @@ class PairGranular : public Pair {
   void prune_models();
   void set_heat_flag();
 
+  // style of the fix storing the contact history; accelerated variants override it
+  virtual std::string history_fix_style() const { return "NEIGH_HISTORY"; }
+
   int size_history;
   int heat_flag;
 

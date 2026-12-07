@@ -530,6 +530,8 @@ action pair_gauss_kokkos.cpp pair_gauss.cpp
 action pair_gauss_kokkos.h pair_gauss.h
 action pair_gran_hooke_history_kokkos.cpp pair_gran_hooke_history.cpp
 action pair_gran_hooke_history_kokkos.h pair_gran_hooke_history.h
+action pair_granular_kokkos.cpp pair_granular.cpp
+action pair_granular_kokkos.h pair_granular.h
 action pair_gw_kokkos.cpp pair_gw.cpp
 action pair_gw_kokkos.h pair_gw.h
 action pair_gw_zbl_kokkos.cpp pair_gw_zbl.cpp
