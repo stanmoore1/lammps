@@ -68,6 +68,7 @@ class CommBrickDirectKokkos : public CommBrickDirect {
   DAT::tdual_int_1d k_self_flag;
   DAT::tdual_double_1d k_buf_send_obj,k_buf_recv_obj;
   int totalsend;
+  CommExchangeKokkos *exchanger;
 
   template<class DeviceType> void forward_comm_object(class KokkosBase *, int);
   template<class DeviceType> void reverse_comm_object(class KokkosBase *, int);

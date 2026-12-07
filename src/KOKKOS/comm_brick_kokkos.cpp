@@ -66,11 +66,7 @@ CommBrickKokkos::CommBrickKokkos(LAMMPS *lmp) : CommBrick(lmp)
   memory->destroy(buf_recv);
   buf_recv = nullptr;
 
-  k_exchange_sendlist = DAT::tdual_int_1d("comm:k_exchange_sendlist",100);
-  k_exchange_copylist = DAT::tdual_int_1d("comm:k_exchange_copylist",100);
-  k_exchange_sendlist_bonus = DAT::tdual_int_1d("comm:k_exchange_sendlist_bonus",100);
-  k_exchange_copylist_bonus = DAT::tdual_int_1d("comm:k_exchange_copylist_bonus",100);
-  k_count = DAT::tdual_int_1d("comm:k_count",2);
+  exchanger = new CommExchangeKokkos(lmp);
 
   memory->destroy(maxsendlist);
   maxsendlist = nullptr;
@@ -103,12 +99,14 @@ CommBrickKokkos::CommBrickKokkos(LAMMPS *lmp) : CommBrick(lmp)
 CommBrickKokkos::CommBrickKokkos(LAMMPS *_lmp, Comm *oldcomm) : CommBrick(_lmp,oldcomm)
 {
   sendlist = nullptr;
+  exchanger = new CommExchangeKokkos(_lmp);
 }
 
 /* ---------------------------------------------------------------------- */
 
 CommBrickKokkos::~CommBrickKokkos()
 {
+  delete exchanger;
   memoryKK->destroy_kokkos(k_sendlist,sendlist);
   sendlist = nullptr;
   memoryKK->destroy_kokkos(k_buf_send,buf_send);
@@ -1008,35 +1006,15 @@ void CommBrickKokkos::reverse_comm(Dump *dump, int size)
 void CommBrickKokkos::exchange()
 {
   if (!exchange_comm_legacy) {
-    if (atom->nextra_grow) {
-
-      // check if all fixes with atom-based arrays support exchange on device
-
-      int flag = 1;
-      for (int iextra = 0; iextra < atom->nextra_grow; iextra++) {
-        auto fix_iextra = modify->fix[atom->extra_grow[iextra]];
-        if (!fix_iextra->exchange_comm_device) {
-          flag = 0;
-          if (comm->me == 0)
-            error->warning(FLERR,"Fix {} not compatible with sending data in Kokkos communication", fix_iextra->style);
-          break;
-        }
-      }
-
-      if (!flag) {
-        if (comm->me == 0) {
-          error->warning(FLERR,"Fix with atom-based arrays not compatible with sending data in Kokkos communication, "
-                         "switching to legacy exchange/border communication");
-        }
-        exchange_comm_legacy = true;
-        lmp->kokkos->exchange_comm_legacy = 1;
-      }
+    if (!exchanger->fixes_support_device()) {
+      exchange_comm_legacy = true;
+      lmp->kokkos->exchange_comm_legacy = 1;
     }
   }
 
   if (!exchange_comm_legacy) {
-    if (exchange_comm_on_host) exchange_device<LMPHostType>();
-    else exchange_device<LMPDeviceType>();
+    if (exchange_comm_on_host) exchanger->exchange_device<LMPHostType>();
+    else exchanger->exchange_device<LMPDeviceType>();
     return;
   }
 
@@ -1046,6 +1024,66 @@ void CommBrickKokkos::exchange()
   CommBrick::exchange();
   lmp->kokkos->auto_sync = prev_auto_sync;
   atomKK->modified(Host,atomKK->avecKK->datamask_exchange);
+}
+
+/* ----------------------------------------------------------------------
+   device version of the dimension-by-dimension atom exchange
+   CommBrick and CommBrickDirect move atoms the same way (through procneigh),
+     so the KOKKOS brick and brick/direct comm styles share this class
+   it owns its send/recv buffers, separate from the ones used for borders
+------------------------------------------------------------------------- */
+
+CommExchangeKokkos::CommExchangeKokkos(LAMMPS *lmp) : Pointers(lmp)
+{
+  maxsend = maxrecv = 0;
+  k_exchange_sendlist = DAT::tdual_int_1d("comm:k_exchange_sendlist",100);
+  k_exchange_copylist = DAT::tdual_int_1d("comm:k_exchange_copylist",100);
+  k_exchange_sendlist_bonus = DAT::tdual_int_1d("comm:k_exchange_sendlist_bonus",100);
+  k_exchange_copylist_bonus = DAT::tdual_int_1d("comm:k_exchange_copylist_bonus",100);
+  k_count = DAT::tdual_int_1d("comm:k_count",2);
+}
+
+/* ----------------------------------------------------------------------
+   return 1 if all fixes with per-atom arrays can pack/unpack on the device
+   otherwise print a warning and return 0, so the caller uses the legacy path
+------------------------------------------------------------------------- */
+
+int CommExchangeKokkos::fixes_support_device()
+{
+  for (int iextra = 0; iextra < atom->nextra_grow; iextra++) {
+    auto fix_iextra = modify->fix[atom->extra_grow[iextra]];
+    if (!fix_iextra->exchange_comm_device) {
+      if (comm->me == 0) {
+        error->warning(FLERR,"Fix {} not compatible with sending data in Kokkos communication",
+                       fix_iextra->style);
+        error->warning(FLERR,"Fix with atom-based arrays not compatible with sending data in "
+                       "Kokkos communication, switching to legacy exchange/border communication");
+      }
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* ----------------------------------------------------------------------
+   grow the exchange buffers, contents need not be kept
+   n = number of doubles
+------------------------------------------------------------------------- */
+
+void CommExchangeKokkos::grow_send(int n)
+{
+  maxsend = static_cast<int> (BUFFACTOR * n);
+  const int ncol = atomKK->avecKK->size_border;
+  MemoryKokkos::realloc_kokkos(k_buf_send,"comm:k_buf_send_exchange",
+                               (maxsend+Comm::BUFEXTRA)/ncol,ncol);
+}
+
+void CommExchangeKokkos::grow_recv(int n)
+{
+  maxrecv = static_cast<int> (BUFFACTOR * n);
+  const int ncol = atomKK->avecKK->size_border;
+  MemoryKokkos::realloc_kokkos(k_buf_recv,"comm:k_buf_recv_exchange",
+                               (maxrecv+Comm::BUFEXTRA)/ncol,ncol);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1102,7 +1140,7 @@ struct BuildExchangeListFunctor {
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
-void CommBrickKokkos::exchange_device()
+void CommExchangeKokkos::exchange_device()
 {
   int nsend,nrecv,nrecv1,nrecv2,nlocal,nlocal_bonus;
   double *sublo,*subhi;
@@ -1117,7 +1155,7 @@ void CommBrickKokkos::exchange_device()
   // map_set() is done at end of borders()
 
   if (lmp->kokkos->atom_map_legacy)
-    if (map_style != Atom::MAP_NONE) atom->map_clear();
+    if (atom->map_style != Atom::MAP_NONE) atom->map_clear();
 
   // clear ghost count and any ghost bonus data internal to AtomVec
 
@@ -1126,9 +1164,12 @@ void CommBrickKokkos::exchange_device()
 
   if (comm->nprocs > 1) { // otherwise no-op
 
+    if (maxsend == 0) grow_send(BUFMIN);
+    if (maxrecv == 0) grow_recv(BUFMIN);
+
     // subbox bounds for orthogonal or triclinic
 
-    if (triclinic == 0) {
+    if (domain->triclinic == 0) {
       sublo = domain->sublo;
       subhi = domain->subhi;
     } else {
@@ -1293,16 +1334,12 @@ void CommBrickKokkos::exchange_device()
       k_exchange_copylist_bonus.modify_host();
       k_exchange_copylist_bonus.sync<DeviceType>();
 
-      if (nsend > maxsend) grow_send_kokkos(nsend,0);
+      if (nsend > maxsend) grow_send(nsend);
       nsend =
         atomKK->avecKK->pack_exchange_kokkos(count,k_buf_send,
                                    k_exchange_sendlist,k_exchange_copylist,
                                    k_exchange_copylist_bonus,
                                    ExecutionSpaceFromDevice<DeviceType>::space);
-
-      // pack_exchange_kokkos may resize k_buf_send
-
-      buf_send = k_buf_send.view_host().data();
 
       atom->nlocal = nlocal;
       if (bonus_flag) atomKK->avecKK->set_status_nlocal_bonus(nlocal_bonus);
@@ -1316,37 +1353,37 @@ void CommBrickKokkos::exchange_device()
 
       const int data_size = atomKK->avecKK->size_exchange;
 
-      if (procgrid[dim] == 1) nrecv = 0;
+      if (comm->procgrid[dim] == 1) nrecv = 0;
       else {
-        MPI_Sendrecv(&nsend,1,MPI_INT,procneigh[dim][0],0,
-                     &nrecv1,1,MPI_INT,procneigh[dim][1],0,world,MPI_STATUS_IGNORE);
+        MPI_Sendrecv(&nsend,1,MPI_INT,comm->procneigh[dim][0],0,
+                     &nrecv1,1,MPI_INT,comm->procneigh[dim][1],0,world,MPI_STATUS_IGNORE);
         nrecv = nrecv1;
-        if (procgrid[dim] > 2) {
-          MPI_Sendrecv(&nsend,1,MPI_INT,procneigh[dim][1],0,
-                       &nrecv2,1,MPI_INT,procneigh[dim][0],0,world,MPI_STATUS_IGNORE);
+        if (comm->procgrid[dim] > 2) {
+          MPI_Sendrecv(&nsend,1,MPI_INT,comm->procneigh[dim][1],0,
+                       &nrecv2,1,MPI_INT,comm->procneigh[dim][0],0,world,MPI_STATUS_IGNORE);
           nrecv += nrecv2;
         }
-        if (nrecv > maxrecv) grow_recv_kokkos(nrecv);
+        if (nrecv > maxrecv) grow_recv(nrecv);
 
         // the buffer is packed before the MPI calls, so one fence covers both
 
         DeviceType().fence();
         MPI_Irecv(k_buf_recv.view<DeviceType>().data(),nrecv1,
-                  MPI_DOUBLE,procneigh[dim][1],0,
+                  MPI_DOUBLE,comm->procneigh[dim][1],0,
                   world,&request);
 
         MPI_Send(k_buf_send.view<DeviceType>().data(),nsend,
-                 MPI_DOUBLE,procneigh[dim][0],0,world);
+                 MPI_DOUBLE,comm->procneigh[dim][0],0,world);
 
         MPI_Wait(&request,MPI_STATUS_IGNORE);
 
-        if (procgrid[dim] > 2) {
+        if (comm->procgrid[dim] > 2) {
           MPI_Irecv(k_buf_recv.view<DeviceType>().data()+nrecv1,
-                    nrecv2,MPI_DOUBLE,procneigh[dim][0],0,
+                    nrecv2,MPI_DOUBLE,comm->procneigh[dim][0],0,
                     world,&request);
 
           MPI_Send(k_buf_send.view<DeviceType>().data(),nsend,
-                   MPI_DOUBLE,procneigh[dim][1],0,world);
+                   MPI_DOUBLE,comm->procneigh[dim][1],0,world);
 
           MPI_Wait(&request,MPI_STATUS_IGNORE);
         }
@@ -1374,50 +1411,50 @@ void CommBrickKokkos::exchange_device()
           nsend = count;
           if (nsend) {
             if (nsend*fix_iextra->maxexchange > maxsend)
-              grow_send_kokkos(nsend*fix_iextra->maxexchange,0);
+              grow_send(nsend*fix_iextra->maxexchange);
             nextrasend = kkbase->pack_exchange_kokkos(
               count,k_buf_send,k_exchange_sendlist,k_exchange_copylist,
               ExecutionSpaceFromDevice<DeviceType>::space);
           }
 
           int nextrarecv,nextrarecv1,nextrarecv2;
-          if (procgrid[dim] == 1) nextrarecv = 0;
+          if (comm->procgrid[dim] == 1) nextrarecv = 0;
           else {
-            MPI_Sendrecv(&nextrasend,1,MPI_INT,procneigh[dim][0],0,
-                         &nextrarecv1,1,MPI_INT,procneigh[dim][1],0,
+            MPI_Sendrecv(&nextrasend,1,MPI_INT,comm->procneigh[dim][0],0,
+                         &nextrarecv1,1,MPI_INT,comm->procneigh[dim][1],0,
                          world,MPI_STATUS_IGNORE);
 
             nextrarecv = nextrarecv1;
 
-            if (procgrid[dim] > 2) {
-              MPI_Sendrecv(&nextrasend,1,MPI_INT,procneigh[dim][1],0,
-                           &nextrarecv2,1,MPI_INT,procneigh[dim][0],0,
+            if (comm->procgrid[dim] > 2) {
+              MPI_Sendrecv(&nextrasend,1,MPI_INT,comm->procneigh[dim][1],0,
+                           &nextrarecv2,1,MPI_INT,comm->procneigh[dim][0],0,
                            world,MPI_STATUS_IGNORE);
 
               nextrarecv += nextrarecv2;
             }
 
-            if (nextrarecv > maxrecv) grow_recv_kokkos(nextrarecv);
+            if (nextrarecv > maxrecv) grow_recv(nextrarecv);
 
             // the buffer is packed before the MPI calls, one fence covers both
 
             DeviceType().fence();
             MPI_Irecv(k_buf_recv.view<DeviceType>().data(),nextrarecv1,
-                      MPI_DOUBLE,procneigh[dim][1],0,
+                      MPI_DOUBLE,comm->procneigh[dim][1],0,
                       world,&request);
 
             MPI_Send(k_buf_send.view<DeviceType>().data(),nextrasend,
-                     MPI_DOUBLE,procneigh[dim][0],0,world);
+                     MPI_DOUBLE,comm->procneigh[dim][0],0,world);
 
             MPI_Wait(&request,MPI_STATUS_IGNORE);
 
-            if (procgrid[dim] > 2) {
+            if (comm->procgrid[dim] > 2) {
               MPI_Irecv(k_buf_recv.view<DeviceType>().data()+nextrarecv1,
-                        nextrarecv2,MPI_DOUBLE,procneigh[dim][0],0,
+                        nextrarecv2,MPI_DOUBLE,comm->procneigh[dim][0],0,
                         world,&request);
 
               MPI_Send(k_buf_send.view<DeviceType>().data(),nextrasend,
-                       MPI_DOUBLE,procneigh[dim][1],0,world);
+                       MPI_DOUBLE,comm->procneigh[dim][1],0,world);
 
               MPI_Wait(&request,MPI_STATUS_IGNORE);
             }
@@ -1442,6 +1479,11 @@ void CommBrickKokkos::exchange_device()
     atomKK->modified(Host,ALL_MASK);
   }
 }
+
+template void CommExchangeKokkos::exchange_device<LMPHostType>();
+#ifdef LMP_KOKKOS_GPU
+template void CommExchangeKokkos::exchange_device<LMPDeviceType>();
+#endif
 
 /* ----------------------------------------------------------------------
    borders: list nearby atoms to send to neighboring procs at every timestep

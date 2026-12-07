@@ -157,14 +157,14 @@ void FixRigidSmallKokkos<DeviceType>::reverse_comm_device_kk(int size)
 
 /* ----------------------------------------------------------------------
    true when atom exchange runs on the device
-   comm_style brick/direct always exchanges atoms on the host
 ------------------------------------------------------------------------- */
 
 template<class DeviceType>
 bool FixRigidSmallKokkos<DeviceType>::device_exchange_active()
 {
-  if (comm->style != Comm::BRICK) return false;
-  return !((CommBrickKokkos *) comm)->exchange_comm_legacy;
+  if (comm->style == Comm::BRICK) return !((CommBrickKokkos *) comm)->exchange_comm_legacy;
+  if (comm->style == Comm::BRICK_DIRECT) return !lmp->kokkos->exchange_comm_legacy;
+  return false;
 }
 
 /* ---------------------------------------------------------------------- */

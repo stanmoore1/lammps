@@ -133,12 +133,15 @@ CommBrickDirectKokkos::CommBrickDirectKokkos(LAMMPS *lmp) : CommBrickDirect(lmp)
   totalsend = 0;
   border_device_flag = 0;
   k_total_send = DAT::tdual_int_scalar("comm_direct:total_send");
+  exchanger = new CommExchangeKokkos(lmp);
 }
 
 /* ---------------------------------------------------------------------- */
 
 CommBrickDirectKokkos::~CommBrickDirectKokkos()
 {
+  delete exchanger;
+
   // the buffers are owned by the dual views, not by the base class
 
   buf_send_direct = nullptr;
@@ -161,6 +164,7 @@ CommBrickDirectKokkos::CommBrickDirectKokkos(LAMMPS *lmp, Comm *oldcomm) :
   totalsend = 0;
   border_device_flag = 0;
   k_total_send = DAT::tdual_int_scalar("comm_direct:total_send");
+  exchanger = new CommExchangeKokkos(lmp);
 }
 
 /* ----------------------------------------------------------------------
@@ -498,21 +502,27 @@ void CommBrickDirectKokkos::reverse_comm_device()
 
 /* ----------------------------------------------------------------------
    exchange: move atoms to correct processors
-   CommBrickDirect does not define its own exchange, it uses CommBrick's
-     dimension-by-dimension one, and the device version of that lives in
-     CommBrickKokkos::exchange_device().  CommBrickKokkos is a sibling of
-     this class rather than a parent, so that code cannot be reached from
-     here; running it on the device would mean either duplicating it and the
-     dual views it owns, or rearranging the class hierarchy so the direct
-     stencil and the KOKKOS exchange can be composed.  Until then the atoms
-     have to be synced to the host for the inherited routine.
+   the exchange is the same dimension-by-dimension one as for comm style
+     brick, so the device version is the one CommBrickKokkos also uses
 ------------------------------------------------------------------------- */
 
 void CommBrickDirectKokkos::exchange()
 {
-  atomKK->sync(Host,ALL_MASK);
+  if (!lmp->kokkos->exchange_comm_legacy && !exchanger->fixes_support_device())
+    lmp->kokkos->exchange_comm_legacy = 1;
+
+  if (!lmp->kokkos->exchange_comm_legacy) {
+    if (lmp->kokkos->exchange_comm_on_host) exchanger->exchange_device<LMPHostType>();
+    else exchanger->exchange_device<LMPDeviceType>();
+    return;
+  }
+
+  atomKK->sync(Host,atomKK->avecKK->datamask_exchange);
+  int prev_auto_sync = lmp->kokkos->auto_sync;
+  lmp->kokkos->auto_sync = 1;
   CommBrickDirect::exchange();
-  atomKK->modified(Host,ALL_MASK);
+  lmp->kokkos->auto_sync = prev_auto_sync;
+  atomKK->modified(Host,atomKK->avecKK->datamask_exchange);
 }
 
 

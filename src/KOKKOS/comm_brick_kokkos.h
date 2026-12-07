@@ -20,6 +20,25 @@
 
 namespace LAMMPS_NS {
 
+// device version of the atom exchange, used by the brick and brick/direct styles
+
+class CommExchangeKokkos : protected Pointers {
+ public:
+  CommExchangeKokkos(class LAMMPS *);
+  int fixes_support_device();
+  template<class DeviceType> void exchange_device();
+
+ private:
+  int maxsend,maxrecv;
+  DAT::tdual_double_2d_lr k_buf_send,k_buf_recv;
+  DAT::tdual_int_1d k_exchange_sendlist,k_exchange_copylist,k_indices;
+  DAT::tdual_int_1d k_exchange_sendlist_bonus,k_exchange_copylist_bonus;
+  DAT::tdual_int_1d k_count;
+
+  void grow_send(int);
+  void grow_recv(int);
+};
+
 class CommBrickKokkos : public CommBrick {
  public:
 
@@ -69,16 +88,13 @@ class CommBrickKokkos : public CommBrick {
   template<class DeviceType> void forward_comm_device(Fix *fix, int size=0);
   template<class DeviceType> void reverse_comm_device(Fix *fix, int size=0);
   template<class DeviceType> void forward_comm_device(Compute *compute, int size=0);
-  template<class DeviceType> void exchange_device();
   template<class DeviceType> void borders_device();
 
  protected:
   DAT::tdual_int_2d_lr k_sendlist;
   DAT::tdual_int_scalar k_total_send;
   DAT::tdual_double_2d_lr k_buf_send,k_buf_recv;
-  DAT::tdual_int_1d k_exchange_sendlist,k_exchange_copylist,k_indices;
-  DAT::tdual_int_1d k_exchange_sendlist_bonus,k_exchange_copylist_bonus;
-  DAT::tdual_int_1d k_count;
+  CommExchangeKokkos *exchanger;
 
   DAT::tdual_int_2d_lr k_swap;
   DAT::tdual_int_2d_lr k_swap2;
