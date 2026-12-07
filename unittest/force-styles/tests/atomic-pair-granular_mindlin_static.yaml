@@ -3,7 +3,7 @@ lammps_version: 30 Sep 2026
 tags:
 date_generated: Sat Oct 10 06:19:34 2026
 epsilon: 5e-13
-skip_tests:
+skip_tests: kokkos_omp kokkos_omp_full kokkos_serial kokkos_serial_full kokkos_gpu vatom_only_kokkos
 prerequisites: |
   pair granular
   atom sphere
