@@ -398,6 +398,7 @@ void PairGranHookeHistoryKokkos<DeviceType>::operator()(TagPairGranHookeHistoryC
     KK_FLOAT fs = Kokkos::sqrt(fs1*fs1 + fs2*fs2 + fs3*fs3);
     KK_FLOAT fn = xmu_kk * Kokkos::fabs(ccel*r);
 
+    bool rescaled = false;
     if (fs > fn) {
       if (shrmag != static_cast<KK_FLOAT>(0.0)) {
         shear1 = (fn/fs) * (shear1 + meff*gammat_kk*vtr1/kt_kk) -
@@ -409,10 +410,13 @@ void PairGranHookeHistoryKokkos<DeviceType>::operator()(TagPairGranHookeHistoryC
         fs1 *= fn/fs;
         fs2 *= fn/fs;
         fs3 *= fn/fs;
+        rescaled = true;
       } else fs1 = fs2 = fs3 = 0;
     }
 
-    if (SHEARUPDATE) {
+    // like the CPU version, keep a rescaled shear history also during setup
+
+    if (SHEARUPDATE || rescaled) {
       d_firstshear(i,3*jj) = shear1;
       d_firstshear(i,3*jj+1) = shear2;
       d_firstshear(i,3*jj+2) = shear3;
