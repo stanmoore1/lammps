@@ -2908,17 +2908,15 @@ int AtomVecKokkos::unpack_exchange_kokkos(DAT::tdual_double_2d_lr &k_buf, int nr
 }
 
 /* ----------------------------------------------------------------------
-   sort atom arrays on device with a single pair of kernels
+   sort atom arrays on device
 
-   The set of per-atom arrays that must be permuted by a spatial sort is
-   exactly the set of persistent per-atom arrays that travel when an atom
-   migrates to another MPI rank, i.e. the "exchange" set.  We therefore
-   reuse datamask_exchange / size_exchange and the same mask-driven field
-   layout as pack/unpack_exchange, but index the gather by the BinSort
-   permutation vector instead of a sendlist.  This replaces the previous
-   per-array Kokkos::BinSort::sort() calls (one permute + copy-back kernel
-   per array, 6-30 arrays per style) with a single gather kernel into a
-   scratch buffer followed by a single in-place copy-back kernel.
+   The per-atom arrays to permute are those that migrate with an atom, so
+   datamask_exchange selects them and size_exchange is the size per atom.
+
+   GPU: one kernel gathers all arrays into a buffer in sorted order and a
+   second one copies them back, since many small kernels are expensive.
+   Host: arrays are permuted one at a time in their native type through a
+   small reused scratch array, which moves less memory and stays in cache.
 ------------------------------------------------------------------------- */
 
 template<class DeviceType,int DEFAULT,class PermuteView>
@@ -2959,12 +2957,11 @@ struct AtomVecKokkos_PackSortFunctor {
 
   typename AT::t_double_2d_lr_um _buf;
   PermuteView _permute;
-  int _size_sort;
   uint64_t _datamask;
 
   AtomVecKokkos_PackSortFunctor(
     const AtomKokkos* atomKK,
-    const DAT::tdual_double_2d_lr buf,
+    const typename AT::t_double_2d_lr &buf,
     PermuteView permute,
     const uint64_t datamask):
       _x(atomKK->k_x.view<DeviceType>()),
@@ -3009,13 +3006,9 @@ struct AtomVecKokkos_PackSortFunctor {
       _uChem(atomKK->k_uChem.view<DeviceType>()),
       _uCG(atomKK->k_uCG.view<DeviceType>()),
       _uCGnew(atomKK->k_uCGnew.view<DeviceType>()),
+      _buf(buf),
       _permute(permute),
-      _size_sort(atomKK->avecKK->size_exchange),
-      _datamask(datamask) {
-        const int maxsort = (buf.template view<DeviceType>().extent(0)*
-                             buf.template view<DeviceType>().extent(1))/_size_sort;
-        buffer_view<DeviceType>(_buf,buf,maxsort,_size_sort);
-      }
+      _datamask(datamask) {}
 
 // NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
@@ -3023,12 +3016,12 @@ struct AtomVecKokkos_PackSortFunctor {
     const int j = _permute(i);
     int m = 0;
 
-    _buf(i,m++) = _x(j,0);
-    _buf(i,m++) = _x(j,1);
-    _buf(i,m++) = _x(j,2);
-    _buf(i,m++) = _v(j,0);
-    _buf(i,m++) = _v(j,1);
-    _buf(i,m++) = _v(j,2);
+    _buf(i,m++) = static_cast<double>(_x(j,0));
+    _buf(i,m++) = static_cast<double>(_x(j,1));
+    _buf(i,m++) = static_cast<double>(_x(j,2));
+    _buf(i,m++) = static_cast<double>(_v(j,0));
+    _buf(i,m++) = static_cast<double>(_v(j,1));
+    _buf(i,m++) = static_cast<double>(_v(j,2));
     _buf(i,m++) = d_ubuf(_tag(j)).d;
     _buf(i,m++) = d_ubuf(_type(j)).d;
     _buf(i,m++) = d_ubuf(_mask(j)).d;
@@ -3037,7 +3030,7 @@ struct AtomVecKokkos_PackSortFunctor {
     if constexpr (!DEFAULT) {
 
       if (_datamask & Q_MASK)
-        _buf(i,m++) = _q(j);
+        _buf(i,m++) = static_cast<double>(_q(j));
 
       if (_datamask & MOLECULE_MASK)
         _buf(i,m++) = d_ubuf(_molecule(j)).d;
@@ -3091,48 +3084,48 @@ struct AtomVecKokkos_PackSortFunctor {
       }
 
       if (_datamask & MU_MASK) {
-        _buf(i,m++) = _mu(j,0);
-        _buf(i,m++) = _mu(j,1);
-        _buf(i,m++) = _mu(j,2);
-        _buf(i,m++) = _mu(j,3);
+        _buf(i,m++) = static_cast<double>(_mu(j,0));
+        _buf(i,m++) = static_cast<double>(_mu(j,1));
+        _buf(i,m++) = static_cast<double>(_mu(j,2));
+        _buf(i,m++) = static_cast<double>(_mu(j,3));
       }
 
       if (_datamask & SP_MASK) {
-        _buf(i,m++) = _sp(j,0);
-        _buf(i,m++) = _sp(j,1);
-        _buf(i,m++) = _sp(j,2);
-        _buf(i,m++) = _sp(j,3);
+        _buf(i,m++) = static_cast<double>(_sp(j,0));
+        _buf(i,m++) = static_cast<double>(_sp(j,1));
+        _buf(i,m++) = static_cast<double>(_sp(j,2));
+        _buf(i,m++) = static_cast<double>(_sp(j,3));
       }
 
       if (_datamask & RADIUS_MASK)
-        _buf(i,m++) = _radius(j);
+        _buf(i,m++) = static_cast<double>(_radius(j));
 
       if (_datamask & RMASS_MASK)
-        _buf(i,m++) = _rmass(j);
+        _buf(i,m++) = static_cast<double>(_rmass(j));
 
       if (_datamask & OMEGA_MASK) {
-        _buf(i,m++) = _omega(j,0);
-        _buf(i,m++) = _omega(j,1);
-        _buf(i,m++) = _omega(j,2);
+        _buf(i,m++) = static_cast<double>(_omega(j,0));
+        _buf(i,m++) = static_cast<double>(_omega(j,1));
+        _buf(i,m++) = static_cast<double>(_omega(j,2));
       }
 
       // angmom: included for ellipsoid
 
       if (_datamask & ANGMOM_MASK) {
-        _buf(i,m++) = _angmom(j,0);
-        _buf(i,m++) = _angmom(j,1);
-        _buf(i,m++) = _angmom(j,2);
+        _buf(i,m++) = static_cast<double>(_angmom(j,0));
+        _buf(i,m++) = static_cast<double>(_angmom(j,1));
+        _buf(i,m++) = static_cast<double>(_angmom(j,2));
       }
 
       // DPD-REACT package
 
       if (_datamask & DPDTHETA_MASK) {
-        _buf(i,m++) = _dpdTheta(j);
-        _buf(i,m++) = _uCond(j);
-        _buf(i,m++) = _uMech(j);
-        _buf(i,m++) = _uChem(j);
-        _buf(i,m++) = _uCG(j);
-        _buf(i,m++) = _uCGnew(j);
+        _buf(i,m++) = static_cast<double>(_dpdTheta(j));
+        _buf(i,m++) = static_cast<double>(_uCond(j));
+        _buf(i,m++) = static_cast<double>(_uMech(j));
+        _buf(i,m++) = static_cast<double>(_uChem(j));
+        _buf(i,m++) = static_cast<double>(_uCG(j));
+        _buf(i,m++) = static_cast<double>(_uCGnew(j));
       }
     }
   }
@@ -3177,12 +3170,11 @@ struct AtomVecKokkos_UnpackSortFunctor {
   typename AT::t_kkfloat_1d _dpdTheta,_uCond,_uMech,_uChem,_uCG,_uCGnew;
 
   typename AT::t_double_2d_lr_um _buf;
-  int _size_sort;
   uint64_t _datamask;
 
   AtomVecKokkos_UnpackSortFunctor(
     const AtomKokkos* atomKK,
-    const DAT::tdual_double_2d_lr buf,
+    const typename AT::t_double_2d_lr &buf,
     const uint64_t datamask):
       _x(atomKK->k_x.view<DeviceType>()),
       _v(atomKK->k_v.view<DeviceType>()),
@@ -3226,24 +3218,20 @@ struct AtomVecKokkos_UnpackSortFunctor {
       _uChem(atomKK->k_uChem.view<DeviceType>()),
       _uCG(atomKK->k_uCG.view<DeviceType>()),
       _uCGnew(atomKK->k_uCGnew.view<DeviceType>()),
-      _size_sort(atomKK->avecKK->size_exchange),
-      _datamask(datamask) {
-        const int maxsort = (buf.template view<DeviceType>().extent(0)*
-                             buf.template view<DeviceType>().extent(1))/_size_sort;
-        buffer_view<DeviceType>(_buf,buf,maxsort,_size_sort);
-      }
+      _buf(buf),
+      _datamask(datamask) {}
 
 // NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   void operator() (const int &i) const {
     int m = 0;
 
-    _x(i,0) = _buf(i,m++);
-    _x(i,1) = _buf(i,m++);
-    _x(i,2) = _buf(i,m++);
-    _v(i,0) = _buf(i,m++);
-    _v(i,1) = _buf(i,m++);
-    _v(i,2) = _buf(i,m++);
+    _x(i,0) = static_cast<KK_FLOAT>(_buf(i,m++));
+    _x(i,1) = static_cast<KK_FLOAT>(_buf(i,m++));
+    _x(i,2) = static_cast<KK_FLOAT>(_buf(i,m++));
+    _v(i,0) = static_cast<KK_FLOAT>(_buf(i,m++));
+    _v(i,1) = static_cast<KK_FLOAT>(_buf(i,m++));
+    _v(i,2) = static_cast<KK_FLOAT>(_buf(i,m++));
     _tag(i) = (tagint) d_ubuf(_buf(i,m++)).i;
     _type(i) = (int) d_ubuf(_buf(i,m++)).i;
     _mask(i) = (int) d_ubuf(_buf(i,m++)).i;
@@ -3252,7 +3240,7 @@ struct AtomVecKokkos_UnpackSortFunctor {
     if constexpr (!DEFAULT) {
 
       if (_datamask & Q_MASK)
-        _q(i) = _buf(i,m++);
+        _q(i) = static_cast<KK_FLOAT>(_buf(i,m++));
 
       if (_datamask & MOLECULE_MASK)
         _molecule(i) = (tagint) d_ubuf(_buf(i,m++)).i;
@@ -3306,46 +3294,91 @@ struct AtomVecKokkos_UnpackSortFunctor {
       }
 
       if (_datamask & MU_MASK) {
-        _mu(i,0) = _buf(i,m++);
-        _mu(i,1) = _buf(i,m++);
-        _mu(i,2) = _buf(i,m++);
-        _mu(i,3) = _buf(i,m++);
+        _mu(i,0) = static_cast<KK_FLOAT>(_buf(i,m++));
+        _mu(i,1) = static_cast<KK_FLOAT>(_buf(i,m++));
+        _mu(i,2) = static_cast<KK_FLOAT>(_buf(i,m++));
+        _mu(i,3) = static_cast<KK_FLOAT>(_buf(i,m++));
       }
 
       if (_datamask & SP_MASK) {
-        _sp(i,0) = _buf(i,m++);
-        _sp(i,1) = _buf(i,m++);
-        _sp(i,2) = _buf(i,m++);
-        _sp(i,3) = _buf(i,m++);
+        _sp(i,0) = static_cast<KK_FLOAT>(_buf(i,m++));
+        _sp(i,1) = static_cast<KK_FLOAT>(_buf(i,m++));
+        _sp(i,2) = static_cast<KK_FLOAT>(_buf(i,m++));
+        _sp(i,3) = static_cast<KK_FLOAT>(_buf(i,m++));
       }
 
       if (_datamask & RADIUS_MASK)
-        _radius(i) = _buf(i,m++);
+        _radius(i) = static_cast<KK_FLOAT>(_buf(i,m++));
 
       if (_datamask & RMASS_MASK)
-        _rmass(i) = _buf(i,m++);
+        _rmass(i) = static_cast<KK_FLOAT>(_buf(i,m++));
 
       if (_datamask & OMEGA_MASK) {
-        _omega(i,0) = _buf(i,m++);
-        _omega(i,1) = _buf(i,m++);
-        _omega(i,2) = _buf(i,m++);
+        _omega(i,0) = static_cast<KK_FLOAT>(_buf(i,m++));
+        _omega(i,1) = static_cast<KK_FLOAT>(_buf(i,m++));
+        _omega(i,2) = static_cast<KK_FLOAT>(_buf(i,m++));
       }
 
       if (_datamask & ANGMOM_MASK) {
-        _angmom(i,0) = _buf(i,m++);
-        _angmom(i,1) = _buf(i,m++);
-        _angmom(i,2) = _buf(i,m++);
+        _angmom(i,0) = static_cast<KK_FLOAT>(_buf(i,m++));
+        _angmom(i,1) = static_cast<KK_FLOAT>(_buf(i,m++));
+        _angmom(i,2) = static_cast<KK_FLOAT>(_buf(i,m++));
       }
 
       // DPD-REACT package
 
       if (_datamask & DPDTHETA_MASK) {
-        _dpdTheta(i) = _buf(i,m++);
-        _uCond(i) = _buf(i,m++);
-        _uMech(i) = _buf(i,m++);
-        _uChem(i) = _buf(i,m++);
-        _uCG(i) = _buf(i,m++);
-        _uCGnew(i) = _buf(i,m++);
+        _dpdTheta(i) = static_cast<KK_FLOAT>(_buf(i,m++));
+        _uCond(i) = static_cast<KK_FLOAT>(_buf(i,m++));
+        _uMech(i) = static_cast<KK_FLOAT>(_buf(i,m++));
+        _uChem(i) = static_cast<KK_FLOAT>(_buf(i,m++));
+        _uCG(i) = static_cast<KK_FLOAT>(_buf(i,m++));
+        _uCGnew(i) = static_cast<KK_FLOAT>(_buf(i,m++));
+      }
+    }
+  }
+};
+
+/* ----------------------------------------------------------------------
+   permute one per-atom array: gather into scratch, then copy back
+   for lists, only the first count(i) entries of each atom are in use
+   count must already be in sorted order
+------------------------------------------------------------------------- */
+
+struct AtomVecKokkos_SortAll {};
+
+template<class ViewType,class PermuteView,class CountView,int GATHER>
+struct AtomVecKokkos_SortArrayFunctor {
+  typedef typename ViewType::device_type device_type;
+  typedef Kokkos::View<typename ViewType::data_type,typename ViewType::array_layout,
+                       device_type,Kokkos::MemoryTraits<Kokkos::Unmanaged>> t_scratch;
+
+  ViewType _array;
+  t_scratch _scratch;
+  PermuteView _permute;
+  CountView _count;
+
+  AtomVecKokkos_SortArrayFunctor(const ViewType &array, const t_scratch &scratch,
+                                 const PermuteView &permute, const CountView &count):
+    _array(array),_scratch(scratch),_permute(permute),_count(count) {}
+
+// NOLINTNEXTLINE
+  KOKKOS_INLINE_FUNCTION
+  void operator() (const int &i) const {
+    if constexpr (ViewType::rank == 1) {
+      if constexpr (GATHER) _scratch(i) = _array(_permute(i));
+      else _array(i) = _scratch(i);
+    } else {
+      int n;
+      if constexpr (std::is_same_v<CountView,AtomVecKokkos_SortAll>) n = _array.extent(1);
+      else if constexpr (CountView::rank == 2) n = _count(i,2);
+      else n = _count(i);
+
+      if constexpr (GATHER) {
+        const int j = _permute(i);
+        for (int k = 0; k < n; k++) _scratch(i,k) = _array(j,k);
+      } else {
+        for (int k = 0; k < n; k++) _array(i,k) = _scratch(i,k);
       }
     }
   }
@@ -3353,47 +3386,177 @@ struct AtomVecKokkos_UnpackSortFunctor {
 
 /* ---------------------------------------------------------------------- */
 
+template<class PermuteView>
+struct AtomVecKokkos_SortArrays {
+  typedef Kokkos::View<char*,LMPDeviceType> t_bytes;
+
+  t_bytes &scratch;
+  PermuteView permute;
+  int n;
+
+  template<class ViewType,class CountView = AtomVecKokkos_SortAll>
+  void operator() (const ViewType &array, const CountView &count = CountView()) const
+  {
+    typedef AtomVecKokkos_SortArrayFunctor<ViewType,PermuteView,CountView,1> Gather;
+    typedef AtomVecKokkos_SortArrayFunctor<ViewType,PermuteView,CountView,0> CopyBack;
+
+    size_t nbytes = n*sizeof(typename ViewType::value_type);
+    if constexpr (ViewType::rank == 2) nbytes *= array.extent(1);
+    if (nbytes == 0) return;
+
+    if (scratch.extent(0) < nbytes) {
+      scratch = t_bytes();
+      scratch = t_bytes(Kokkos::view_alloc("atom:sort_scratch",Kokkos::WithoutInitializing),
+                        nbytes + nbytes/10);
+    }
+
+    auto ptr = reinterpret_cast<typename ViewType::value_type *>(scratch.data());
+    typename Gather::t_scratch tmp;
+    if constexpr (ViewType::rank_dynamic == 2)
+      tmp = typename Gather::t_scratch(ptr,n,array.extent(1));
+    else
+      tmp = typename Gather::t_scratch(ptr,n);
+
+    Kokkos::parallel_for(n,Gather(array,tmp,permute,count));
+    Kokkos::parallel_for(n,CopyBack(array,tmp,permute,count));
+  }
+};
+
+/* ---------------------------------------------------------------------- */
+
 void AtomVecKokkos::sort_kokkos(Kokkos::BinSort<KeyViewType, BinOp> &Sorter)
 {
-  set_size_exchange();
-
   const int nlocal = atomKK->nlocal;
   if (nlocal == 0) return;
 
   atomKK->sync(Device,datamask_exchange);
 
-  // permutation vector: sorted slot i takes its data from old index permute(i)
+  // sorted atom i takes its data from old index permute(i)
 
   auto d_permute = Sorter.get_permute_vector();
 
-  // (re)allocate the scratch sort buffer: nlocal rows of size_exchange doubles
-  // (width must equal size_exchange so the unmanaged buffer_view strides match)
-
-  if ((int)k_buf_sort.view_device().extent(0) < nlocal ||
-      (int)k_buf_sort.view_device().extent(1) != size_exchange)
-    k_buf_sort.resize(MAX(nlocal,(int)k_buf_sort.view_device().extent(0)),
-                      size_exchange);
-
-  // gather all per-atom arrays into the buffer in sorted order (1 kernel),
-  // then copy them back into the atom arrays in place (1 kernel)
-
-  if (size_exchange == size_exchange_default) {
-    AtomVecKokkos_PackSortFunctor<LMPDeviceType,1,decltype(d_permute)>
-      fpack(atomKK,k_buf_sort,d_permute,datamask_exchange);
-    Kokkos::parallel_for(nlocal,fpack);
-    AtomVecKokkos_UnpackSortFunctor<LMPDeviceType,1>
-      funpack(atomKK,k_buf_sort,datamask_exchange);
-    Kokkos::parallel_for(nlocal,funpack);
-  } else {
-    AtomVecKokkos_PackSortFunctor<LMPDeviceType,0,decltype(d_permute)>
-      fpack(atomKK,k_buf_sort,d_permute,datamask_exchange);
-    Kokkos::parallel_for(nlocal,fpack);
-    AtomVecKokkos_UnpackSortFunctor<LMPDeviceType,0>
-      funpack(atomKK,k_buf_sort,datamask_exchange);
-    Kokkos::parallel_for(nlocal,funpack);
-  }
+  if constexpr (std::is_same_v<LMPDeviceType,LMPHostType>)
+    sort_arrays(d_permute,nlocal);
+  else
+    sort_fused(d_permute,nlocal);
 
   atomKK->modified(Device,datamask_exchange);
+}
+
+/* ----------------------------------------------------------------------
+   permute all arrays with two kernels, for GPUs
+------------------------------------------------------------------------- */
+
+template<class PermuteView>
+void AtomVecKokkos::sort_fused(const PermuteView &d_permute, int nlocal)
+{
+  set_size_exchange();
+
+  // previous contents are not needed, so free the old buffer first
+
+  if (((int) d_buf_sort.extent(0) < nlocal) || ((int) d_buf_sort.extent(1) != size_exchange)) {
+    d_buf_sort = DAT::t_double_2d_lr();
+    d_buf_sort = DAT::t_double_2d_lr(
+      Kokkos::view_alloc("atom:buf_sort",Kokkos::WithoutInitializing),
+      nlocal + nlocal/10,size_exchange);
+  }
+
+  if (size_exchange == size_exchange_default) {
+    AtomVecKokkos_PackSortFunctor<LMPDeviceType,1,PermuteView>
+      fpack(atomKK,d_buf_sort,d_permute,datamask_exchange);
+    Kokkos::parallel_for(nlocal,fpack);
+    AtomVecKokkos_UnpackSortFunctor<LMPDeviceType,1>
+      funpack(atomKK,d_buf_sort,datamask_exchange);
+    Kokkos::parallel_for(nlocal,funpack);
+  } else {
+    AtomVecKokkos_PackSortFunctor<LMPDeviceType,0,PermuteView>
+      fpack(atomKK,d_buf_sort,d_permute,datamask_exchange);
+    Kokkos::parallel_for(nlocal,fpack);
+    AtomVecKokkos_UnpackSortFunctor<LMPDeviceType,0>
+      funpack(atomKK,d_buf_sort,datamask_exchange);
+    Kokkos::parallel_for(nlocal,funpack);
+  }
+}
+
+/* ----------------------------------------------------------------------
+   permute arrays one at a time, for CPUs
+   must handle the same fields as the fused kernels
+------------------------------------------------------------------------- */
+
+template<class PermuteView>
+void AtomVecKokkos::sort_arrays(const PermuteView &d_permute, int nlocal)
+{
+  const AtomVecKokkos_SortArrays<PermuteView> sort{d_sort_scratch,d_permute,nlocal};
+
+  sort(atomKK->k_x.view_device());
+  sort(atomKK->k_v.view_device());
+  sort(atomKK->k_tag.view_device());
+  sort(atomKK->k_type.view_device());
+  sort(atomKK->k_mask.view_device());
+  sort(atomKK->k_image.view_device());
+
+  if (datamask_exchange & Q_MASK) sort(atomKK->k_q.view_device());
+  if (datamask_exchange & MOLECULE_MASK) sort(atomKK->k_molecule.view_device());
+
+  // counts are sorted before the lists that use them
+
+  if (datamask_exchange & BOND_MASK) {
+    auto d_num_bond = atomKK->k_num_bond.view_device();
+    sort(d_num_bond);
+    sort(atomKK->k_bond_type.view_device(),d_num_bond);
+    sort(atomKK->k_bond_atom.view_device(),d_num_bond);
+  }
+
+  if (datamask_exchange & ANGLE_MASK) {
+    auto d_num_angle = atomKK->k_num_angle.view_device();
+    sort(d_num_angle);
+    sort(atomKK->k_angle_type.view_device(),d_num_angle);
+    sort(atomKK->k_angle_atom1.view_device(),d_num_angle);
+    sort(atomKK->k_angle_atom2.view_device(),d_num_angle);
+    sort(atomKK->k_angle_atom3.view_device(),d_num_angle);
+  }
+
+  if (datamask_exchange & DIHEDRAL_MASK) {
+    auto d_num_dihedral = atomKK->k_num_dihedral.view_device();
+    sort(d_num_dihedral);
+    sort(atomKK->k_dihedral_type.view_device(),d_num_dihedral);
+    sort(atomKK->k_dihedral_atom1.view_device(),d_num_dihedral);
+    sort(atomKK->k_dihedral_atom2.view_device(),d_num_dihedral);
+    sort(atomKK->k_dihedral_atom3.view_device(),d_num_dihedral);
+    sort(atomKK->k_dihedral_atom4.view_device(),d_num_dihedral);
+  }
+
+  if (datamask_exchange & IMPROPER_MASK) {
+    auto d_num_improper = atomKK->k_num_improper.view_device();
+    sort(d_num_improper);
+    sort(atomKK->k_improper_type.view_device(),d_num_improper);
+    sort(atomKK->k_improper_atom1.view_device(),d_num_improper);
+    sort(atomKK->k_improper_atom2.view_device(),d_num_improper);
+    sort(atomKK->k_improper_atom3.view_device(),d_num_improper);
+    sort(atomKK->k_improper_atom4.view_device(),d_num_improper);
+  }
+
+  if (datamask_exchange & SPECIAL_MASK) {
+    auto d_nspecial = atomKK->k_nspecial.view_device();
+    sort(d_nspecial);
+    sort(atomKK->k_special.view_device(),d_nspecial);
+  }
+
+  if (datamask_exchange & MU_MASK) sort(atomKK->k_mu.view_device());
+  if (datamask_exchange & SP_MASK) sort(atomKK->k_sp.view_device());
+  if (datamask_exchange & RADIUS_MASK) sort(atomKK->k_radius.view_device());
+  if (datamask_exchange & RMASS_MASK) sort(atomKK->k_rmass.view_device());
+  if (datamask_exchange & OMEGA_MASK) sort(atomKK->k_omega.view_device());
+  if (datamask_exchange & ANGMOM_MASK) sort(atomKK->k_angmom.view_device());
+
+  if (datamask_exchange & DPDTHETA_MASK) {
+    sort(atomKK->k_dpdTheta.view_device());
+    sort(atomKK->k_uCond.view_device());
+    sort(atomKK->k_uMech.view_device());
+    sort(atomKK->k_uChem.view_device());
+    sort(atomKK->k_uCG.view_device());
+    sort(atomKK->k_uCGnew.view_device());
+  }
 }
 
 /* ---------------------------------------------------------------------- */

@@ -248,8 +248,15 @@ class AtomVecKokkos : virtual public AtomVec {
 
   DAT::tdual_int_1d k_count;
 
-  // scratch buffer for fused device atom sort (see sort_kokkos)
-  DAT::tdual_double_2d_lr k_buf_sort;
+  // temporary storage for sort_kokkos(), GPU and CPU version
+
+  DAT::t_double_2d_lr d_buf_sort;
+  Kokkos::View<char*,LMPDeviceType> d_sort_scratch;
+
+  template<class PermuteView>
+  void sort_fused(const PermuteView &, int);
+  template<class PermuteView>
+  void sort_arrays(const PermuteView &, int);
 
   uint64_t field2mask(std::string);
   int field2size(std::string);
