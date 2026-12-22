@@ -262,6 +262,21 @@ Convenience functions
 .. doxygenfunction:: sprintf(const std::string &format, Args&&... args)
    :project: progguide
 
+.. doxygenfunction:: check_format(const std::string &format, const std::vector<FmtArg> &expect)
+   :project: progguide
+
+.. doxygenfunction:: check_format(const std::string &format, FmtArg expect)
+   :project: progguide
+
+.. doxygenfunction:: adjust_format(const std::string &format, const std::vector<FmtArg> &expect)
+   :project: progguide
+
+.. doxygenfunction:: adjust_format(const std::string &format, FmtArg expect)
+   :project: progguide
+
+.. doxygenenum:: FmtArg
+   :project: progguide
+
 .. doxygenfunction:: errorurl
    :project: progguide
 
@@ -311,12 +326,6 @@ mathematical functions for a variety of applications.
 .. doxygenfunction:: factorial
    :project: progguide
 
-.. doxygenfunction:: exp2_x86
-   :project: progguide
-
-.. doxygenfunction:: fm_exp
-   :project: progguide
-
 .. doxygenfunction:: my_erfcx
    :project: progguide
 
@@ -333,6 +342,9 @@ mathematical functions for a variety of applications.
    :project: progguide
 
 .. doxygenfunction:: powint
+   :project: progguide
+
+.. doxygenfunction:: powauto
    :project: progguide
 
 .. doxygenfunction:: powsinxx
@@ -499,8 +511,6 @@ A typical code segment would look like this:
 
 ----------
 
-.. _safe-pointer-classes:
-
 Safe pointer classes
 --------------------
 
@@ -533,7 +543,7 @@ potential file reader class requires a LAMMPS instance, requires to be
 run on MPI rank 0 only, will use the
 :cpp:func:`utils::get_potential_file_path
 <LAMMPS_NS::utils::get_potential_file_path>` function to look up and
-open the file, and will call the :cpp:class:`LAMMPS_NS::Error` class in
+open the file, and will call the :cpp:class:`!LAMMPS_NS::Error` class in
 case of failures to read or to convert numbers, so that LAMMPS will be
 aborted.  A third class, :cpp:class:`STLReader <LAMMPS_NS::STLReader>`,
 is specialized on reading triangle mesh data from files in STL format.
@@ -616,8 +626,6 @@ entire file is read and its triangles are returned in one call.
    :members:
 
 ----------
-
-.. _file-writer-classes:
 
 File writer classes
 -------------------

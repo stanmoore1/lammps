@@ -16,9 +16,11 @@
 #include "atom.h"
 #include "citeme.h"
 #include "comm.h"
+#include "domain.h"
 #include "force.h"
 #include "info.h"
 #include "input.h"
+#include "library.h"
 #include "output.h"
 #include "platform.h"
 #include "update.h"
@@ -32,6 +34,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <mpi.h>
@@ -221,6 +224,10 @@ TEST_F(SimpleCommandsTest, Quit)
 #if defined(MPICH_NUMVERSION)
     if (MPICH_NUMVERSION >= 40100000) GTEST_SKIP() << "MPICH with threads";
 #endif
+    // the default death test style runs the statement in a fork()ed copy of this process,
+    // where a GPU runtime (CUDA, HIP) initialized by KOKKOS in the parent is unusable and
+    // Kokkos::finalize() in "quit" fails. Run the test in a freshly started process instead.
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
     ASSERT_EXIT(command("quit"), ExitedWithCode(0), "");
     ASSERT_EXIT(command("quit 9"), ExitedWithCode(9), "");
 }
@@ -262,6 +269,9 @@ TEST_F(SimpleCommandsTest, ResetTimestep)
 
 TEST_F(SimpleCommandsTest, Suffix)
 {
+    // this test enables suffixes from scratch, so it cannot run in a
+    // configuration that already has one active
+    if (lmp->suffix_enable) GTEST_SKIP() << "a suffix is already enabled";
     ASSERT_EQ(lmp->suffix_enable, 0);
     ASSERT_EQ(lmp->suffix, nullptr);
     ASSERT_EQ(lmp->suffix2, nullptr);
@@ -547,6 +557,58 @@ TEST_F(SimpleCommandsTest, Shell)
 #endif
 }
 
+TEST_F(SimpleCommandsTest, ShellMove)
+{
+    auto touch = [](const std::string &name) {
+        std::ofstream out(name);
+        out << name;
+    };
+    auto exists = [](const std::string &name) {
+        return std::filesystem::exists(name);
+    };
+
+    platform::rmdir("shell_mv");
+    platform::unlink("shell_mv_marker");
+    platform::mkdir("shell_mv/hold");
+    for (const auto *name : {"one.txt", "two.txt", "some file", "$(touch shell_mv_marker)", "old"})
+        touch(std::string("shell_mv/") + name);
+
+    BEGIN_HIDE_OUTPUT();
+    command("shell mv shell_mv/old shell_mv/new");
+    command("shell mv shell_mv/new shell_mv/hold");
+    command("shell mv shell_mv/*.txt shell_mv/hold");
+    command("shell mv \"shell_mv/some file\" shell_mv/hold");
+    command("shell mv 'shell_mv/$(touch shell_mv_marker)' shell_mv/hold");
+    END_HIDE_OUTPUT();
+    for (const auto *name : {"one.txt", "two.txt", "some file", "$(touch shell_mv_marker)", "new"}) {
+        EXPECT_TRUE(exists(std::string("shell_mv/hold/") + name)) << name;
+        EXPECT_FALSE(exists(std::string("shell_mv/") + name)) << name;
+    }
+    EXPECT_FALSE(exists("shell_mv_marker"));
+
+    // no matching file
+    ::testing::internal::CaptureStdout();
+    command("shell mv shell_mv/*.txt shell_mv/hold");
+    auto text = ::testing::internal::GetCapturedStdout();
+    if (verbose) std::cout << text;
+    EXPECT_THAT(text, ContainsRegex("WARNING: Shell command 'mv shell_mv/..txt shell_mv/hold' failed"));
+
+    // no wildcards when the destination is not a folder
+    touch("shell_mv/three.txt");
+    touch("shell_mv/four.txt");
+    ::testing::internal::CaptureStdout();
+    command("shell mv shell_mv/*.txt shell_mv/none");
+    text = ::testing::internal::GetCapturedStdout();
+    if (verbose) std::cout << text;
+    EXPECT_THAT(text, ContainsRegex("WARNING: Shell command 'mv shell_mv/..txt shell_mv/none' failed"));
+    EXPECT_TRUE(exists("shell_mv/three.txt"));
+    EXPECT_TRUE(exists("shell_mv/four.txt"));
+    EXPECT_FALSE(exists("shell_mv/none"));
+
+    platform::unlink("shell_mv_marker");
+    platform::rmdir("shell_mv");
+}
+
 TEST_F(SimpleCommandsTest, CiteMe)
 {
     ASSERT_EQ(lmp->citeme, nullptr);
@@ -589,55 +651,6 @@ TEST_F(SimpleCommandsTest, CiteMe)
 
     // no new citation. no CITE-CITE-CITE- lines
     ASSERT_THAT(text, Not(ContainsRegex(".*CITE-CITE-CITE-CITE.*")));
-}
-
-TEST_F(SimpleCommandsTest, Geturl)
-{
-    if (!Info::has_package("EXTRA-COMMAND")) GTEST_SKIP();
-    platform::unlink("index.html");
-    platform::unlink("myindex.html");
-    if (Info::has_curl_support()) {
-        BEGIN_CAPTURE_OUTPUT();
-        command("geturl https://github.com/");
-        command("geturl https://github.com/ output myindex.html");
-        END_CAPTURE_OUTPUT();
-        EXPECT_TRUE(platform::file_is_readable("index.html"));
-        EXPECT_TRUE(platform::file_is_readable("myindex.html"));
-        FILE *fp = fopen("index.html", "wb");
-        fputs("just testing\n", fp);
-        fclose(fp);
-        BEGIN_CAPTURE_OUTPUT();
-        command("geturl https://github.com/ overwrite no");
-        END_CAPTURE_OUTPUT();
-        char checkme[20];
-        fp = fopen("index.html", "rb");
-        fgets(checkme, 19, fp);
-        fclose(fp);
-        EXPECT_EQ(strcmp(checkme, "just testing\n"), 0);
-        BEGIN_CAPTURE_OUTPUT();
-        command("geturl https://github.com/ overwrite yes");
-        END_CAPTURE_OUTPUT();
-        fp = fopen("index.html", "rb");
-        fgets(checkme, 19, fp);
-        fclose(fp);
-        EXPECT_NE(strcmp(checkme, "just testing\n"), 0);
-        platform::unlink("index.html");
-        BEGIN_CAPTURE_OUTPUT();
-        command("geturl https://github.com");
-        END_CAPTURE_OUTPUT();
-        EXPECT_TRUE(platform::file_is_readable("index.html"));
-
-        TEST_FAILURE(".*ERROR: Illegal geturl command: missing argument.*", command("geturl "););
-        TEST_FAILURE(".*ERROR: URL 'dummy' is not a supported URL.*", command("geturl dummy"););
-        TEST_FAILURE(".*ERROR: URL '/tmp' is not a supported URL.*", command("geturl /tmp"););
-        TEST_FAILURE(".*ERROR on proc 0: Download of xxx.txt failed.*",
-                     command("geturl https://github.com/xxx.txt"););
-    } else {
-        TEST_FAILURE(".*ERROR: LAMMPS has not been compiled with libcurl support*",
-                     command("geturl https:://github.com/"););
-    }
-    platform::unlink("index.html");
-    platform::unlink("myindex.html");
 }
 
 TEST_F(SimpleCommandsTest, run)
@@ -697,6 +710,106 @@ TEST_F(SimpleCommandsTest, run)
     END_HIDE_OUTPUT();
     EXPECT_EQ(lmp->update->ntimestep, 60);
 }
+
+TEST_F(SimpleCommandsTest, MinimizeLineStyle)
+{
+    // the KOKKOS minimizers have their own check, they support only line quadratic
+    if (using_accelerator()) GTEST_SKIP() << "KOKKOS minimizers check the line style themselves";
+
+    BEGIN_HIDE_OUTPUT();
+    command("region box block 0 4 0 4 0 4");
+    command("create_box 1 box");
+    command("create_atoms 1 single 1.0 1.0 1.0");
+    command("create_atoms 1 single 2.0 1.0 1.0");
+    command("mass 1 1.0");
+    command("pair_style lj/cut 2.5");
+    command("pair_coeff * * 1.0 1.0");
+    command("min_modify line spin_none");
+    END_HIDE_OUTPUT();
+
+    // the spin_cubic and spin_none line styles are only for the SPIN package minimizers
+
+    TEST_FAILURE(".*ERROR: Min_style cg supports only the min_modify line styles backtrack, "
+                 "quadratic, and forcezero.*",
+                 command("minimize 0.0 1.0e-6 100 1000"););
+    BEGIN_HIDE_OUTPUT();
+    command("min_style sd");
+    command("min_modify line spin_cubic");
+    END_HIDE_OUTPUT();
+    TEST_FAILURE(".*ERROR: Min_style sd supports only the min_modify line styles backtrack, "
+                 "quadratic, and forcezero.*",
+                 command("minimize 0.0 1.0e-6 100 1000"););
+
+    BEGIN_HIDE_OUTPUT();
+    command("min_modify line backtrack");
+    command("minimize 0.0 1.0e-6 100 1000");
+    END_HIDE_OUTPUT();
+    EXPECT_GT(lmp->update->ntimestep, 0);
+}
+
+TEST_F(SimpleCommandsTest, ShrinkWrapTriclinic)
+{
+    // the tilted faces of a shrink-wrapped triclinic box must enclose all atoms
+    // also when the bounds of the dimensions they depend on change in the same step:
+    // atom 2 moves in -y (xy tilt), atom 4 in -z and atom 5 in +z (xz and yz tilt)
+
+    for (const auto &bnd : {"s s s", "s s p", "s p s", "p s s"}) {
+        BEGIN_HIDE_OUTPUT();
+        command("clear");
+        command("atom_modify map array");
+        command(std::string("boundary ") + bnd);
+        command("region box prism -5 5 -5 5 -5 5 2.0 1.5 -1.0 units box");
+        command("create_box 1 box");
+        command("create_atoms 1 single -3 0 0 units box");
+        command("create_atoms 1 single 0 -3 0 units box");
+        command("create_atoms 1 single 3 3 0 units box");
+        command("create_atoms 1 single 0 0 -3 units box");
+        command("create_atoms 1 single 1 -1 3 units box");
+        command("mass * 1.0");
+        command("pair_style zero 2.5");
+        command("pair_coeff * *");
+        command("neighbor 0.3 bin");
+        command("neigh_modify every 1 delay 0 check no");
+        command("velocity all set 0.0 0.0 0.0");
+        command("set atom 2 vy -10.0");
+        command("set atom 4 vz -10.0");
+        command("set atom 5 vz 5.0");
+        command("timestep 0.005");
+        command("fix integrate all nve");
+        command("run 10 post no");
+        END_HIDE_OUTPUT();
+        ASSERT_EQ(lmp->atom->natoms, 5) << "boundary " << bnd;
+
+        auto *domain = lmp->domain;
+        double **x   = lmp->atom->x;
+        double lamda[3];
+        for (int i = 0; i < lmp->atom->nlocal; ++i) {
+            domain->x2lamda(x[i], lamda);
+            for (int dim = 0; dim < 3; ++dim) {
+                EXPECT_GT(lamda[dim], 0.0) << "boundary " << bnd << " atom " << i;
+                EXPECT_LT(lamda[dim], 1.0) << "boundary " << bnd << " atom " << i;
+            }
+        }
+
+        // resetting the box again for the same atom positions must not change it
+        // KOKKOS in single or mixed precision converts the positions as floats
+
+        double boxlo[3], boxhi[3];
+        for (int dim = 0; dim < 3; ++dim) {
+            boxlo[dim] = domain->boxlo[dim];
+            boxhi[dim] = domain->boxhi[dim];
+        }
+        BEGIN_HIDE_OUTPUT();
+        command("run 0 post no");
+        END_HIDE_OUTPUT();
+        for (int dim = 0; dim < 3; ++dim) {
+            EXPECT_NEAR(domain->boxlo[dim], boxlo[dim], prec_tol(boxlo[dim], 1.0e-12))
+                << "boundary " << bnd;
+            EXPECT_NEAR(domain->boxhi[dim], boxhi[dim], prec_tol(boxhi[dim], 1.0e-12))
+                << "boundary " << bnd;
+        }
+    }
+}
 } // namespace LAMMPS_NS
 
 int main(int argc, char **argv)
@@ -717,6 +830,13 @@ int main(int argc, char **argv)
     if ((argc > 1) && (strcmp(argv[1], "-v") == 0)) verbose = true;
 
     int rv = RUN_ALL_TESTS();
+
+    // finalize the KOKKOS package explicitly: otherwise Kokkos is torn down by
+    // static destructors at program exit, leading to segfaults in some cases
+    // same workaround as the force-style and FFT3d test drivers
+
+    lammps_kokkos_finalize();
+
     MPI_Finalize();
     return rv;
 }

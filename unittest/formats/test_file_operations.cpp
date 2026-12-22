@@ -16,14 +16,17 @@
 #include "atom.h"
 #include "domain.h"
 #include "error.h"
+#include "library.h"
 #include "update.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <string>
 #include <vector>
 
 using namespace LAMMPS_NS;
@@ -357,9 +360,17 @@ TEST_F(FileOperationsTest, write_restart)
     TEST_FAILURE(
         ".*ERROR on proc 0: Cannot open restart file noexist.restart: No such file or directory.*",
         command("read_restart noexist.restart"););
+    TEST_FAILURE(".*ERROR on proc 0: Found no restart file matching pattern.*",
+                 command("read_restart nomatch*.restart"););
+
+    // files that must not match the wildcard pattern "step*.restart"
+    for (const auto *decoy : {"step999.restart.bak", "oldstep777.restart", "step555xrestart"}) {
+        std::ofstream out(decoy);
+        out << "not a restart file\n";
+    }
 
     BEGIN_HIDE_OUTPUT();
-    command("read_restart step333.restart");
+    command("read_restart step*.restart");
     command("change_box all triclinic");
     command("write_restart triclinic.restart");
     END_HIDE_OUTPUT();
@@ -392,6 +403,9 @@ TEST_F(FileOperationsTest, write_restart)
     delete_file("noinit.restart");
     delete_file("test.restart");
     delete_file("step333.restart");
+    delete_file("step999.restart.bak");
+    delete_file("oldstep777.restart");
+    delete_file("step555xrestart");
     delete_file("multi-base.restart");
     delete_file("multi-0.restart");
     delete_file("multi2-base.restart");
@@ -517,7 +531,7 @@ TEST_F(FileOperationsTest, write_data)
     ASSERT_EQ(lmp->update->ntimestep, 0);
     ASSERT_EQ(lmp->domain->triclinic, 0);
 
-    TEST_FAILURE(".*ERROR: Cannot open file noexist.data: No such file or directory.*",
+    TEST_FAILURE(".*ERROR on proc 0: Cannot open file noexist.data: No such file or directory.*",
                  command("read_data noexist.data"););
     TEST_FAILURE(".*ERROR: Unknown read_data keyword xxx.*",
                  command("read_data noexist.data xxx"););
@@ -667,6 +681,128 @@ TEST_F(FileOperationsTest, read_data_fix)
     delete_file("test_mol_id.data");
 }
 
+// temporarily replace the PATH environment variable
+class ReplacePath {
+public:
+    explicit ReplacePath(const std::string &newpath)
+    {
+        const char *ptr = getenv("PATH");
+        had_path        = (ptr != nullptr);
+        if (had_path) oldpath = ptr;
+        platform::putenv("PATH=" + newpath);
+    }
+    ~ReplacePath()
+    {
+        if (had_path)
+            platform::putenv("PATH=" + oldpath);
+        else
+            platform::unsetenv("PATH");
+    }
+
+private:
+    std::string oldpath;
+    bool had_path;
+};
+
+TEST_F(FileOperationsTest, missing_programs)
+{
+    BEGIN_HIDE_OUTPUT();
+    command("region box block -2 2 -2 2 -2 2");
+    command("create_box 1 box");
+    command("create_atoms 1 single 0.5 0.0 0.0");
+    command("mass * 1.0");
+    command("variable gzip equal is_available(feature,gzip)");
+    command("variable ffmpeg equal is_available(feature,ffmpeg)");
+    END_HIDE_OUTPUT();
+
+    // hide all external programs by only searching an empty folder
+    const std::string emptydir = "missing_programs_test_dir";
+    platform::mkdir(emptydir);
+    {
+        ReplacePath newpath(emptydir);
+        EXPECT_EQ(get_variable_value("gzip"), 0.0);
+        EXPECT_EQ(get_variable_value("ffmpeg"), 0.0);
+        TEST_FAILURE(".*ERROR on proc 0: Cannot open data file test.data.gz: Program 'gzip' "
+                     "required for '.gz' files was not found.*",
+                     command("write_data test.data.gz"););
+        // read_data checks first whether the file exists
+        FILE *fp = fopen("test.data.gz", "w");
+        ASSERT_NE(fp, nullptr);
+        fputs("not a compressed file\n", fp);
+        fclose(fp);
+        TEST_FAILURE(".*ERROR on proc 0: Cannot open compressed file test.data.gz: Program 'gzip' "
+                     "required for '.gz' files was not found.*",
+                     command("read_data test.data.gz add append"););
+        delete_file("test.data.gz");
+        if (Info::has_package("GRAPHICS")) {
+            TEST_FAILURE(".*ERROR: Dump movie requires the 'ffmpeg' program, but it was not found.*",
+                         command("dump 1 all movie 1 test.mp4 type type"););
+        }
+    }
+    platform::rmdir(emptydir);
+
+    // with the original PATH compressed files must work if gzip can be found
+    if (!platform::find_exe_path("gzip").empty()) {
+        EXPECT_EQ(get_variable_value("gzip"), 1.0);
+        BEGIN_HIDE_OUTPUT();
+        command("write_data test.data.gz");
+        command("clear");
+        command("read_data test.data.gz");
+        END_HIDE_OUTPUT();
+        EXPECT_EQ(lmp->atom->natoms, 1);
+        delete_file("test.data.gz");
+    }
+}
+
+// names of files that are handed to external programs must be used as given.
+// the marker file is created if a shell executes a part of a file name
+TEST_F(FileOperationsTest, special_names)
+{
+    const std::string marker = "special_names_marker";
+    const std::string name   = "special $(touch special_names_marker) & 'name' $HOME";
+    platform::unlink(marker);
+
+    BEGIN_HIDE_OUTPUT();
+    command("region box block -2 2 -2 2 -2 2");
+    command("create_box 1 box");
+    command("create_atoms 1 single 0.5 0.0 0.0");
+    command("mass * 1.0");
+    END_HIDE_OUTPUT();
+
+    if (!platform::find_exe_path("gzip").empty()) {
+        platform::unlink(name + ".gz");
+        BEGIN_HIDE_OUTPUT();
+        command("write_data \"" + name + ".gz\"");
+        END_HIDE_OUTPUT();
+        EXPECT_TRUE(platform::file_is_readable(name + ".gz"));
+        BEGIN_HIDE_OUTPUT();
+        command("clear");
+        command("read_data \"" + name + ".gz\"");
+        END_HIDE_OUTPUT();
+        EXPECT_EQ(lmp->atom->natoms, 1);
+        EXPECT_FALSE(platform::file_is_readable(marker));
+        platform::unlink(marker);
+        platform::unlink(name + ".gz");
+    }
+
+    if (Info::has_package("GRAPHICS") && !platform::find_exe_path("ffmpeg").empty()) {
+        for (const auto &movie : {name + ".gif", std::string("-special.gif")}) {
+            platform::unlink(movie);
+            BEGIN_HIDE_OUTPUT();
+            command("pair_style zero 1.0");
+            command("pair_coeff * *");
+            command("dump movie all movie 1 \"" + movie + "\" type type size 64 64");
+            command("run 2 post no");
+            command("undump movie");
+            END_HIDE_OUTPUT();
+            EXPECT_TRUE(platform::file_is_readable(movie)) << movie;
+            EXPECT_FALSE(platform::file_is_readable(marker)) << movie;
+            platform::unlink(marker);
+            platform::unlink(movie);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     MPI_Init(&argc, &argv);
@@ -685,6 +821,13 @@ int main(int argc, char **argv)
     if ((argc > 1) && (strcmp(argv[1], "-v") == 0)) verbose = true;
 
     int rv = RUN_ALL_TESTS();
+
+    // finalize the KOKKOS package explicitly: otherwise Kokkos is torn down by
+    // static destructors at program exit, leading to segfaults in some cases
+    // same workaround as the force-style and FFT3d test drivers
+
+    lammps_kokkos_finalize();
+
     MPI_Finalize();
     return rv;
 }

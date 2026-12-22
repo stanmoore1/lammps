@@ -50,6 +50,8 @@ ComputeHBondLocal::ComputeHBondLocal(LAMMPS *lmp, int narg, char **arg) :
 {
   if (atom->molecular == Atom::ATOMIC)
     error->all(FLERR, "Cannot (yet) use compute hbond/local with non-molecular systems");
+  if (!atom->nspecial || !atom->special)
+    error->all(FLERR, "Compute hbond/local is not supported by atom style {}", atom->get_style());
   if (atom->map_style == Atom::MAP_NONE)
     error->all(FLERR, "Compute hbond/local requires an atom map, see atom_modify");
 
@@ -149,7 +151,8 @@ void ComputeHBondLocal::init()
     error->all(FLERR, Error::NOLASTLINE,
                "Compute hbond/local requires neighbor style 'bin' or 'nsq'");
   auto *req = neighbor->add_request(this, NeighConst::REQ_FULL | NeighConst::REQ_OCCASIONAL);
-  req->set_cutoff(distcutoff);
+
+  req->set_cutoff_fixed(distcutoff);
 
   // do initial memory allocation assuming all donors have two hydrogen bonds
 

@@ -39,6 +39,7 @@ FixSetTorqueAtom::FixSetTorqueAtom(LAMMPS *lmp, int narg, char **arg) :
     region(nullptr), storque(nullptr)
 {
   if (narg < 6) utils::missing_cmd_args(FLERR, "fix settorque/atom", error);
+  if (!atom->torque) error->all(FLERR, "Fix settorque/atom requires atom attribute torque");
 
   dynamic_group_allow = 1;
   vector_flag = 1;
@@ -180,7 +181,9 @@ void FixSetTorqueAtom::init()
   }
 
   if ((modify->check_rigid_group_overlap(groupbit)) && (comm->me == 0))
-    error->warning(FLERR,"Setting torques to atoms in rigid bodies with fix settorque/atom may not work as expected");
+    error->warning(FLERR,
+                   "Setting torques to atoms in rigid bodies with fix settorque/atom may not work "
+                   "as expected");
 }
 
 /* ---------------------------------------------------------------------- */

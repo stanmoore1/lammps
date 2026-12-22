@@ -142,7 +142,8 @@ void TAD::command(int narg, char **arg)
   fix_revert = dynamic_cast<FixStoreAtom *>(modify->add_fix("tad_revert all STORE/ATOM 7 0 0 0"));
 
   // create Finish for timing output
-
+  // it is not used after the delete at the end of this function
+  // NOLINTNEXTLINE(clang-diagnostic-lifetime-safety-use-after-free)
   finish = new Finish(lmp);
 
   // assign FixEventTAD to event-detection compute
@@ -473,8 +474,8 @@ void TAD::quench()
 
   update->ntimestep = ntimestep_hold;
   update->endstep = update->laststep = endstep_hold;
-  for (int i = 0; i < modify->ncompute; i++)
-    if (modify->compute[i]->timeflag) modify->compute[i]->clearstep();
+  for (const auto &icompute : modify->get_compute_list())
+    if (icompute->timeflag) icompute->clearstep();
 }
 
 /* ----------------------------------------------------------------------

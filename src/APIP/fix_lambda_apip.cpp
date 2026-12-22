@@ -23,6 +23,7 @@
 #include "fix_store_atom.h"
 #include "force.h"
 #include "group.h"
+#include "math_special.h"
 #include "memory.h"
 #include "modify.h"
 #include "pair_lambda_input_apip.h"
@@ -35,6 +36,8 @@
 
 using namespace LAMMPS_NS;
 using namespace FixConst;
+using MathSpecial::cube;
+using MathSpecial::powint;
 
 static const char cite_fix_lambda_c[] =
     "fix lambda command: doi.org/10.1063/5.0245877\n\n"
@@ -215,10 +218,8 @@ int FixLambdaAPIP::modify_param(int narg, char **arg)
 
 FixLambdaAPIP::~FixLambdaAPIP()
 {
-  // check nfix in case all fixes have already been deleted
-  if (fixstore && modify->nfix) modify->delete_fix(fixstore->id);
-  if (fixstore2 && modify->nfix) modify->delete_fix(fixstore2->id);
-  fixstore = fixstore2 = nullptr;
+  if (fixstore) modify->delete_fix(fixstore->id);
+  if (fixstore2) modify->delete_fix(fixstore2->id);
 
   memory->destroy(peratom_stats);
 
@@ -294,37 +295,23 @@ void FixLambdaAPIP::init()
 
 void FixLambdaAPIP::post_constructor()
 {
-  std::string cmd, cmd2;
-  cmd = id;
-  cmd2 = id;
-  cmd += "LAMBDA_INPUT_HISTORY";
-  cmd2 += "LAMBDA_HISTORY";
+  std::string cmd = fmt::format("{}LAMBDA_INPUT_HISTORY", id);
+  std::string cmd2 = fmt::format("{}LAMBDA_HISTORY", id);
 
   // delete existing fix store if existing
   fixstore = dynamic_cast<FixStoreAtom *>(modify->get_fix_by_id(cmd));
   fixstore2 = dynamic_cast<FixStoreAtom *>(modify->get_fix_by_id(cmd2));
-  // check nfix in case all fixes have already been deleted
-  if (fixstore && modify->nfix) modify->delete_fix(fixstore->id);
-  if (fixstore2 && modify->nfix) modify->delete_fix(fixstore2->id);
+  if (fixstore) modify->delete_fix(fixstore->id);
+  if (fixstore2) modify->delete_fix(fixstore2->id);
   fixstore = nullptr;
 
   // create new FixStoreAtom
   // store history_length of last values and the sum over all values
-  char history_length_str[40], history2_length_str[40];
-  sprintf(history_length_str, "%d", history_length + 2);      // lambda_input
-  sprintf(history2_length_str, "%d", history2_length + 1);    // lambda
-
-  // arguments of peratom:
-  // first: 1 -> store in restart file
-  // second: number of doubles to store per atom
-  cmd += " all STORE/ATOM ";
-  cmd2 += " all STORE/ATOM ";
-  cmd += history_length_str;      // n1
-  cmd2 += history2_length_str;    // n1
-  cmd += " 0 0 1";                // n2 gflag rflag
-  cmd2 += " 0 0 1";               // n2 gflag rflag
-  fixstore = dynamic_cast<FixStoreAtom *>(modify->add_fix(cmd));
-  fixstore2 = dynamic_cast<FixStoreAtom *>(modify->add_fix(cmd2));
+  // STORE/ATOM arguments: n1 (number of doubles per atom) n2 gflag rflag
+  fixstore = dynamic_cast<FixStoreAtom *>(
+      modify->add_fix(fmt::format("{} all STORE/ATOM {} 0 0 1", cmd, history_length + 2)));
+  fixstore2 = dynamic_cast<FixStoreAtom *>(
+      modify->add_fix(fmt::format("{} all STORE/ATOM {} 0 0 1", cmd2, history2_length + 1)));
 
   // carry weights with atoms during normal atom migration
   fixstore->disable = 0;
@@ -657,7 +644,7 @@ double FixLambdaAPIP::switching_function_poly(double input)
     return 0;
   } else {
     double deltatmp = 1 - 2 * (1 + (input - threshold_hi) / (threshold_width));
-    return 0.5 + 7.5 / 2. * (deltatmp / 4. - pow(deltatmp, 3) / 6. + pow(deltatmp, 5) / 20.);
+    return 0.5 + 7.5 / 2. * (deltatmp / 4. - cube(deltatmp) / 6. + powint(deltatmp, 5) / 20.);
   }
 }
 

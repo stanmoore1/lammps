@@ -56,6 +56,10 @@ ComputeCountType::ComputeCountType(LAMMPS *lmp, int narg, char **arg) :
     error->all(FLERR, "Compute count/type dihedral command with no dihedrals defined");
   if (mode == IMPROPER && !atom->nimpropertypes)
     error->all(FLERR, "Compute count/type improper command with no impropers defined");
+  if (((mode == BOND) && !atom->num_bond) || ((mode == ANGLE) && !atom->num_angle) ||
+      ((mode == DIHEDRAL) && !atom->num_dihedral) || ((mode == IMPROPER) && !atom->num_improper))
+    error->all(FLERR, "Compute count/type {} is not supported by atom style {}", arg[3],
+               atom->get_style());
 
   // set vector lengths
 
@@ -137,7 +141,7 @@ double ComputeCountType::compute_scalar()
   if (force->newton_bond == 0) bcount /= 2;
 
   if (bcount > MAXDOUBLEINT) error->all(FLERR, "Compute count/type overflow");
-  scalar = bcount;
+  scalar = (double)bcount;
   return scalar;
 }
 
@@ -179,7 +183,7 @@ void ComputeCountType::compute_vector()
 
   for (int m = 0; m < nvec; m++)
     if (bcount[m] > MAXDOUBLEINT) error->all(FLERR, "Compute count/type overflow");
-  for (int m = 0; m < nvec; m++) vector[m] = bcount[m];
+  for (int m = 0; m < nvec; m++) vector[m] = (double)bcount[m];
 }
 
 /* ----------------------------------------------------------------------

@@ -82,6 +82,7 @@ PairOxdnaHbond::PairOxdnaHbond(LAMMPS *lmp) :
   alpha_hb[3][3] = 1.00000;
 
   idc = nullptr;
+  idc_index = -1;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -197,6 +198,10 @@ void PairOxdnaHbond::compute(int eflag, int vflag)
 
   evdwl = 0.0;
   ev_init(eflag,vflag);
+
+  // per-atom vector with IDs of complementary nucleotides for unique base pairing
+
+  idc = (idc_index >= 0) ? atom->ivector[idc_index] : nullptr;
 
   anum = list->inum;
   alist = list->ilist;
@@ -938,8 +943,6 @@ void PairOxdnaHbond::coeff(int narg, char **arg)
 ------------------------------------------------------------------------- */
 void PairOxdnaHbond::init_style()
 {
-  int ifix;
-
   // initialise fix for local reference frame
   fix_lrf = nullptr;
   auto fixes = modify->get_fix_by_style("^OXDNA/LRF");
@@ -949,19 +952,19 @@ void PairOxdnaHbond::init_style()
   neighbor->add_request(this, NeighConst::REQ_DEFAULT);
 
   // optionally initialise fix for unique base pairing
-  ifix = modify->find_fix("Basepairs");
 
-  if (ifix < 0) {
+  idc_index = -1;
+  if (!modify->get_fix_by_id("Basepairs")) {
     if (comm->me == 0) utils::logmesg(lmp,"Parsing normal base pairing\n");
   }
   else {
     if (comm->me == 0) utils::logmesg(lmp,"Parsing unique base pairing\n");
 
-    int idx, flag, cols;
-    idx = atom->find_custom("idc", flag, cols);
-    if (idx >= 0 && flag == 0) {
-      idc = atom->ivector[idx];
-    }
+    int flag, cols, ghost;
+    idc_index = atom->find_custom_ghost("idc", flag, cols, ghost);
+    if ((idc_index < 0) || (flag != 0) || (cols != 0) || !ghost)
+      error->all(FLERR, "Unique base pairing requires a per-atom integer vector i_idc with ghost "
+                 "atom communication, e.g. from 'fix Basepairs all property/atom i_idc ghost yes'");
   }
 
 }

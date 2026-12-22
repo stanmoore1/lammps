@@ -98,6 +98,12 @@ system manager privilege and specific applications. If multiple imd
 fixes would be active at the same time, each needs to use a different
 port number.
 
+.. warning::
+
+   LAMMPS accepts a connection from any machine that can reach this port,
+   without a password and without encryption.  Please see the list of
+   :ref:`known security issues <security_issues>` for the consequences.
+
 The *nowait* keyword controls the behavior of the fix when no IMD
 client is connected. With the default setting of *off*, LAMMPS will
 wait until a connection is made before continuing with the
@@ -146,15 +152,17 @@ VMD are the following:
 
 In the Mouse menu of the VMD Main window, select "Mouse -> Force ->
 Atom".  You may alternately select "Residue", or "Fragment" to apply
-forces to whole residues or fragments. Your mouse can now be used to
-apply forces to your simulation. Click on an atom, residue, or fragment
-and drag to apply a force. Click quickly without moving the mouse to
-turn the force off. You can also use a variety of 3D position trackers
-to apply forces to your simulation. Game controllers or haptic devices
-with force-feedback such as the Novint Falcon or Sensable PHANTOM allow
-you to feel the resistance due to inertia or interactions with neighbors
-that the atoms experience you are trying to move, as if they were real
-objects. See the `VMD IMD Homepage <imdvmd_>`_ for more details.
+forces to whole residues or fragments.  Your mouse can now be used to
+apply forces to your simulation.  Click on an atom, residue, or fragment
+and drag to apply a force.  Click quickly without moving the mouse to
+turn the force off.  You can also use a variety of 3D position trackers
+to apply forces to your simulation.  Game controllers or haptic devices
+with force-feedback such as the `Novint Falcon
+<https://en.wikipedia.org/wiki/Novint_Technologies>`_ or `3d Systems
+PHANTOM <https://www.3dsystems.com/haptics>`_ allow you to feel the
+resistance due to inertia or interactions with neighbors that the atoms
+experience you are trying to move, as if they were real objects.  See
+the `VMD IMD Homepage <imdvmd_>`_ for more details.
 
 If IMD control messages are received, a line of text describing the
 message and its effect will be printed to the LAMMPS output screen, if

@@ -43,6 +43,7 @@ Contributing Author: Jacob Gissinger (jgissing@stevens.edu)
 #include "random_mars.h"
 #include "reset_atoms_mol.h"
 #include "respa.h"
+#include "tokenizer.h"
 #include "update.h"
 #include "variable.h"
 
@@ -769,6 +770,13 @@ void FixBondReact::post_constructor()
         error->all(FLERR,"Exclude group must be a per-atom property group");
       statted_id = idprop;
 
+      // the per-atom property is reset by this fix and must be an integer vector
+      int flag, cols;
+      int index = atom->find_custom(statted_id.c_str(), flag, cols);
+      if ((index < 0) || (flag != 0) || (cols != 0))
+        error->all(FLERR, "Fix bond/react stabilization group property {} must be an integer "
+                   "vector, i.e. i_{}", statted_id, statted_id);
+
       // initialize per-atom statted_tags to 1
       // need to correct for smooth restarts
       //int flag,cols;
@@ -1317,11 +1325,29 @@ void FixBondReact::superimpose_algorithm()
 
         for (int i = 0; i < max_natoms; i++) sp.pioneers[i] = 0;
 
+        int npioneers = 0;
         for (int i = 0; i < rxn.reactant->natoms; i++) {
           if (sp.glove[i] != 0 && sp.pioneer_count[i] < rxn.reactant->nspecial[i][0] && rxn.atoms[i].edge == 0) {
+
+            // make sure all neighbors aren't already assigned
+            // an issue discovered for coarse-grained example
+            int assigned_count = 0;
+            int nfirst_neighs = rxn.reactant->nspecial[i][0];
+            for (int j = 0; j < nfirst_neighs; j++) {
+              for (int k = 0; k < rxn.reactant->natoms; k++) {
+                if (xspecial[atom->map(sp.glove[i])][j] == sp.glove[k]) {
+                  assigned_count++;
+                  break;
+                }
+              }
+            }
+            if (assigned_count == nfirst_neighs) continue;
+
             sp.pioneers[i] = 1;
+            npioneers++;
           }
         }
+        if (npioneers == 0) status = Status::GUESSFAIL;
 
         // run through the pioneers
         // due to use of restore points, 'pion' index can change in loop
@@ -1371,7 +1397,7 @@ void FixBondReact::superimpose_algorithm()
   std::vector<int> mpi_send(rxns.size()), mpi_recv(rxns.size());
   for (auto &rxn : rxns) mpi_send[rxn.ID] = rxn.local_rxn_count;
   MPI_Allreduce(mpi_send.data(), mpi_recv.data(), rxns.size(), MPI_INT, MPI_SUM, world);
-  for (auto &rxn : rxns) rxn.reaction_count = mpi_send[rxn.ID];
+  for (auto &rxn : rxns) rxn.reaction_count = mpi_recv[rxn.ID];
 
   int rxnflag = 0;
   int *delta_rxn;
@@ -1571,18 +1597,6 @@ void FixBondReact::make_a_guess(Superimpose &super, Reaction &rxn)
     status = Status::GUESSFAIL;
     return;
   }
-
-  // make sure all neighbors aren't already assigned
-  // an issue discovered for coarse-grained example
-  int assigned_count = 0;
-  for (int i = 0; i < nfirst_neighs; i++)
-    for (int j = 0; j < rxn.reactant->natoms; j++)
-      if (xspecial[atom->map(sp.glove[sp.pion])][i] == sp.glove[j]) {
-        assigned_count++;
-        break;
-      }
-
-  if (assigned_count == nfirst_neighs) status = Status::GUESSFAIL;
 
   // check if all neigh atom types are the same between simulation and unreacted mol
   std::multiset<int> mol_types, lcl_types;
@@ -2380,7 +2394,7 @@ double FixBondReact::rxnfunction(const std::string& rxnfunc, const std::string& 
   // for 'rxnbond', varid corresponds to 'compute bond/local' name,
   //                and fragid is a pre-reaction fragment containing the two atoms in the bond
   if (rxnfunc == "rxnbond") {
-    int icompute,ibond;
+    int ibond;
     double perbondval;
     std::set<tagint> aset;
     std::string computeid = varid;
@@ -2388,9 +2402,8 @@ double FixBondReact::rxnfunction(const std::string& rxnfunc, const std::string& 
     if (computeid.substr(0,2) != "c_") error->one(FLERR,"Bond/react: Reaction special function compute "
                                          "name should begin with 'c_'");
     computeid = computeid.substr(2);
-    icompute = modify->find_compute(computeid);
-    if (icompute < 0) error->one(FLERR,"Bond/react: Reaction special function compute name does not exist");
-    cperbond = modify->compute[icompute];
+    cperbond = modify->get_compute_by_id(computeid);
+    if (!cperbond) error->one(FLERR,"Bond/react: Reaction special function compute name does not exist");
     std::string compute_style = cperbond->style;
     if (compute_style != "bond/local") error->one(FLERR,"Bond/react: Compute used by reaction "
                                          "special function 'rxnbond' must be of style 'bond/local'");
@@ -4040,13 +4053,15 @@ int FixBondReact::insert_atoms_setup(tagint **my_update_mega_glove, int iupdate,
   memory->create(coords,rxn.product->natoms,3,"bond/react:coords");
   memory->create(imageflags,rxn.product->natoms,"bond/react:imageflags");
 
-  double *sublo,*subhi;
+  double *sublo,*subhi,*boxhi;
   if (domain->triclinic == 0) {
     sublo = domain->sublo;
     subhi = domain->subhi;
+    boxhi = domain->boxhi;
   } else {
     sublo = domain->sublo_lamda;
     subhi = domain->subhi_lamda;
+    boxhi = domain->boxhi_lamda;
   }
 
   // only proc that owns reacting atom (use ibonding),
@@ -4193,7 +4208,7 @@ int FixBondReact::insert_atoms_setup(tagint **my_update_mega_glove, int iupdate,
       if (newcoord[0] >= sublo[0] && newcoord[0] < subhi[0] &&
           newcoord[1] >= sublo[1] && newcoord[1] < subhi[1] &&
           newcoord[2] >= sublo[2] && newcoord[2] < subhi[2]) flag = 1;
-      else if (dimension == 3 && newcoord[2] >= domain->boxhi[2]) {
+      else if (dimension == 3 && newcoord[2] >= boxhi[2]) {
         if (comm->layout != Comm::LAYOUT_TILED) {
           if (comm->myloc[2] == comm->procgrid[2]-1 &&
               newcoord[0] >= sublo[0] && newcoord[0] < subhi[0] &&
@@ -4203,7 +4218,7 @@ int FixBondReact::insert_atoms_setup(tagint **my_update_mega_glove, int iupdate,
               newcoord[0] >= sublo[0] && newcoord[0] < subhi[0] &&
               newcoord[1] >= sublo[1] && newcoord[1] < subhi[1]) flag = 1;
         }
-      } else if (dimension == 2 && newcoord[1] >= domain->boxhi[1]) {
+      } else if (dimension == 2 && newcoord[1] >= boxhi[1]) {
         if (comm->layout != Comm::LAYOUT_TILED) {
           if (comm->myloc[1] == comm->procgrid[1]-1 &&
               newcoord[0] >= sublo[0] && newcoord[0] < subhi[0]) flag = 1;
@@ -4288,7 +4303,7 @@ read map file
 
 void FixBondReact::read_map_file(Reaction &rxn)
 {
-  int rv, nedge, nequivalent, nchiral, nwild, ndelete, ncreate;
+  int nedge, nequivalent, nchiral, nwild, ndelete, ncreate;
   nedge = nchiral = nwild = ndelete = ncreate = 0;
   char line[MAXLINE] = {'\0'};
   char keyword[MAXLINE] = {'\0'};
@@ -4313,42 +4328,34 @@ void FixBondReact::read_map_file(Reaction &rxn)
     if (strspn(line," \t\n\r") == strlen(line)) continue;
 
     if (strstr(line,"edgeIDs")) {
-      rv = sscanf(line,"%d",&nedge);
-      if (rv != 1) error->one(FLERR, "Map file header is incorrectly formatted");
+      nedge = firstint(line, "Map file header is incorrectly formatted");
       if ((nedge < 0) || (nedge > rxn.reactant->natoms))
         error->one(FLERR,"Fix bond/react: Invalid number of edgeIDs in map file");
     }
     else if (strstr(line,"equivalences")) {
-      rv = sscanf(line,"%d",&nequivalent);
-      if (rv != 1) error->one(FLERR, "Map file header is incorrectly formatted");
+      nequivalent = firstint(line, "Map file header is incorrectly formatted");
       if (nequivalent != rxn.reactant->natoms)
         error->one(FLERR,"Fix bond/react: Number of equivalences in map file must "
                    "equal number of atoms in reaction templates");
     }
     else if (strstr(line,"deleteIDs")) {
-      rv = sscanf(line,"%d",&ndelete);
-      if (rv != 1) error->one(FLERR, "Map file header is incorrectly formatted");
+      ndelete = firstint(line, "Map file header is incorrectly formatted");
       if ((ndelete < 0) || (ndelete > rxn.reactant->natoms))
         error->one(FLERR,"Fix bond/react: Invalid number of deleteIDs in map file");
     } else if (strstr(line,"createIDs")) {
-      rv = sscanf(line,"%d",&ncreate);
-      if (rv != 1) error->one(FLERR, "Map file header is incorrectly formatted");
+      ncreate = firstint(line, "Map file header is incorrectly formatted");
       if ((ncreate < 0) || (ncreate > rxn.product->natoms))
         error->one(FLERR,"Fix bond/react: Invalid number of createIDs in map file");
     } else if (strstr(line,"chiralIDs")) {
-      rv = sscanf(line,"%d",&nchiral);
-      if (rv != 1) error->one(FLERR, "Map file header is incorrectly formatted");
+      nchiral = firstint(line, "Map file header is incorrectly formatted");
       if ((nchiral < 0) || (nchiral > rxn.reactant->natoms))
         error->one(FLERR,"Fix bond/react: Invalid number of chiralIDs in map file");
     } else if (strstr(line,"wildcards")) {
-      rv = sscanf(line,"%d",&nwild);
-      if (rv != 1) error->one(FLERR, "Map file header is incorrectly formatted");
+      nwild = firstint(line, "Map file header is incorrectly formatted");
       if ((nwild < 0) || (nwild > rxn.reactant->natoms))
         error->one(FLERR,"Fix bond/react: Invalid number of wildcards in map file");
     } else if (strstr(line,"constraints")) {
-      int nconstraints;
-      rv = sscanf(line,"%d",&nconstraints);
-      if (rv != 1) error->one(FLERR, "Map file header is incorrectly formatted");
+      int nconstraints = firstint(line, "Map file header is incorrectly formatted");
       if ((nconstraints < 0) || (nconstraints > 4096))
         error->one(FLERR,"Fix bond/react: Invalid number of constraints in map file");
       rxn.constraints.resize(nconstraints);
@@ -4375,13 +4382,11 @@ void FixBondReact::read_map_file(Reaction &rxn)
         if (comm->me == 0) error->warning(FLERR,"Fix bond/react: The BondingIDs section title has been deprecated. Please use InitiatorIDs instead.");
       bondflag = 1;
       readline(line);
-      rv = sscanf(line,"%d",&rxn.ibonding);
-      if (rv != 1) error->one(FLERR, "InitiatorIDs section is incorrectly formatted");
+      rxn.ibonding = firstint(line, "InitiatorIDs section is incorrectly formatted");
       if (rxn.ibonding > rxn.reactant->natoms)
         error->one(FLERR,"Fix bond/react: Invalid template atom ID in map file");
       readline(line);
-      rv = sscanf(line,"%d",&rxn.jbonding);
-      if (rv != 1) error->one(FLERR, "InitiatorIDs section is incorrectly formatted");
+      rxn.jbonding = firstint(line, "InitiatorIDs section is incorrectly formatted");
       if (rxn.jbonding > rxn.reactant->natoms)
         error->one(FLERR,"Fix bond/react: Invalid template atom ID in map file");
     } else if (strcmp(keyword,"EdgeIDs") == 0) {
@@ -4421,11 +4426,10 @@ void FixBondReact::EdgeIDs(char *line, Reaction &rxn, int nedge)
 {
   // puts a 1 at edge(edgeID)
 
-  int tmp,rv;
+  int tmp;
   for (int i = 0; i < nedge; i++) {
     readline(line);
-    rv = sscanf(line,"%d",&tmp);
-    if (rv != 1) error->one(FLERR, "EdgeIDs section is incorrectly formatted");
+    tmp = firstint(line, "EdgeIDs section is incorrectly formatted");
     if ((tmp < 1) || (tmp > rxn.reactant->natoms))
       error->one(FLERR,"Fix bond/react: Invalid template atom ID in map file");
     rxn.atoms[tmp-1].edge = 1;
@@ -4434,11 +4438,16 @@ void FixBondReact::EdgeIDs(char *line, Reaction &rxn, int nedge)
 
 void FixBondReact::Equivalences(char *line, Reaction &rxn, int nequivalent)
 {
-  int tmp1,tmp2,rv;
+  int tmp1 = 0, tmp2 = 0;
   for (int i = 0; i < nequivalent; i++) {
     readline(line);
-    rv = sscanf(line,"%d %d",&tmp1,&tmp2);
-    if (rv != 2) error->one(FLERR, "Equivalences section is incorrectly formatted");
+    try {
+      ValueTokenizer values(line);
+      tmp1 = values.next_int();
+      tmp2 = values.next_int();
+    } catch (TokenizerException &) {
+      error->one(FLERR, "Equivalences section is incorrectly formatted");
+    }
     if ((tmp1 < 1) || (tmp1 > rxn.reactant->natoms) || (tmp2 < 1) || (tmp2 > rxn.product->natoms))
       error->one(FLERR,"Fix bond/react: Invalid template atom ID in map file");
     //equivalences is-> clmn 1: post-reacted, clmn 2: pre-reacted
@@ -4463,11 +4472,10 @@ void FixBondReact::Equivalences(char *line, Reaction &rxn, int nequivalent)
 
 void FixBondReact::DeleteAtoms(char *line, Reaction &rxn, int ndelete)
 {
-  int tmp,rv;
+  int tmp;
   for (int i = 0; i < ndelete; i++) {
     readline(line);
-    rv = sscanf(line,"%d",&tmp);
-    if (rv != 1) error->one(FLERR, "DeleteIDs section is incorrectly formatted");
+    tmp = firstint(line, "DeleteIDs section is incorrectly formatted");
     if ((tmp < 1) || (tmp > rxn.reactant->natoms))
       error->one(FLERR,"Fix bond/react: Invalid template atom ID in map file");
     rxn.atoms[tmp-1].deleted = 1;
@@ -4477,11 +4485,10 @@ void FixBondReact::DeleteAtoms(char *line, Reaction &rxn, int ndelete)
 void FixBondReact::CreateAtoms(char *line, Reaction &rxn, int ncreate)
 {
   rxn.create_atoms_flag = 1;
-  int tmp,rv;
+  int tmp;
   for (int i = 0; i < ncreate; i++) {
     readline(line);
-    rv = sscanf(line,"%d",&tmp);
-    if (rv != 1) error->one(FLERR, Error::NOLASTLINE, "CreateIDs section is incorrectly formatted");
+    tmp = firstint(line, "CreateIDs section is incorrectly formatted");
     if ((tmp < 1) || (tmp > rxn.product->natoms))
       error->one(FLERR, Error::NOLASTLINE, "Fix bond/react: Invalid atom ID in CreateIDs section of map file");
     rxn.atoms[tmp-1].created = 1;
@@ -4506,11 +4513,10 @@ void FixBondReact::CustomCharges(int ifragment, Reaction &rxn)
 
 void FixBondReact::ChiralCenters(char *line, Reaction &rxn, int nchiral)
 {
-  int tmp,rv;
+  int tmp;
   for (int i = 0; i < nchiral; i++) {
     readline(line);
-    rv = sscanf(line,"%d",&tmp);
-    if (rv != 1) error->one(FLERR, "ChiralIDs section is incorrectly formatted");
+    tmp = firstint(line, "ChiralIDs section is incorrectly formatted");
     if ((tmp < 1) || (tmp > rxn.reactant->natoms))
       error->one(FLERR,"Fix bond/react: Invalid template atom ID in map file");
     rxn.atoms[tmp-1].chiral[0] = 1;
@@ -4540,11 +4546,10 @@ void FixBondReact::ChiralCenters(char *line, Reaction &rxn, int nchiral)
 
 void FixBondReact::ReadWildcards(char *line, Reaction &rxn, int nwild)
 {
-  int tmp,rv;
+  int tmp;
   for (int i = 0; i < nwild; i++) {
     readline(line);
-    rv = sscanf(line,"%d",&tmp);
-    if (rv != 1) error->one(FLERR, "Wildcards section is incorrectly formatted");
+    tmp = firstint(line, "Wildcards section is incorrectly formatted");
     if ((tmp < 1) || (tmp > rxn.reactant->natoms))
       error->one(FLERR,"Bond/react: Invalid template atom ID in map file");
     rxn.atoms[tmp-1].wildcard = true;
@@ -4563,14 +4568,14 @@ void FixBondReact::ReadConstraints(char *line, Reaction &rxn)
     readline(line);
     // find left parentheses, add to constraintstr, and update line
     for (int j = 0; j < (int)strlen(line); j++) {
-      if (line[j] == '(') rxn.constraintstr += "(";
+      if (line[j] == '(') rxn.constraintstr += '(';
       if (isalpha(line[j])) {
         line = line + j;
         break;
       }
     }
     // 'C' indicates where to sub in next constraint
-    rxn.constraintstr += "C";
+    rxn.constraintstr += 'C';
     // special consideration for 'custom' constraint
     // find final double quote, or skip two words
     lptr = line;
@@ -4582,7 +4587,7 @@ void FixBondReact::ReadConstraints(char *line, Reaction &rxn)
     }
     // find right parentheses
     for (int j = 0; j < (int)strlen(lptr); j++)
-      if (lptr[j] == ')') rxn.constraintstr += ")";
+      if (lptr[j] == ')') rxn.constraintstr += ')';
     // find logic symbols, and trim line via ptr
     if ((ptr = strstr(lptr,"&&"))) {
       rxn.constraintstr += "&&";
@@ -4656,7 +4661,7 @@ void FixBondReact::ReadConstraints(char *line, Reaction &rxn)
       constraint.custom.str = args[1];
     } else error->one(FLERR,"Fix bond/react: Illegal constraint type in 'Constraints' section of map file");
   }
-  rxn.constraintstr += ")"; // close boolean constraint logic string
+  rxn.constraintstr += ')'; // close boolean constraint logic string
   delete[] constraint_type;
   memory->destroy(strargs);
 }
@@ -4693,6 +4698,18 @@ void FixBondReact::readline(char *line)
   MPI_Bcast(&n,1,MPI_INT,0,world);
   if (n == 0) error->all(FLERR,"Fix bond/react: Unexpected end of map file");
   MPI_Bcast(line,n,MPI_CHAR,0,world);
+}
+
+// parse the first integer on a line, error out with errmsg if not a number
+
+int FixBondReact::firstint(char *line, const char *errmsg)
+{
+  try {
+    return ValueTokenizer(line).next_int();
+  } catch (TokenizerException &) {
+    error->one(FLERR, errmsg);
+  }
+  return -1;
 }
 
 void FixBondReact::parse_keyword(int flag, char *line, char *keyword)
@@ -4764,8 +4781,13 @@ void FixBondReact::post_integrate_respa(int ilevel, int /*iloop*/)
 
 void FixBondReact::post_force(int /*vflag*/)
 {
-  if (molid_mode == Reset_Mol_IDs::YES) reset_mol_ids->reset();
-
+  // reset_mol_ids must happen in post_force when adding atoms
+  // need to communicate mol IDs so that 'molecule' keyword is enforced immediately in parallel
+  if (molid_mode == Reset_Mol_IDs::YES) {
+    reset_mol_ids->reset();
+    commflag = 4;
+    comm->forward_comm(this,1);
+  }
   // if visualization support is enabled, age vizatoms and remove expired ones
   if (vizsteps > 0) {
     std::vector<tagint> eraseme;
@@ -4807,6 +4829,14 @@ int FixBondReact::pack_forward_comm(int n, int *list, double *buf,
     return m;
   }
 
+  if (commflag == 4) {
+    for (i = 0; i < n; i++) {
+      j = list[i];
+      buf[m++] = ubuf(atom->molecule[j]).d;
+    }
+    return m;
+  }
+
   m = 0;
   for (i = 0; i < n; i++) {
     j = list[i];
@@ -4835,6 +4865,9 @@ void FixBondReact::unpack_forward_comm(int n, int first, double *buf)
   } else if (commflag == 2) {
     for (i = first; i < last; i++)
       partner[i] = (tagint) ubuf(buf[m++]).i;
+  } else if (commflag == 4) {
+    for (i = first; i < last; i++)
+      atom->molecule[i] = (tagint) ubuf(buf[m++]).i;
   } else {
     m = 0;
     last = first + n;

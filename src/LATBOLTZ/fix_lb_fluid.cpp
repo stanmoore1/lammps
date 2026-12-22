@@ -362,7 +362,7 @@ FixLbFluid::FixLbFluid(LAMMPS *lmp, int narg, char **arg) :
   // with Atom class
   //--------------------------------------------------------------------------
   FixLbFluid::grow_arrays(atom->nmax);
-  atom->add_callback(Atom::GROW);
+  atom->add_callback(this, Atom::GROW);
 
   for (int i = 0; i < atom->nmax; i++) {
     massp[i] = 0.0;
@@ -683,7 +683,7 @@ FixLbFluid::~FixLbFluid()
   MPI_Type_free(&dump_file_mpitype);
 
   // Unregister fix callback
-  atom->delete_callback(id, Atom::GROW);
+  atom->delete_callback(this, Atom::GROW);
 
   // Clean up memory
   memory->destroy(hydroF);
@@ -2172,7 +2172,7 @@ void FixLbFluid::trilinear_interpolation(int i, int uonly)
 ///
 static MPI_Datatype mpiTypeGlobalWrite(const int /*local_ghost*/, const int *local_size,
                                        const int *global_offset, const int global_ghost,
-                                       const int *global_size, const MPI_Datatype mpitype)
+                                       const int *global_size, MPI_Datatype mpitype)
 {
   MPI_Datatype global_mpitype;
 
@@ -2221,7 +2221,7 @@ static MPI_Datatype mpiTypeGlobalWrite(const int /*local_ghost*/, const int *loc
 ///
 static MPI_Datatype mpiTypeLocalWrite(const int local_ghost, const int *local_size,
                                       const int *global_offset, const int global_ghost,
-                                      const int *global_size, const MPI_Datatype mpitype)
+                                      const int *global_size, MPI_Datatype mpitype)
 {
   MPI_Datatype local_mpitype;
 

@@ -586,8 +586,8 @@ void Dump::openfile()
     }
 
     if (fp == nullptr) {
-      error->one(FLERR, Error::NOLASTLINE, "Cannot open dump file {}: {}",
-                 filecurrent, utils::getsyserror());
+      error->one(FLERR, Error::NOLASTLINE, "Cannot open dump file {}: {}", filecurrent,
+                 compressed ? platform::compressed_open_error(filecurrent) : utils::getsyserror());
     }
   }
 
@@ -1051,6 +1051,38 @@ void Dump::balance()
 }
 
 /* ----------------------------------------------------------------------
+   map the type of a dump column to the type of value its format consumes
+------------------------------------------------------------------------- */
+
+utils::FmtArg Dump::fmtarg_type(int vtype)
+{
+  switch (vtype) {
+    case Dump::INT: return utils::FmtArg::INTEGER;
+    case Dump::BIGINT: return utils::FmtArg::BIGINT;
+    case Dump::STRING:      // fallthrough
+    case Dump::STRING2: return utils::FmtArg::STRING;
+    default: return utils::FmtArg::FLOAT;
+  }
+}
+
+/* ----------------------------------------------------------------------
+   check the format string of a single dump column against the type of its
+   value and adjust the length modifier to the size of the integer types.
+   the format strings may come from the user, so passing an argument that
+   does not match its conversion must be ruled out before it is used.
+------------------------------------------------------------------------- */
+
+void Dump::check_column_format(std::string &colformat, int vtype, int icol)
+{
+  const auto expect = fmtarg_type(vtype);
+  auto errmsg = utils::check_format(colformat, expect);
+  if (!errmsg.empty())
+    error->all(FLERR, Error::NOLASTLINE, "Invalid dump {} format for column {}: {}", id,
+               icol + 1, errmsg);
+  colformat = utils::adjust_format(colformat, expect);
+}
+
+/* ----------------------------------------------------------------------
    process params common to all dumps here
    if unknown param, call modify_param specific to the dump
 ------------------------------------------------------------------------- */
@@ -1238,6 +1270,8 @@ void Dump::modify_params(int narg, char **arg)
       maxfiles = utils::inumeric(FLERR,arg[iarg+1],false,lmp);
       if (maxfiles == 0) error->all(FLERR, "Invalid dump_modify maxfiles argument: {}", maxfiles);
       if (maxfiles > 0) {
+        // nameslist is only accessed while maxfiles > 0, so never after the delete[] above
+        // NOLINTNEXTLINE(clang-diagnostic-lifetime-safety-use-after-free)
         nameslist = new char*[maxfiles];
         numfiles = 0;
         for (int idx=0; idx < maxfiles; ++idx)

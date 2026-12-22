@@ -43,6 +43,8 @@ FixLangevinEff::FixLangevinEff(LAMMPS *lmp, int narg, char **arg) :
   FixLangevin(lmp, narg, arg)
 {
   erforcelangevin = nullptr;
+  if (!atom->spin || !atom->ervel || !atom->erforce)
+    error->all(FLERR, "Fix langevin/eff requires atom style electron");
 }
 
 /* ---------------------------------------------------------------------- */
@@ -133,8 +135,7 @@ void FixLangevinEff::post_force_no_tally()
   int dof,fix_dof;
   dof = domain->dimension * particles;
   fix_dof = 0;
-  for (int i = 0; i < modify->nfix; i++)
-    fix_dof += (int)modify->fix[i]->dof(igroup);
+  for (const auto &ifix : modify->get_fix_list()) fix_dof += (int)ifix->dof(igroup);
 
   // extra_dof = domain->dimension
   dof -= domain->dimension + fix_dof;
@@ -302,8 +303,7 @@ void FixLangevinEff::post_force_tally()
   int dof,fix_dof;
   dof = domain->dimension * particles;
   fix_dof = 0;
-  for (int i = 0; i < modify->nfix; i++)
-    fix_dof += (int)modify->fix[i]->dof(igroup);
+  for (const auto &ifix : modify->get_fix_list()) fix_dof += (int)ifix->dof(igroup);
 
   // extra_dof = domain->dimension
   dof -= domain->dimension + fix_dof;

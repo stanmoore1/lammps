@@ -15,7 +15,7 @@ Sandia which provides tools for doing setup, analysis, plotting, and
 visualization for LAMMPS simulations.
 
 .. _lws: https://www.lammps.org
-.. _pizza: https://lammps.github.io/pizza/
+.. _pizza: https://sjplimp.github.io/pizza/
 .. _python: https://www.python.org
 
 Additional tools included in the LAMMPS distribution are described on
@@ -50,6 +50,7 @@ Pre-processing tools
    * :ref:`eam database <eamdb>`
    * :ref:`eam generate <eamgn>`
    * :ref:`eff <eff>`
+   * :ref:`find-symmetry <findsym>`
    * :ref:`ipp <ipp>`
    * :ref:`micelle2d <micelle>`
    * :ref:`moltemplate <moltemplate>`
@@ -190,6 +191,7 @@ scripts are available:
    whitespace.py    # detects TAB characters and trailing whitespace
    homepage.py      # detects outdated LAMMPS homepage URLs (pointing to sandia.gov instead of lammps.org)
    errordocs.py     # detects deprecated error docs in header files
+   shellcalls.py    # detects calls to popen() and system() that have not been reviewed
    versiontags.py   # detects .. versionadded:: or .. versionchanged:: with pending version date
 
 The tools need to be given the main folder of the LAMMPS distribution
@@ -197,6 +199,9 @@ or individual file names as argument and will by default check them
 and report any non-compliance.  With the optional ``-f`` argument the
 corresponding script will try to change the non-compliant file(s) to
 match the conventions.
+
+The whitelist in ``shellcalls.py`` is sensitive to whitspace changes and
+thus it needs to be updated if the source code is changed.
 
 For convenience this scripts can also be invoked by the make file in
 the ``src`` folder with, `make check-whitespace` or `make fix-whitespace`
@@ -355,6 +360,43 @@ simulations using the FEP package.
 The scripts were contributed by Agilio Padua (ENS de Lyon), agilio.padua at ens-lyon.fr.
 
 See README file in the tools/fep directory.
+
+----------
+
+.. _findsym:
+
+find-symmetry tool
+------------------
+
+.. versionadded:: 13Nov2026
+
+The tools/symmetry directory contains the *find-symmetry* program,
+which writes symmetry files for the :doc:`fix symmetry <fix_symmetry>`
+command.  It uses the `spglib library <https://spglib.readthedocs.io/>`_
+and is compiled with CMake when ``-D BUILD_TOOLS=on`` is used, unless
+``-D USE_SPGLIB=off`` is also given.
+
+It has two modes.  Given a LAMMPS data file, e.g. written by the
+:doc:`write_data <write_data>` command, it determines the space group of
+the atoms in the simulation box and writes its operators.  When the box
+consists of several unit cells, the operators of one unit cell are
+written with a "supercell" entry, which keeps the file short.  It also
+reports by how much the positions deviate from exact symmetry, if that
+requires a larger *tol* setting for the fix.
+
+.. code-block:: bash
+
+   find-symmetry -o crystal.json data.crystal
+
+With the ``-g`` flag and a space group number, it writes the operators
+of that space group in its standard setting, e.g. for a box of 2 x 2 x 1
+conventional unit cells of a monoclinic crystal in space group P2_1/c:
+
+.. code-block:: bash
+
+   find-symmetry -g 14 -s 2 2 1 -o p21c.json
+
+Run ``find-symmetry -h`` for a list of all options.
 
 ----------
 
@@ -534,10 +576,10 @@ LAMMPS-GUI is a graphical text editor customized for editing LAMMPS
 input files that is linked to the :ref:`LAMMPS C-library
 <lammps_c_api>`.  It used to be included with LAMMPS in the
 ``tools/lammps-gui`` folder, but it is now hosted in its own git
-repository at https://github.com/akohlmey/lammps-gui/ and the online
+repository at https://github.com/lammps/lammps-gui/ and the online
 documentation is at https://lammps-gui.lammps.org/
 
-It is still possible to compile :ref:`LAMMPS-GUI together with LAMMPS <tools>`.
+It is still possible to compile :ref:`LAMMPS-GUI together with LAMMPS <build_tools>`.
 
 ----------
 
@@ -776,10 +818,10 @@ dependencies and redirects the download to the local cache.
    # export LAMMPS_CACHING_DIR=path/to/folder
    source tools/offline/use_caches.sh
 
-   mkdir build
-   cd build
-   cmake -D LAMMPS_DOWNLOADS_URL=${HTTP_CACHE_URL} -C "${LAMMPS_HTTP_CACHE_CONFIG}" -C ../cmake/presets/most.cmake -D DOWNLOAD_POTENTIALS=off ../cmake
-   make -j 8
+   cmake -S cmake -B build -D LAMMPS_DOWNLOADS_URL=${HTTP_CACHE_URL} \
+         -C "${LAMMPS_HTTP_CACHE_CONFIG}" -C cmake/presets/most.cmake \
+         -D DOWNLOAD_POTENTIALS=off
+   cmake --build build
 
    deactivate_caches
 
@@ -879,6 +921,24 @@ configuration file in YAML format.
 
 The tool also reports if and how the run fails, and if a reference log file
 is missing.  See the README file for more information.
+
+Most reference log files come from LAMMPS executables compiled without
+fused multiply-add (FMA) instructions.  With them, results differ in the
+last digits, the differences grow during a run, and many tests fail for
+that reason alone.  Compilers generate FMA instructions by default where
+the target CPU always supports them, e.g. GCC on ARM64 CPUs and on Linux
+distributions that target the x86-64-v3 level like Red Hat Enterprise
+Linux 10.  For regression tests, compile LAMMPS with the
+``-ffp-contract=off`` flag (GCC and Clang).
+
+The LAMMPS CI server at https://ci.lammps.org runs the regression tests
+after every merge into the *develop* branch, in four configurations:
+serial, with MPI, with MPI and the OPENMP package, and with MPI and the
+KOKKOS package using OpenMP.
+For a pull request they run only when a LAMMPS developer adds the label
+``regression_tests``, which for now is meant for pull requests that
+update reference log files or change the regression tester.  The results
+are then compared with those of the *develop* branch.
 
 This tool was written by Trung Nguyen at U of Chicago (ndactrung at gmail.com).
 

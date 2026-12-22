@@ -830,6 +830,10 @@ void MSM::allocate_levels()
 
 void MSM::deallocate_levels()
 {
+  // the per-atom virial grids are allocated per level, too, so they must be freed first
+
+  if (peratom_allocate_flag) deallocate_peratom();
+
   if (world_levels) {
     for (int n=0; n < levels; ++n) {
       memory->destroy3d_offset(qgrid[n],nzlo_out[n],nylo_out[n],nxlo_out[n]);
@@ -1182,12 +1186,12 @@ void MSM::set_grid_local()
     // assignment of ghost cells is done below
     // Grid3d is called later in allocate() with owned+ghost bounds
 
-    gcall = new Grid3d(lmp,world,nx_msm[n],ny_msm[n],nz_msm[n]);
-    gcall->setup_grid(nxlo_in[n],nxhi_in[n],nylo_in[n],
-                      nyhi_in[n],nzlo_in[n],nzhi_in[n],
-                      nxlo_out[n],nxhi_out[n],nylo_out[n],
-                      nyhi_out[n],nzlo_out[n],nzhi_out[n]);
-    delete gcall;
+    auto *gpartition = new Grid3d(lmp,world,nx_msm[n],ny_msm[n],nz_msm[n]);
+    gpartition->setup_grid(nxlo_in[n],nxhi_in[n],nylo_in[n],
+                           nyhi_in[n],nzlo_in[n],nzhi_in[n],
+                           nxlo_out[n],nxhi_out[n],nylo_out[n],
+                           nyhi_out[n],nzlo_out[n],nzhi_out[n]);
+    delete gpartition;
 
     // nlower/nupper = stencil size for mapping particles to grid
 

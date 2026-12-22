@@ -36,6 +36,7 @@
 #include "neighbor.h"
 #include "pair.h"
 #include "text_file_reader.h"
+#include "update.h"
 #include "variable.h"
 
 #include <algorithm>
@@ -256,7 +257,7 @@ FixElectrodeConp::FixElectrodeConp(LAMMPS *lmp, int narg, char **arg) :
   std::string union_group = "conp_group";
   std::string group_cmd = union_group + " union";
   for (int g : groups) {
-    group_cmd += " ";
+    group_cmd += ' ';
     group_cmd += group->names[g];
   }
   group->assign(group_cmd);
@@ -320,7 +321,7 @@ FixElectrodeConp::FixElectrodeConp(LAMMPS *lmp, int narg, char **arg) :
     memory->create(potential_iele, ngroup, "FixElectrode:potential_iele");
   }
 
-  atom->add_callback(Atom::GROW);    // atomvec track local electrode atoms
+  atom->add_callback(this, Atom::GROW);    // atomvec track local electrode atoms
   comm_reverse = 1;
   comm_forward = 1;
 
@@ -405,6 +406,11 @@ int FixElectrodeConp::groupnum_from_name(char *groupname)
 
 void FixElectrodeConp::init()
 {
+  // the electrode charges are updated from pre_force() and pre_reverse(), for which
+  // run style respa provides no hooks -> the charges would silently never be updated
+  if (utils::strmatch(update->integrate_style, "^respa"))
+    error->all(FLERR, Error::NOLASTLINE, "Fix {} is not compatible with run_style respa", style);
+
   pair = nullptr;    // not sure if needed -- remove if unnecessary
   pair = (Pair *) force->pair_match("coul", 0);
   if (pair == nullptr) {    // couldn't find a pair with name coul -- maybe hybrid
@@ -1329,7 +1335,7 @@ FixElectrodeConp::~FixElectrodeConp()
     }
   }
 
-  if (modify->get_fix_by_id(id)) atom->delete_callback(id, Atom::GROW);
+  if (modify->get_fix_by_id(id)) atom->delete_callback(this, Atom::GROW);
 
   delete[] recvcounts;
   delete[] displs;
