@@ -189,10 +189,10 @@ void ThirdOrderKokkos::update_force()
     (execute_on_host && !std::is_same_v<LMPHostType,LMPDeviceType>)
       ? (F_MASK | ENERGY_MASK | VIRIAL_MASK) : 0);
 
-  // the per-atom data the host styles read is copied to the host further
-  // down by sync_pinned(), an asynchronous copy on a separate stream that
-  // does not wait for kernels launched earlier, e.g. the forward
-  // communication of the ghost atoms.  Wait for them here, before the pair
+  // sync_pinned() further down copies the per-atom data the host styles
+  // read.  The host waits for that copy, but it runs on a separate Kokkos
+  // stream and can start before kernels launched earlier have finished,
+  // e.g. those of pre_force fixes.  Wait for them here, before the pair
   // style is launched, so the pair kernel can still overlap with the host
   // styles
 
