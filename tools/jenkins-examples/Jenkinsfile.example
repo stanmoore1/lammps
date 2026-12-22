@@ -1,0 +1,42 @@
+// Sample pipeline for the curated examples.  Adapt the agent label, the cmake
+// options, and LAUNCH / KOKKOS_ARGS to the machine.  See README.md.
+pipeline {
+  agent { label 'gpu' }
+  parameters {
+    choice(name: 'TIER', choices: ['quick', 'full'], description: 'quick for pull requests, full for nightly runs')
+  }
+  environment {
+    LAUNCH      = 'mpirun -np {np}'
+    KOKKOS_ARGS = 'on g 1'
+    RUN         = 'tools/jenkins-examples/run_examples.py --lmp build/lmp'
+  }
+  options { timeout(time: 4, unit: 'HOURS') }
+  stages {
+    stage('build') {
+      steps {
+        sh '''cmake -S cmake -B build -C cmake/presets/most.cmake -C cmake/presets/kokkos-cuda.cmake \
+                    -D PKG_KOKKOS=on -D DOWNLOAD_POTENTIALS=on
+              cmake --build build -j 16'''
+      }
+    }
+    // a failure in one profile must not hide the results of the others
+    stage('plain styles') {
+      steps { catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+        sh '$RUN --profile cpu --tier $TIER --mpirun "$LAUNCH" --output results' } }
+    }
+    stage('KOKKOS, full neighbor list') {
+      steps { catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+        sh '$RUN --profile kk --tier $TIER --mpirun "$LAUNCH" --kokkos "$KOKKOS_ARGS" --output results' } }
+    }
+    stage('KOKKOS, half neighbor list') {
+      steps { catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+        sh '$RUN --profile kk-half --tier $TIER --mpirun "$LAUNCH" --kokkos "$KOKKOS_ARGS" --output results' } }
+    }
+  }
+  post {
+    always {
+      junit 'results/junit-*.xml'
+      archiveArtifacts artifacts: 'results/**', allowEmptyArchive: true
+    }
+  }
+}
