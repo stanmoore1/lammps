@@ -1,5 +1,8 @@
 # KOKKOS split-memory sync debugging harness
 
+New here?  Start with [HANDOFF.md](HANDOFF.md): state of the work, branches, and
+how to run every test.
+
 Drives the example suite under the KOKKOS sync-debugging build options and
 triages what the detectors report.  Kept here rather than in a scratch
 directory because a scratch directory does not survive a container restart or a
