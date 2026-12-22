@@ -298,7 +298,7 @@ def row_error(a, b, scale, skip=()):
     return worst, where
 
 
-def compare(ref, rows, nrows, rtol):
+def compare(ref, rows, nrows, rtol, skip=()):
     """Compare the first nrows rows; returns an error message or ''."""
 
     if len(rows) < nrows:
@@ -307,7 +307,7 @@ def compare(ref, rows, nrows, rtol):
     for i in range(nrows):
         old = dict(zip(ref["columns"], ref["data"][i]))
         old = {k: float(v) for k, v in old.items() if v is not None}
-        err, where = row_error(old, rows[i], scale)
+        err, where = row_error(old, rows[i], scale, skip)
         if err > rtol:
             return ("step %d, %s: expected %.10g, got %.10g (scaled difference %.2g, limit %.2g)"
                     % (old["Step"], where, old[where], rows[i].get(where, float("nan")), err, rtol))
@@ -434,7 +434,8 @@ def main():
             nrows = test["rows"][opts.profile]
             if opts.max_rows:
                 nrows = min(nrows, opts.max_rows)
-            res["message"] = compare(test, read_thermo(res["log"]), nrows, opts.rtol)
+            res["message"] = compare(test, read_thermo(res["log"]), nrows, opts.rtol,
+                                     test["ignore"].get(opts.profile, ()))
             if res["message"]:
                 verdict = "FAILED"
         res.update(verdict=verdict, input=test["input"])

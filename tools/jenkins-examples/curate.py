@@ -28,6 +28,10 @@ AGREE = 2.0e-7         # variants agree when no scaled difference is larger
 MAX_SECONDS = 30.0     # slowest input to accept, with the plain styles
 MAX_ROWS = 25          # rows of thermo output to store per input
 
+# columns that always have to agree
+CORE = {"Temp", "PotEng", "E_pair", "TotEng", "KinEng", "Press", "E_mol", "E_vdwl", "E_coul",
+        "E_long", "Volume", "Pxx", "Pyy", "Pzz", "Atoms"}
+
 MULTI = re.compile(r"^\s*(temper|temper/npt|temper/grem|neb|neb/spin|prd|tad|"
                    r"fix\s+\S+\s+\S+\s+(pimd|ipi|alchemy|gemc)\S*)\b"
                    r"|^\s*variable\s+\S+\s+(world|universe|uloop)\s", re.M)
@@ -166,6 +170,27 @@ def horizon(ref, other, scale, skip):
     return n, "" if len(ref) == len(other) else "the runs have different lengths"
 
 
+def odd_columns(ref, runs, scale, skip):
+    """Columns that differ in the first row although energy and pressure agree.
+
+    KOKKOS reports some counters, such as solver iterations, differently.  They
+    are ignored for that profile only, and listed in excluded.tsv for review.
+    """
+
+    if not runs or not all(runs):
+        return {}
+    bad = {}
+    for k in ref[0]:
+        err = max(rx.row_error({k: ref[0][k]}, {k: r[0].get(k, float("nan"))}, scale, skip)[0]
+                  for r in runs)
+        if err > AGREE:
+            bad[k] = err
+    core = [k for k in ref[0] if k in CORE]
+    if not core or any(k in bad for k in core):
+        return {}
+    return bad
+
+
 def judge(rec):
     """Return (test or None, reason, {profile: reason})."""
 
@@ -187,7 +212,7 @@ def judge(rec):
     # timings or random data and is ignored
     skip = {k for k in ref[0] if k != "Step" and rep and
             rx.row_error({k: ref[0][k]}, {k: rep[0].get(k, float("nan"))}, scale)[0] > AGREE}
-    rows, why = {}, {}
+    rows, why, ignore = {}, {}, {}
     ncpu, reason = horizon(ref, rep, scale, skip)
     if ncpu == 0:
         return None, "does not reproduce itself: " + reason, {}
@@ -197,23 +222,29 @@ def judge(rec):
         if res["status"] != "ok":
             why[profile] = "%s: %s" % (res["status"], res["message"])
             continue
-        n, reason = horizon(ref, res["rows"], scale, skip)
         t2 = runs.get(profile + ".t2")
+        odd = odd_columns(ref, [r["rows"] for r in (res, t2) if r], scale, skip)
+        n, reason = horizon(ref, res["rows"], scale, skip | set(odd))
         if t2 and t2["status"] != "ok":
             why[profile] = "with 2 threads: %s: %s" % (t2["status"], t2["message"])
             continue
         if t2:
-            m, r2 = horizon(ref, t2["rows"], scale, skip)
+            m, r2 = horizon(ref, t2["rows"], scale, skip | set(odd))
             if m < n:
                 n, reason = m, "with 2 threads: " + r2
         if n == 0:
             why[profile] = "differs: " + reason
         else:
             rows[profile] = min(n, ncpu)
+            if odd:
+                ignore[profile] = sorted(odd)
+                why[profile] = "selected, but ignores " + ", ".join(
+                    "%s (differs by %.1e)" % (k, odd[k]) for k in sorted(odd))
     rows = {k: min(v, MAX_ROWS) for k, v in rows.items()}
     keepers = max(rows.values())
     columns = [k for k in ref[0] if k not in skip]
-    test = dict(rec["test"], seconds=cpu["seconds"], tier="full", rows=rows, styles=rec["styles"],
+    test = dict(rec["test"], seconds=cpu["seconds"], tier="full", rows=rows, ignore=ignore,
+                styles=rec["styles"],
                 columns=columns, scale=[scale.get(k, 0.0) for k in columns],
                 data=[[r.get(k) for k in columns] for r in ref[:keepers]])
     return test, "", why
