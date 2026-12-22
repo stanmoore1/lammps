@@ -2038,7 +2038,7 @@ FixRxKokkos<DeviceType> *FixRxKokkos<DeviceType>::cast(Fix *ptr)
 
 namespace LAMMPS_NS {
 template class FixRxKokkos<LMPDeviceType>;
-#ifdef LMP_KOKKOS_GPU
+#if defined(LMP_KOKKOS_GPU) || defined(LMP_KOKKOS_SPLIT_HOST)
 template class FixRxKokkos<LMPHostType>;
 #endif
 }

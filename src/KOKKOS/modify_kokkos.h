@@ -76,11 +76,13 @@ class ModifyKokkos : public Modify {
   // invoke func(obj) on a fix or compute with the per-atom data synchronized
   // to its execution space before and marked as modified afterwards
 
-  template <typename T, typename Func> void sync_call(T *, Func &&);
+  template <typename T, typename Func>
+  void sync_call(T *, Func &&, const char *hook = __builtin_FUNCTION());
 
   // same as Modify::for_each_fix() but with the data synchronization
 
-  template <typename Func> void for_each_fix_kk(int, Func &&);
+  template <typename Func>
+  void for_each_fix_kk(int, Func &&, const char *hook = __builtin_FUNCTION());
 };
 
 }    // namespace LAMMPS_NS

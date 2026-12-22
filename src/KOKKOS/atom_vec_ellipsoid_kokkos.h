@@ -43,7 +43,7 @@ struct AtomVecEllipsoidKokkosBonusArray<LMPDeviceType> {
   typedef tdual_bonus_1d::t_dev t_bonus_1d;
   typedef tdual_bonus_1d::t_dev_const_randomread t_bonus_1d_randomread;
 };
-#ifdef LMP_KOKKOS_GPU
+#if defined(LMP_KOKKOS_GPU) || defined(LMP_KOKKOS_SPLIT_HOST)
 template <>
 struct AtomVecEllipsoidKokkosBonusArray<LMPHostType> {
   typedef Kokkos::
@@ -65,7 +65,6 @@ class AtomVecEllipsoidKokkos : public AtomVecKokkos, public AtomVecEllipsoid {
   ~AtomVecEllipsoidKokkos() override;
   void process_args(int, char **) override;
   void init() override;
-
   void grow(int) override;
   void grow_pointers() override;
   void sort_kokkos(Kokkos::BinSort<KeyViewType, BinOp> &Sorter) override;

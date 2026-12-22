@@ -83,7 +83,7 @@ void PairZeroKokkos<DeviceType>::init_style()
 
 namespace LAMMPS_NS {
 template class PairZeroKokkos<LMPDeviceType>;
-#ifdef LMP_KOKKOS_GPU
+#if defined(LMP_KOKKOS_GPU) || defined(LMP_KOKKOS_SPLIT_HOST)
 template class PairZeroKokkos<LMPHostType>;
 #endif
 }

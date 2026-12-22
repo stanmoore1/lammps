@@ -369,6 +369,11 @@ Commands that support only regular ellipsoids, e.g. the pair styles
 :doc:`ylz <pair_ylz>`, stop with an error message when used with
 superellipsoids.
 
+.. versionchanged:: TBD
+
+The *superellipsoid* flag is not yet supported by the KOKKOS package;
+using it with the *ellipsoid/kk* style produces an error.
+
 For the *line* style, particles can be are idealized line segments
 which store a per-particle mass and length and orientation (i.e. the
 end points of the line segment).  Each particle stores a flag in the

@@ -583,7 +583,7 @@ int PairLJSFDipoleSFKokkos<DeviceType>::sbmask(const int& j) const {
 
 namespace LAMMPS_NS {
 template class PairLJSFDipoleSFKokkos<LMPDeviceType>;
-#ifdef LMP_KOKKOS_GPU
+#if defined(LMP_KOKKOS_GPU) || defined(LMP_KOKKOS_SPLIT_HOST)
 template class PairLJSFDipoleSFKokkos<LMPHostType>;
 #endif
 }

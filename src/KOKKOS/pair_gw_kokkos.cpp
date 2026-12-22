@@ -21,7 +21,7 @@
 
 namespace LAMMPS_NS {
 template class PairGWKokkos<LMPDeviceType>;
-#ifdef LMP_KOKKOS_GPU
+#if defined(LMP_KOKKOS_GPU) || defined(LMP_KOKKOS_SPLIT_HOST)
 template class PairGWKokkos<LMPHostType>;
 #endif
 }

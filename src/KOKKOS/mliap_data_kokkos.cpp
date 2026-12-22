@@ -376,7 +376,7 @@ MLIAPDataKokkos<DeviceType> *MLIAPDataKokkos<DeviceType>::cast(MLIAPData *ptr)
 /* ---------------------------------------------------------------------- */
 
 template class MLIAPDataKokkos<LMPDeviceType>;
-#ifdef LMP_KOKKOS_GPU
+#if defined(LMP_KOKKOS_GPU) || defined(LMP_KOKKOS_SPLIT_HOST)
 template class MLIAPDataKokkos<LMPHostType>;
 #endif
 }// namespace

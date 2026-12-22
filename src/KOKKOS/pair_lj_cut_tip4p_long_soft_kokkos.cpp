@@ -222,7 +222,7 @@ void PairLJCutTIP4PLongSoftKokkos<DeviceType>::operator()(TagPairLJCutTIP4PLongS
 
 namespace LAMMPS_NS {
 template class PairLJCutTIP4PLongSoftKokkos<LMPDeviceType>;
-#ifdef LMP_KOKKOS_GPU
+#if defined(LMP_KOKKOS_GPU) || defined(LMP_KOKKOS_SPLIT_HOST)
 template class PairLJCutTIP4PLongSoftKokkos<LMPHostType>;
 #endif
 }

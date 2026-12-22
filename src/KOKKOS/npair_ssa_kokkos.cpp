@@ -753,7 +753,7 @@ NPairSSAKokkos<DeviceType> *NPairSSAKokkos<DeviceType>::cast(NPair *ptr)
 
 namespace LAMMPS_NS {
 template class NPairSSAKokkos<LMPDeviceType>;
-#ifdef LMP_KOKKOS_GPU
+#if defined(LMP_KOKKOS_GPU) || defined(LMP_KOKKOS_SPLIT_HOST)
 template class NPairSSAKokkos<LMPHostType>;
 #endif
 }

@@ -13,6 +13,8 @@
 ------------------------------------------------------------------------- */
 
 #include "verlet_kokkos.h"
+
+#include "datamask_audit_kokkos.h"
 #include "fix.h"
 #include "neighbor.h"
 #include "domain.h"
@@ -317,6 +319,8 @@ void VerletKokkos::setup_minimal(int flag)
    run for N steps
 ------------------------------------------------------------------------- */
 
+
+
 void VerletKokkos::run(int n)
 {
   bigint ntimestep;
@@ -335,6 +339,16 @@ void VerletKokkos::run(int n)
   atomKK->sync(Device,ALL_MASK);
 
   timer->init_timeout();
+  DatamaskAudit::enable(1);
+
+  // while the overlap path is active the host side of the force array is a
+  // second accumulator that this class fills and merges itself, so both detectors
+  // have to leave it alone or it traps on every host style that adds a force
+
+  const bool exempt_force = lmp->kokkos->allow_overlap &&
+      (atomKK->k_f.view_hostkk().data() != atomKK->k_f.view_device().data());
+  if (exempt_force) atomKK->k_f.protocol_exempt_begin();
+
   for (int i = 0; i < n; i++) {
     if (timer->check_timeout(i)) {
       update->nsteps = i;
@@ -603,6 +617,12 @@ void VerletKokkos::run(int n)
       lmp->kokkos->auto_sync = prev_auto_sync;
     }
   }
+
+  if (exempt_force) atomKK->k_f.protocol_exempt_end();
+
+  DatamaskAudit::enable(0);
+  DatamaskAudit::report(lmp);
+  kk_copystats_report();
 
   atomKK->sync(Host,ALL_MASK);
   lmp->kokkos->auto_sync = 1;

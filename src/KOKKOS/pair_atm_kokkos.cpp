@@ -489,7 +489,7 @@ void PairATMKokkos<DeviceType>::ev_tally3(EV_FLOAT &ev, const int &i, const int 
 
 namespace LAMMPS_NS {
 template class PairATMKokkos<LMPDeviceType>;
-#ifdef LMP_KOKKOS_GPU
+#if defined(LMP_KOKKOS_GPU) || defined(LMP_KOKKOS_SPLIT_HOST)
 template class PairATMKokkos<LMPHostType>;
 #endif
 }

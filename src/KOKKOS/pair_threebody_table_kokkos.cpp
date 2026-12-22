@@ -606,7 +606,7 @@ void PairThreebodyTableKokkos<DeviceType>::ev_tally3(EV_FLOAT &ev, const int &i,
 
 namespace LAMMPS_NS {
 template class PairThreebodyTableKokkos<LMPDeviceType>;
-#ifdef LMP_KOKKOS_GPU
+#if defined(LMP_KOKKOS_GPU) || defined(LMP_KOKKOS_SPLIT_HOST)
 template class PairThreebodyTableKokkos<LMPHostType>;
 #endif
 }

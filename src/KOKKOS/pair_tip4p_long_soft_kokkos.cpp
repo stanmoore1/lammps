@@ -175,7 +175,7 @@ void PairTIP4PLongSoftKokkos<DeviceType>::operator()(TagPairTIP4PLongSoftCompute
 
 namespace LAMMPS_NS {
 template class PairTIP4PLongSoftKokkos<LMPDeviceType>;
-#ifdef LMP_KOKKOS_GPU
+#if defined(LMP_KOKKOS_GPU) || defined(LMP_KOKKOS_SPLIT_HOST)
 template class PairTIP4PLongSoftKokkos<LMPHostType>;
 #endif
 }

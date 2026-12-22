@@ -174,6 +174,7 @@ automatically: read them before starting the corresponding kind of work.
 | new/changed styles: MPI, restart, buffers | `.github/dev-docs/style-implementation-notes.md` |
 | refactor validation, CI jobs and platform failures, benchmarks, debugging | `.github/dev-docs/testing-and-verification.md` |
 | backporting fixes to the `maintenance` branch | `.github/dev-docs/maintenance-backports.md` |
+| a KOKKOS host/device sync bug in an input | `.github/dev-docs/kokkos-sync-debugging.md` |
 
 ## Trust These Instructions
 

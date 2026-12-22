@@ -763,7 +763,7 @@ void PairSWAngleTableKokkos<DeviceType>::ev_tally3(EV_FLOAT &ev, const int &i, c
 
 namespace LAMMPS_NS {
 template class PairSWAngleTableKokkos<LMPDeviceType>;
-#ifdef LMP_KOKKOS_GPU
+#if defined(LMP_KOKKOS_GPU) || defined(LMP_KOKKOS_SPLIT_HOST)
 template class PairSWAngleTableKokkos<LMPHostType>;
 #endif
 }

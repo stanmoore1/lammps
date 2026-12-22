@@ -133,7 +133,31 @@ KokkosLMP::KokkosLMP(LAMMPS *lmp, int narg, char **arg) : Pointers(lmp)
   memoryKK = (MemoryKokkos*) memory;
 
   auto_sync = 1;
+
+#ifdef LMP_KOKKOS_DEBUG_SYNC
+  // Automatic syncing copies every array through the plain LAMMPS pointers
+  // around each coherence call, which keeps a run alive even where the styles
+  // themselves declare nothing, and so hides exactly the faults this build
+  // exists to find.  LMP_KOKKOS_NO_AUTOSYNC turns it off, leaving the styles
+  // to sync for themselves; a run that only survives with it on is relying on
+  // it.  Inert in an ordinary build.
+  if (std::getenv("LMP_KOKKOS_NO_AUTOSYNC")) auto_sync = 0;
+#endif
+
+  // overlapping host and device work is a GPU feature.  VerletKokkos enables it
+  // by comparing the two force buffers, which differ in a sync debugging build
+  // without a GPU, so turn it off explicitly rather than let a pointer
+  // comparison switch on a path that has nothing to overlap with.  With
+  // LMP_KOKKOS_SPLIT_HOST there is something: the host executing styles are
+  // their own classes in their own space, and the overlap path -- the fence,
+  // the pinned sync, the zeroing of the host force buffer and the merge back
+  // -- is the very thing a mixed /kk/host run leans on, so leave it on.
+
+#if defined(LMP_KOKKOS_DEBUG_SYNC) && !defined(LMP_KOKKOS_GPU) && !defined(LMP_KOKKOS_SPLIT_HOST)
+  allow_overlap = 0;
+#else
   allow_overlap = 1;
+#endif
 
   int me = 0;
   MPI_Comm_rank(world,&me);
@@ -909,7 +933,19 @@ bigint KokkosLMP::neigh_count(int m)
     Kokkos::deep_copy(h_numneigh,nlistKK->d_numneigh);
   }
 
-  for (int i = 0; i < inum; i++) nneigh += h_numneigh[h_ilist[i]];
+  // a list whose arrays live on the other side of the pair leaves the mirrors
+  // here empty while inum still carries the count from the side that built it,
+  // so bound the walk by what the mirrors actually hold rather than walk off
+  // the end of them for the sake of an end-of-run statistic
+
+  const int nilist = (int) h_ilist.extent(0);
+  const int nnumneigh = (int) h_numneigh.extent(0);
+  if (inum > nilist) inum = nilist;
+
+  for (int i = 0; i < inum; i++) {
+    const int j = h_ilist[i];
+    if ((j >= 0) && (j < nnumneigh)) nneigh += h_numneigh[j];
+  }
 
   return nneigh;
 }
@@ -962,7 +998,14 @@ void KokkosLMP::warn_nonkokkos_compute(LAMMPS *lmp, const std::string &parentsty
 
 void KokkosLMP::respa_check()
 {
-#ifdef LMP_KOKKOS_GPU
+// A sync-debugging build has the same participants: it routes host-backend
+// styles to the Device space on purpose, to keep the device coherence edge
+// live, so respa there runs exactly the configuration this refuses on a GPU.
+// Without this the check is inert in the one build that can see what goes
+// wrong, and examples/PACKAGES/relres/in.22DMH.respa comes out different from
+// run to run instead of being turned away.
+
+#if defined(LMP_KOKKOS_GPU) || defined(LMP_KOKKOS_DEBUG_SYNC)
   auto refuse = [&](const std::string &what) {
     error->all(FLERR, "Run style respa is not supported by the KOKKOS package with {} running "
                "on the device; use the /kk/host suffix and package kokkos comm host, "

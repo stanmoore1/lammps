@@ -806,7 +806,7 @@ PairDPDfdtEnergyKokkos<DeviceType> *PairDPDfdtEnergyKokkos<DeviceType>::cast(Pai
 
 namespace LAMMPS_NS {
 template class PairDPDfdtEnergyKokkos<LMPDeviceType>;
-#ifdef LMP_KOKKOS_GPU
+#if defined(LMP_KOKKOS_GPU) || defined(LMP_KOKKOS_SPLIT_HOST)
 template class PairDPDfdtEnergyKokkos<LMPHostType>;
 #endif
 }

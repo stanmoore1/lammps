@@ -15,6 +15,7 @@
 
 #include "atom_kokkos.h"
 #include "compute.h"
+#include "datamask_audit_kokkos.h"
 #include "fix.h"
 #include "kokkos.h"
 #include "label_map.h"
@@ -38,20 +39,23 @@ ModifyKokkos::ModifyKokkos(LAMMPS *lmp) : Modify(lmp)
    of obj, and with automatic synchronization on for non-KOKKOS styles
 ------------------------------------------------------------------------- */
 
-template <typename T, typename Func> void ModifyKokkos::sync_call(T *obj, Func &&func)
+template <typename T, typename Func>
+void ModifyKokkos::sync_call(T *obj, Func &&func, const char *hook)
 {
   atomKK->sync(obj->execution_space, obj->datamask_read);
   int prev_auto_sync = lmp->kokkos->auto_sync;
   if (!obj->kokkosable) lmp->kokkos->auto_sync = 1;
+  DatamaskAudit audit(lmp, hook, obj->style, obj->datamask_modify);
   func(obj);
   lmp->kokkos->auto_sync = prev_auto_sync;
   atomKK->modified(obj->execution_space, obj->datamask_modify);
 }
 
-template <typename Func> void ModifyKokkos::for_each_fix_kk(int bit, Func &&func)
+template <typename Func>
+void ModifyKokkos::for_each_fix_kk(int bit, Func &&func, const char *hook)
 {
   for (std::size_t i = 0; i < fixes.size(); ++i)
-    if (callmask[i] & bit) sync_call(fixes[i], func);
+    if (callmask[i] & bit) sync_call(fixes[i], func, hook);
 }
 
 /* ----------------------------------------------------------------------

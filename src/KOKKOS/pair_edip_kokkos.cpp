@@ -720,7 +720,7 @@ void PairEDIPKokkos<DeviceType>::ev_tally3(EV_FLOAT &ev, const int &i, const int
 
 namespace LAMMPS_NS {
 template class PairEDIPKokkos<LMPDeviceType>;
-#ifdef LMP_KOKKOS_GPU
+#if defined(LMP_KOKKOS_GPU) || defined(LMP_KOKKOS_SPLIT_HOST)
 template class PairEDIPKokkos<LMPHostType>;
 #endif
 }

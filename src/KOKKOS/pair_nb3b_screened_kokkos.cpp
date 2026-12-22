@@ -30,7 +30,7 @@ PairNb3bScreenedKokkos<DeviceType>::PairNb3bScreenedKokkos(LAMMPS *lmp) :
 
 namespace LAMMPS_NS {
 template class PairNb3bScreenedKokkos<LMPDeviceType>;
-#ifdef LMP_KOKKOS_GPU
+#if defined(LMP_KOKKOS_GPU) || defined(LMP_KOKKOS_SPLIT_HOST)
 template class PairNb3bScreenedKokkos<LMPHostType>;
 #endif
 }

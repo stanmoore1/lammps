@@ -547,7 +547,7 @@ void PairNb3bHarmonicKokkos<DeviceType>::ev_tally3(EV_FLOAT &ev, const int &i, c
 
 namespace LAMMPS_NS {
 template class PairNb3bHarmonicKokkos<LMPDeviceType>;
-#ifdef LMP_KOKKOS_GPU
+#if defined(LMP_KOKKOS_GPU) || defined(LMP_KOKKOS_SPLIT_HOST)
 template class PairNb3bHarmonicKokkos<LMPHostType>;
 #endif
 }
