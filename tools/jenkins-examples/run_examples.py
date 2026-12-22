@@ -170,7 +170,11 @@ def run_input(space, test, profile, opts, outdir):
         cmd += ["-k"] + shlex.split(opts.kokkos) + ["-sf", "kk", "-pk", "kokkos"]
         cmd += shlex.split(PROFILES[profile])
     if test["cap"]:
+        # a variable from the command line replaces an index style variable, but
+        # stops an input that defines the same name with another style
         for name in RUN_VARS:
+            if not re.search(r"^\s*variable\s+%s\s+index\s" % name, text, re.M):
+                continue
             cmd += ["-var", name, str(test["cap"])]
     cmd += ["-log", "log.jenkins.tmp"]
 
