@@ -53,6 +53,7 @@ namespace {
   };
 }
 
+namespace {
 template<class DeviceType>
 struct CommBrickDirectKokkos_BuildLists {
   typedef DeviceType device_type;
@@ -125,6 +126,7 @@ struct CommBrickDirectKokkos_BuildLists {
     }
   }
 };
+}    // namespace
 
 /* ---------------------------------------------------------------------- */
 
@@ -275,7 +277,7 @@ void CommBrickDirectKokkos::forward_comm(int dummy)
   // forward_comm_legacy (the default without GPUs) selects the classic host
   //   pack/unpack, which is faster than the device kernels on a CPU
 
-  if (comm_x_only && !atomKK->k_x.NEED_TRANSFORM && !lmp->kokkos->forward_comm_legacy) {
+  if (comm_x_only && !decltype(atomKK->k_x)::NEED_TRANSFORM && !lmp->kokkos->forward_comm_legacy) {
     if (lmp->kokkos->forward_comm_on_host) forward_comm_device<LMPHostType>();
     else forward_comm_device<LMPDeviceType>();
     return;
@@ -357,8 +359,8 @@ void CommBrickDirectKokkos::forward_comm_device()
     }
   }
 
-  if (npost) MPI_Waitall(npost,requests,MPI_STATUS_IGNORE);
-  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+  if (npost) MPI_Waitall(npost,requests,MPI_STATUSES_IGNORE);
+  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
 
   // MPI wrote the received coords straight into x on this side
 
@@ -434,7 +436,7 @@ void CommBrickDirectKokkos::reverse_comm_device()
 
   int nsendpost = 0;
 
-  if (comm_f_only && !atomKK->k_f.NEED_TRANSFORM) {
+  if (comm_f_only && !decltype(atomKK->k_f)::NEED_TRANSFORM) {
 
     atomKK->sync(ExecutionSpaceFromDevice<DeviceType>::space,F_MASK);
     DeviceType().fence();
@@ -495,7 +497,7 @@ void CommBrickDirectKokkos::reverse_comm_device()
     atomKK->avecKK->unpack_reverse_kokkos(sendnum_direct[iswap],k_list,k_sub);
   }
 
-  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
 
   DeviceType().fence();
 }
@@ -750,7 +752,7 @@ void CommBrickDirectKokkos::borders_comm_device()
                                            firstrecv_direct[iswap],k_sub,exec);
   }
 
-  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
 
   DeviceType().fence();
 }
@@ -765,7 +767,7 @@ void CommBrickDirectKokkos::borders()
   // extra border data, multi mode and a border group are not implemented there
 
   if (!lmp->kokkos->exchange_comm_legacy) {
-    if (atom->nextra_border || mode != Comm::SINGLE || bordergroup) {
+    if (!atom->extra_border.empty() || mode != Comm::SINGLE || bordergroup) {
       if (me == 0)
         error->warning(FLERR,"Required border comm not yet implemented in Kokkos "
                        "communication, switching to legacy exchange/border communication");
@@ -852,8 +854,11 @@ void CommBrickDirectKokkos::borders()
 
 void CommBrickDirectKokkos::forward_comm(Pair *pair, int size)
 {
+  // a pair style that runs on the device but does not implement the KOKKOS
+  // packing (e.g. pair hybrid/scaled) has to take the host path as well
+
   if (pair->execution_space == Host || pair->execution_space == HostKK ||
-      lmp->kokkos->forward_pair_comm_legacy) {
+      lmp->kokkos->forward_pair_comm_legacy || !dynamic_cast<KokkosBase *>(pair)) {
     k_sendatoms_list.sync_host();
     CommBrickDirect::forward_comm(pair,size);
   } else forward_comm_device<LMPDeviceType>(pair,size);
@@ -1024,7 +1029,7 @@ void CommBrickDirectKokkos::forward_comm_object(KokkosBase *obj, int nsize)
     obj->unpack_forward_comm_kokkos(recvnum_direct[iswap],firstrecv_direct[iswap],k_sub);
   }
 
-  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
 
   // the buffers are reused by the next call, so the unpacks must be done
 
@@ -1111,7 +1116,7 @@ void CommBrickDirectKokkos::reverse_comm_object(KokkosBase *obj, int nsize)
     obj->unpack_reverse_comm_kokkos(sendnum_direct[iswap],k_list,k_sub);
   }
 
-  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
 
   DeviceType().fence();
 }
@@ -1163,4 +1168,7 @@ template void CommBrickDirectKokkos::reverse_comm_device<LMPHostType>(Fix *, int
 #if defined(LMP_KOKKOS_GPU)
 template void CommBrickDirectKokkos::forward_comm_device<LMPDeviceType>(Fix *, int);
 template void CommBrickDirectKokkos::reverse_comm_device<LMPDeviceType>(Fix *, int);
+// used directly by PairMLIAPKokkos<LMPDeviceType>
+template void CommBrickDirectKokkos::forward_comm_device<LMPDeviceType>(Pair *, int);
+template void CommBrickDirectKokkos::reverse_comm_device<LMPDeviceType>(Pair *, int);
 #endif

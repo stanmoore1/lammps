@@ -45,6 +45,9 @@ Platform information functions
 .. doxygenfunction:: compress_info
    :project: progguide
 
+.. doxygenfunction:: is_superuser
+   :project: progguide
+
 
 File and path functions and global constants
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -83,6 +86,9 @@ to the path as a C++ string class instance.
 .. doxygenfunction:: file_is_writable
    :project: progguide
 
+.. doxygenfunction:: file_is_executable
+   :project: progguide
+
 .. doxygenfunction:: file_redirect
    :project: progguide
 
@@ -98,6 +104,9 @@ to the path as a C++ string class instance.
 .. doxygenfunction:: list_directory
    :project: progguide
 
+.. doxygenfunction:: glob
+   :project: progguide
+
 .. doxygenfunction:: chdir
    :project: progguide
 
@@ -108,6 +117,9 @@ to the path as a C++ string class instance.
    :project: progguide
 
 .. doxygenfunction:: unlink
+   :project: progguide
+
+.. doxygenfunction:: move
    :project: progguide
 
 Standard I/O function wrappers
@@ -129,6 +141,9 @@ Standard I/O function wrappers
    :project: progguide
 
 .. doxygenfunction:: pclose
+   :project: progguide
+
+.. doxygenfunction:: quote_filename
    :project: progguide
 
 Environment variable functions
@@ -171,4 +186,7 @@ Compressed file I/O functions
    :project: progguide
 
 .. doxygenfunction:: compressed_write
+   :project: progguide
+
+.. doxygenfunction:: compressed_open_error
    :project: progguide

@@ -46,8 +46,8 @@ enum { DEFAULT, TERSE, VERBOSE };
 /* ---------------------------------------------------------------------- */
 
 NEB::NEB(LAMMPS *lmp) :
-    Command(lmp), fp(nullptr), inpfile(nullptr), fneb(nullptr), all(nullptr), rdist(nullptr),
-    freplica(nullptr), fmaxatomInRepl(nullptr)
+    Command(lmp), roots(MPI_COMM_NULL), fp(nullptr), inpfile(nullptr), fneb(nullptr), all(nullptr),
+    rdist(nullptr), freplica(nullptr), fmaxatomInRepl(nullptr)
 {
   print_mode = DEFAULT;
 
@@ -602,7 +602,9 @@ void NEB::open(char *file)
   if (platform::has_compress_extension(file)) {
     compressed = 1;
     fp = platform::compressed_read(file);
-    if (!fp) error->one(FLERR, "Cannot open compressed file {}: {}", file, utils::getsyserror());
+    if (!fp)
+      error->one(FLERR, "Cannot open compressed file {}: {}", file,
+                 platform::compressed_open_error(file));
   } else
     fp = fopen(file, "r");
 
@@ -707,7 +709,7 @@ void NEB::print_status()
                           180 - acos(all[nreplica - 1][5]) * todeg, NAN, all[nreplica - 1][3],
                           freplica[nreplica - 1], fmaxatomInRepl[nreplica - 1]);
     }
-    mesg += "\n";
+    mesg += '\n';
 
     if (universe->uscreen) fputs(mesg.c_str(), universe->uscreen);
     if (universe->ulogfile) {

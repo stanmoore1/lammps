@@ -35,6 +35,7 @@
 #include "improper.h"
 #include "input.h"
 #include "json.h"
+#include "lmpfftsettings.h"
 #include "modify.h"
 #include "neighbor.h"
 #include "output.h"
@@ -300,10 +301,8 @@ void Info::command(int narg, char **arg)
     fputs(get_json_info().c_str(), out);
 
     fputs("\nActive compile time flags:\n\n",out);
-    if (has_gzip_support()) fputs("-DLAMMPS_GZIP\n",out);
     if (has_png_support()) fputs("-DLAMMPS_PNG\n",out);
     if (has_jpeg_support()) fputs("-DLAMMPS_JPEG\n",out);
-    if (has_ffmpeg_support()) fputs("-DLAMMPS_FFMPEG\n",out);
     if (has_curl_support()) fputs("-DLAMMPS_CURL\n",out);
     if (has_fft_single_support()) fputs("-DFFT_SINGLE\n",out);
 
@@ -312,7 +311,9 @@ void Info::command(int narg, char **arg)
 #elif defined(LAMMPS_SMALLBIG)
     fputs("-DLAMMPS_SMALLBIG\n",out);
 #endif
-    if (has_gzip_support()) utils::print(out,"\n{}\n",platform::compress_info());
+    utils::print(out,"\n{}",platform::compress_info());
+    auto ffmpeg = platform::find_exe_path("ffmpeg");
+    utils::print(out, "\nFFmpeg executable: {}\n", ffmpeg.empty() ? "not found" : ffmpeg);
 
     int ncword, ncline = 0;
     fputs("\nInstalled packages:\n\n",out);
@@ -799,17 +800,25 @@ bool Info::is_available(const char *category, const char *name)
 {
   if ((category == nullptr) || (name == nullptr)) return false;
 
+  // external programs are searched for at runtime, so use the result
+  // from MPI rank 0 to make certain that all MPI ranks agree
+  auto check_on_rank0 = [&](bool (*has_support)()) {
+    int flag = (comm->me == 0) ? has_support() : 0;
+    MPI_Bcast(&flag, 1, MPI_INT, 0, world);
+    return flag != 0;
+  };
+
   if (has_style(category, name)) {
     return true;
   } else if (strcmp(category,"feature") == 0) {
     if (strcmp(name,"gzip") == 0) {
-      return has_gzip_support();
+      return check_on_rank0(has_gzip_support);
     } else if (strcmp(name,"png") == 0) {
       return has_png_support();
     } else if (strcmp(name,"jpeg") == 0) {
       return has_jpeg_support();
     } else if (strcmp(name,"ffmpeg") == 0) {
-      return has_ffmpeg_support();
+      return check_on_rank0(has_ffmpeg_support);
     } else if (strcmp(name,"curl") == 0) {
       return has_curl_support();
     } else if (strcmp(name,"fft_single") == 0) {
@@ -964,7 +973,7 @@ void print_columns(FILE *fp, const CreatorRegistry<Creator> &styles)
   }
   std::sort(names.begin(), names.end());
   for (auto &name : names)
-    if (styles.has_plugin(name)) name += "*";
+    if (styles.has_plugin(name)) name += '*';
 
   // adapt to the terminal width for interactive screen output, but use a fixed
   // width for files/pipes so logfile output stays reproducible
@@ -975,11 +984,7 @@ void print_columns(FILE *fp, const CreatorRegistry<Creator> &styles)
 }
 
 bool Info::has_gzip_support() {
-#ifdef LAMMPS_GZIP
-  return true;
-#else
-  return false;
-#endif
+  return !platform::find_exe_path("gzip").empty();
 }
 
 bool Info::has_png_support() {
@@ -999,11 +1004,7 @@ bool Info::has_jpeg_support() {
 }
 
 bool Info::has_ffmpeg_support() {
-#ifdef LAMMPS_FFMPEG
-  return true;
-#else
-  return false;
-#endif
+  return !platform::find_exe_path("ffmpeg").empty();
 }
 
 bool Info::has_curl_support() {
@@ -1042,28 +1043,25 @@ bool Info::has_package(const std::string &package_name) {
 }
 
 #if defined(LMP_GPU)
-extern bool lmp_gpu_config(const std::string &, const std::string &);
-extern bool lmp_has_compatible_gpu_device();
-extern std::string lmp_gpu_device_info();
-extern void lmp_gpu_defer_device_clear(int);
+#include "lammps_gpu.h"
 
 // we will only report compatible GPUs, i.e. when a GPU device is
 // available *and* supports the required floating point precision
 bool Info::has_gpu_device()
 {
-  return lmp_has_compatible_gpu_device();
+  return LAMMPS_GPU::lmp_has_compatible_gpu_device();
 }
 
 std::string Info::get_gpu_device_info()
 {
-  return lmp_gpu_device_info();
+  return LAMMPS_GPU::lmp_gpu_device_info();
 }
 
 // defer (or restore) the GPU package device teardown. used only by the test
 // harness so the GPU package does not reset a device the KOKKOS package shares.
 void Info::gpu_defer_device_clear(int flag)
 {
-  lmp_gpu_defer_device_clear(flag);
+  LAMMPS_GPU::lmp_gpu_defer_device_clear(flag);
 }
 #else
 bool Info::has_gpu_device()
@@ -1114,6 +1112,13 @@ bool Info::has_accelerator_feature(const std::string &package,
       return setting == "mixed";
 #endif
     }
+    if (category == "rng") {
+#if defined(LMP_KOKKOS_DEBUG_RNG)
+      return setting == "host";
+#else
+      return setting == "device";
+#endif
+    }
     if (category == "layout") {
 #if defined(LMP_KOKKOS_LAYOUT_LEGACY)
       return setting == "legacy";
@@ -1146,7 +1151,7 @@ bool Info::has_accelerator_feature(const std::string &package,
 #endif
 #if defined(LMP_GPU)
   if (package == "GPU") {
-    return lmp_gpu_config(category,setting);
+    return LAMMPS_GPU::lmp_gpu_config(category,setting);
   }
 #endif
 #if defined(LMP_OPENMP)
@@ -1200,7 +1205,7 @@ std::string Info::get_accelerator_info(const std::string &package)
     if (has_accelerator_feature("GPU","precision","single")) mesg += " single";
     if (has_accelerator_feature("GPU","precision","mixed"))  mesg += " mixed";
     if (has_accelerator_feature("GPU","precision","double")) mesg += " double";
-    mesg += "\n";
+    mesg += '\n';
   }
   if ((package.empty() || (package == "KOKKOS")) && has_package("KOKKOS")) {
     mesg += "KOKKOS package API:";
@@ -1214,6 +1219,9 @@ std::string Info::get_accelerator_info(const std::string &package)
     if (has_accelerator_feature("KOKKOS","precision","single")) mesg += " single";
     if (has_accelerator_feature("KOKKOS","precision","mixed"))  mesg += " mixed";
     if (has_accelerator_feature("KOKKOS","precision","double")) mesg += " double";
+    mesg +=  "\nKOKKOS package random numbers:";
+    if (has_accelerator_feature("KOKKOS","rng","host"))   mesg += " host";
+    if (has_accelerator_feature("KOKKOS","rng","device")) mesg += " device";
     mesg +=  "\nKOKKOS package view layout:";
     if (has_accelerator_feature("KOKKOS","layout","legacy")) mesg += " legacy";
     if (has_accelerator_feature("KOKKOS","layout","default"))  mesg += " default";
@@ -1221,7 +1229,7 @@ std::string Info::get_accelerator_info(const std::string &package)
     mesg += fmt::format("\nKokkos library version: {}.{}.{}", KOKKOS_VERSION / 10000,
                        (KOKKOS_VERSION % 10000) / 100, KOKKOS_VERSION % 100);
 #endif
-    mesg += "\n";
+    mesg += '\n';
   }
   if ((package.empty() || (package == "OPENMP")) && has_package("OPENMP")) {
     mesg += "OPENMP package API:";
@@ -1234,7 +1242,7 @@ std::string Info::get_accelerator_info(const std::string &package)
 #if defined(_OPENMP)
     mesg += "\nOpenMP standard: " + platform::openmp_standard();
 #endif
-    mesg += "\n";
+    mesg += '\n';
   }
   if ((package.empty() || (package == "INTEL")) && has_package("INTEL")) {
     mesg += "INTEL package API:";
@@ -1248,7 +1256,7 @@ std::string Info::get_accelerator_info(const std::string &package)
 #else
     mesg += "\nINTEL package SIMD: not enabled";
 #endif
-    mesg += "\n";
+    mesg += '\n';
   }
   return mesg;
 }
@@ -1295,7 +1303,15 @@ std::string Info::get_fft_info()
   fft_info += "FFT library = FFTW3\n";
 #endif
 #else
+#if defined(FFT_KISS_THREADS) && defined(_OPENMP) && defined(FFT_KISS_SIMD)
+  fft_info += "FFT library = KISS with threads and SIMD\n";
+#elif defined(FFT_KISS_THREADS) && defined(_OPENMP)
+  fft_info += "FFT library = KISS with threads\n";
+#elif defined(FFT_KISS_SIMD)
+  fft_info += "FFT library = KISS with SIMD\n";
+#else
   fft_info += "FFT library = KISS\n";
+#endif
 #endif
 #endif
 #if defined(LMP_KOKKOS)

@@ -18,6 +18,7 @@
 #include "group.h"
 #include "info.h"
 #include "input.h"
+#include "library.h"
 #include "math_const.h"
 #include "region.h"
 #include "variable.h"
@@ -213,6 +214,14 @@ TEST_F(VariableTest, CreateDelete)
     ASSERT_THAT(variable->retrieve("eight"), StrEq("2"));
     ASSERT_THAT(variable->retrieve("three"), StrEq("four four"));
 
+    // non-ASCII lookalikes are replaced, all other UTF-8 encoded characters are kept
+    BEGIN_HIDE_OUTPUT();
+    command(
+        "variable utf8 string \"M\xc3\xbcller\xc2\xa0\xc2\xb5m \xe2\x84\xab \xf0\x9f\x98\x80\"");
+    END_HIDE_OUTPUT();
+    ASSERT_THAT(variable->retrieve("utf8"),
+                StrEq("M\xc3\xbcller \xc2\xb5m \xe2\x84\xab \xf0\x9f\x98\x80"));
+
     ASSERT_EQ(variable->equalstyle(variable->find("one")), 0);
     ASSERT_EQ(variable->equalstyle(variable->find("two")), 1);
     ASSERT_EQ(variable->equalstyle(variable->find("ten")), 1);
@@ -244,7 +253,8 @@ TEST_F(VariableTest, CreateDelete)
                  command("variable ten10 world xxx xxx"););
     TEST_FAILURE(".*ERROR: All universe and uloop style variables must have same # of values.*",
                  command("variable ten6   uloop     2"););
-    TEST_FAILURE(".*ERROR: Incorrect conversion in format string.*",
+    TEST_FAILURE(".*ERROR: Invalid format string for format style variable: conversion 1 of "
+                 "'%08x' formats integer values, but floating-point values are provided.*",
                  command("variable ten11  format    two \"%08x\""););
     TEST_FAILURE(".*ERROR.*Substitution for illegal variable xxx.*",
                  command("variable three  string \"${xxx} five\""););
@@ -290,7 +300,9 @@ TEST_F(VariableTest, AtomicSystem)
     command("fix  press all ave/time 1 1 1 c_press mode vector");
     command("fix  rg    all ave/time 1 1 1 c_rg mode vector");
     command("fix  vacf  all ave/time 1 1 1 c_vacf mode vector");
+    command("fix  pa    all ave/time 1 1 1 c_press c_rg mode vector");
 
+    command("variable  big    equal   1.0e30");
     command("variable  press  vector  f_press");
     command("variable  rg     vector  f_rg");
     command("variable  vacf   vector  f_vacf");
@@ -304,8 +316,16 @@ TEST_F(VariableTest, AtomicSystem)
     command("variable  rgmax  equal   max(v_rg)");
     command("variable  rgsum  equal   sum(v_rg)");
     command("variable  loop   equal   v_loop+1");
+    command("compute  idsum all reduce sum v_id");
+    command("variable  idsum  equal   c_idsum");
+    command("variable  nest   vector  v_idsum+v_press");
     command("run 0 post no");
     END_HIDE_OUTPUT();
+
+    // c_idsum evaluates the atom-style variable id while the vector-style
+    // formula of nest is parsed.  this must not turn v_press into an error.
+
+    ASSERT_KKFLOAT_EQ(variable->compute_equal("v_nest[1]"), 2080.0);
 
     ASSERT_EQ(variable->atomstyle(variable->find("one")), 0);
     ASSERT_EQ(variable->atomstyle(variable->find("id")), 1);
@@ -314,17 +334,17 @@ TEST_F(VariableTest, AtomicSystem)
     ASSERT_EQ(variable->vectorstyle(variable->find("one")), 0);
     ASSERT_EQ(variable->vectorstyle(variable->find("press")), 1);
 
-    ASSERT_DOUBLE_EQ(variable->compute_equal("v_pmax"), 0.0);
-    ASSERT_DOUBLE_EQ(variable->compute_equal("v_psum"), 0.0);
-    ASSERT_DOUBLE_EQ(variable->compute_equal("v_rgmax"), 1.25);
-    ASSERT_DOUBLE_EQ(variable->compute_equal("v_rgsum"), 3.75);
-    ASSERT_DOUBLE_EQ(variable->compute_equal("v_sum[1]"), 1.25);
+    ASSERT_KKFLOAT_EQ(variable->compute_equal("v_pmax"), 0.0);
+    ASSERT_KKFLOAT_EQ(variable->compute_equal("v_psum"), 0.0);
+    ASSERT_KKFLOAT_EQ(variable->compute_equal("v_rgmax"), 1.25);
+    ASSERT_KKFLOAT_EQ(variable->compute_equal("v_rgsum"), 3.75);
+    ASSERT_KKFLOAT_EQ(variable->compute_equal("v_sum[1]"), 1.25);
 
     // check handling of immediate variables
-    ASSERT_DOUBLE_EQ(variable->compute_equal("f_press[1]"), 0.0);
-    ASSERT_DOUBLE_EQ(variable->compute_equal("c_press"), 0.0);
-    ASSERT_DOUBLE_EQ(variable->compute_equal("c_press[2]"), 0.0);
-    ASSERT_DOUBLE_EQ(variable->compute_equal("c_press[1+1]"), 0.0);
+    ASSERT_KKFLOAT_EQ(variable->compute_equal("f_press[1]"), 0.0);
+    ASSERT_KKFLOAT_EQ(variable->compute_equal("c_press"), 0.0);
+    ASSERT_KKFLOAT_EQ(variable->compute_equal("c_press[2]"), 0.0);
+    ASSERT_KKFLOAT_EQ(variable->compute_equal("c_press[1+1]"), 0.0);
     ASSERT_DOUBLE_EQ(variable->compute_equal("1.5+3.25"), 4.75);
     ASSERT_DOUBLE_EQ(variable->compute_equal("-2.5*1.5"), -3.75);
 
@@ -352,6 +372,38 @@ TEST_F(VariableTest, AtomicSystem)
                  variable->compute_equal("c_press[-2]"););
     TEST_FAILURE(".*ERROR: Index between variable brackets must be positive.*",
                  variable->compute_equal("c_press[0]"););
+
+    // an index too large for tagint must not wrap around to a different index,
+    // neither in a formula nor in the argument of sum() and the like
+
+    TEST_FAILURE(".*ERROR: Index 9223372036854775807 between variable brackets is too large.*",
+                 variable->compute_equal("c_press[9223372036854775807]"););
+    TEST_FAILURE(".*ERROR: Index 1e.30 between variable brackets is too large.*",
+                 variable->compute_equal("c_press[v_big]"););
+    ASSERT_KKFLOAT_EQ(variable->compute_equal("sum(f_pa[2])"), 3.75);
+#if defined(LAMMPS_BIGBIG)
+    TEST_FAILURE(".*ERROR: Variable formula fix array is accessed out-of-range.*",
+                 variable->compute_equal("sum(f_pa[2147483649])"););
+#else
+    TEST_FAILURE(".*ERROR: Index 2147483649 between variable brackets is too large.*",
+                 variable->compute_equal("sum(f_pa[2147483649])"););
+#endif
+
+    // i2_name[I][J] and d2_name[I][J] are column J of the atom with ID I, counting from 1
+
+    BEGIN_HIDE_OUTPUT();
+    command("fix  props all property/atom i2_ia 2 d2_da 2");
+    command("set atom 1 i2_ia[1] 5");
+    command("set atom 1 i2_ia[2] 7");
+    command("set atom 2 i2_ia[1] 11");
+    command("set atom 1 d2_da[1] 0.5");
+    command("set atom 1 d2_da[2] 0.75");
+    END_HIDE_OUTPUT();
+    ASSERT_DOUBLE_EQ(variable->compute_equal("i2_ia[1][1]"), 5.0);
+    ASSERT_DOUBLE_EQ(variable->compute_equal("i2_ia[1][2]"), 7.0);
+    ASSERT_DOUBLE_EQ(variable->compute_equal("i2_ia[2][1]"), 11.0);
+    ASSERT_DOUBLE_EQ(variable->compute_equal("d2_da[1][1]"), 0.5);
+    ASSERT_DOUBLE_EQ(variable->compute_equal("d2_da[1][2]"), 0.75);
 }
 
 TEST_F(VariableTest, Expressions)
@@ -394,6 +446,16 @@ TEST_F(VariableTest, Expressions)
     command("variable rmax   equal     rsort(v_vec4)[1]");
     command("variable xxxl   equal     rsort(v_vec4)[11]");
     command("variable isrt   vector    sort(v_one)");
+    command("variable srt2   equal     2*sort(v_vec4)");
+    command("variable srt3   equal     rsort(v_vec4)+1");
+    command("variable srt4   equal     sort(v_vec4)");
+    command("variable srt5   atom      sort(v_vec4)");
+    command("variable dvec4  vector    v_vec4*2");
+    command("variable nest   atom      sum(v_dvec4)*v_vec4");
+    command("variable empty  vector    '[]'");
+    command("variable esum   equal     sum(v_empty)");
+    command("variable etrp   equal     trap(v_empty)");
+    command("variable eave   equal     ave(v_empty)");
     command("variable pow30  equal     v_three^0");
     command("variable pow31  equal     v_three^1");
     command("variable pow32  equal     v_three^2");
@@ -455,10 +517,40 @@ TEST_F(VariableTest, Expressions)
     TEST_FAILURE(".*ERROR on proc 0: Variable err3: Invalid power expression in variable formula.*",
                  command("print \"${err3}\""););
     TEST_FAILURE(
-        ".*ERROR: Variable one: Mis-matched special function variable in variable formula.*",
+        ".*ERROR: Variable isrt: Mis-matched special function variable in variable formula.*",
         command("print \"${isrt}\""););
-    TEST_FAILURE(".*ERROR: Variable vec4: index 11 exceeds vector size of 10.*",
+    TEST_FAILURE(".*ERROR: Variable xxxl: index 11 exceeds vector size of 10.*",
                  command("print \"${xxxl}\""););
+
+    // evaluating the vector-style variable dvec4 must not hide that
+    // the vector-style variable vec4 cannot be used in an atom-style formula
+
+    std::vector<double> peratom(lmp->atom->nlocal);
+    TEST_FAILURE(".*ERROR: Variable vec4: Vector-style variable in atom-style variable formula.*",
+                 variable->compute_atom(variable->find("nest"), 0, peratom.data(), 1, 0););
+
+    // sort() and rsort() return a vector: equal-style formulas must select
+    // one element and atom-style formulas cannot use them
+
+    TEST_FAILURE(".*ERROR: Variable srt2: sort\\(\\) in equal-style variable formula requires "
+                 "an index in brackets.*",
+                 command("print \"${srt2}\""););
+    TEST_FAILURE(".*ERROR: Variable srt3: rsort\\(\\) in equal-style variable formula requires "
+                 "an index in brackets.*",
+                 command("print \"${srt3}\""););
+    TEST_FAILURE(".*ERROR: Variable srt4: sort\\(\\) in equal-style variable formula requires "
+                 "an index in brackets.*",
+                 command("print \"${srt4}\""););
+    TEST_FAILURE(".*ERROR: Variable srt5: Cannot use sort\\(\\) in atom-style variable formula.*",
+                 variable->compute_atom(variable->find("srt5"), 0, peratom.data(), 1, 0););
+
+    // ave() and trap() of an empty vector are undefined, sum() is zero
+
+    ASSERT_DOUBLE_EQ(variable->compute_equal("v_esum"), 0.0);
+    TEST_FAILURE(".*ERROR: Variable etrp: Cannot compute trap\\(\\) of an empty vector.*",
+                 command("print \"${etrp}\""););
+    TEST_FAILURE(".*ERROR: Variable eave: Cannot compute ave\\(\\) of an empty vector.*",
+                 command("print \"${eave}\""););
     TEST_FAILURE(".*ERROR on proc 0: Variable err4: Invalid power expression in variable formula.*",
                  command("print \"${err4}\""););
     TEST_FAILURE(".*ERROR on proc 0: Invalid power expression in variable formula.*",
@@ -616,39 +708,47 @@ TEST_F(VariableTest, IfCommand)
     text = END_CAPTURE_OUTPUT();
     ASSERT_THAT(text, ContainsRegex(".*bingo!.*"));
 
-    TEST_FAILURE(".*ERROR: Invalid Boolean syntax in if command.*",
+    TEST_FAILURE(".*ERROR: Invalid boolean syntax in '' of if command.*",
                  command("if () then 'print \"bingo!\"'"););
-    TEST_FAILURE(".*ERROR: Invalid Boolean syntax in if command.*",
+    TEST_FAILURE(".*ERROR: Invalid boolean syntax in '1 1' of if command.*",
                  command("if \"1 1\" then 'print \"bingo!\"'"););
-    TEST_FAILURE(".*ERROR: Invalid Boolean syntax in if command.*",
+    TEST_FAILURE(".*ERROR: Invalid boolean syntax in '1a' of if command.*",
                  command("if 1a then 'print \"bingo!\"'"););
-    TEST_FAILURE(".*ERROR: Invalid Boolean syntax in if command.*",
+    TEST_FAILURE(".*ERROR: Invalid boolean syntax in '1=<2' of if command.*",
                  command("if 1=<2 then 'print \"bingo!\"'"););
-    TEST_FAILURE(".*ERROR: If command boolean is comparing string to number.*",
+    TEST_FAILURE(".*ERROR: If command boolean in '1!=a' is comparing string to number.*",
                  command("if 1!=a then 'print \"bingo!\"'"););
-    TEST_FAILURE(".*ERROR: If command boolean can only operate on numbers.*",
+    TEST_FAILURE(".*ERROR: If command boolean not in '!a' cannot operate on string.*",
+                 command("if !a then 'print \"bingo!\"'"););
+    TEST_FAILURE(".*ERROR: If command boolean in 'a<b' can only operate on numbers.*",
                  command("if a<b then 'print \"bingo!\"'"););
-    TEST_FAILURE(".*ERROR: If command boolean can only operate on numbers.*",
+    TEST_FAILURE(".*ERROR: If command boolean in 'a>b' can only operate on numbers.*",
                  command("if a>b then 'print \"bingo!\"'"););
-    TEST_FAILURE(".*ERROR: If command boolean can only operate on numbers.*",
+    TEST_FAILURE(".*ERROR: If command boolean in 'a<=b' can only operate on numbers.*",
                  command("if a<=b then 'print \"bingo!\"'"););
-    TEST_FAILURE(".*ERROR: If command boolean can only operate on numbers.*",
-                 command("if a<=b then 'print \"bingo!\"'"););
-    TEST_FAILURE(".*ERROR: Invalid Boolean syntax in if command.*",
+    TEST_FAILURE(".*ERROR: If command boolean in 'a>=b' can only operate on numbers.*",
+                 command("if a>=b then 'print \"bingo!\"'"););
+    TEST_FAILURE(".*ERROR: If command boolean in 'a&&b' can only operate on numbers.*",
+                 command("if a&&b then 'print \"bingo!\"'"););
+    TEST_FAILURE(".*ERROR: If command boolean in 'a\\|\\|b' can only operate on numbers.*",
+                 command("if a||b then 'print \"bingo!\"'"););
+    TEST_FAILURE(".*ERROR: If command boolean in 'a\\|\\^b' can only operate on numbers.*",
+                 command("if a|^b then 'print \"bingo!\"'"););
+    TEST_FAILURE(".*ERROR: Invalid boolean syntax in '1&<2' of if command.*",
                  command("if 1&<2 then 'print \"bingo!\"'"););
-    TEST_FAILURE(".*ERROR: Invalid Boolean syntax in if command.*",
+    TEST_FAILURE(".*ERROR: Invalid boolean syntax in '1\\|<2' of if command.*",
                  command("if 1|<2 then 'print \"bingo!\"'"););
-    TEST_FAILURE(".*ERROR: Invalid Boolean syntax in if command.*",
+    TEST_FAILURE(".*ERROR: Invalid boolean syntax in '\\(1\\)\\(' of if command.*",
                  command("if (1)( then 'print \"bingo!\"'"););
-    TEST_FAILURE(".*ERROR: Invalid Boolean syntax in if command.*",
+    TEST_FAILURE(".*ERROR: Invalid boolean syntax in '\\(1\\)1' of if command.*",
                  command("if (1)1 then 'print \"bingo!\"'"););
-    TEST_FAILURE(".*ERROR: If command boolean is comparing string to number.*",
+    TEST_FAILURE(".*ERROR: If command boolean in 'v_one==1.0' is comparing string to number.*",
                  command("if (v_one==1.0)&&(2>=1) then 'print \"bingo!\"'"););
-    TEST_FAILURE(".*ERROR: If command boolean cannot be single string.*",
+    TEST_FAILURE(".*ERROR: If command boolean in 'something' cannot be single string.*",
                  command("if (something) then 'print \"bingo!\"'"););
-    TEST_FAILURE(".*ERROR: If command boolean cannot be single string.*",
+    TEST_FAILURE(".*ERROR: If command boolean in 'v_one' cannot be single string.*",
                  command("if (v_one) then 'print \"bingo!\"'"););
-    TEST_FAILURE(".*ERROR: If command boolean cannot be single string.*",
+    TEST_FAILURE(".*ERROR: If command boolean in 'xx' cannot be single string.*",
                  command("if (${two}) then 'print \"bingo!\"'"););
 }
 
@@ -874,17 +974,34 @@ TEST_F(VariableTest, Format)
     TEST_FAILURE(".*ERROR: Cannot redefine format style variable f2one as equal style.*",
                  command("variable f2one equal 0.5"););
     TEST_FAILURE(".*ERROR: Illegal variable command.*", command("variable xxx format \"xxx\""););
-    TEST_FAILURE(".*ERROR: Incorrect conversion in format string.*",
-                 command("variable xxx format one \"xxx\""););
-    TEST_FAILURE(".*ERROR: Incorrect conversion in format string.*",
+    // a format string without a conversion is harmless, it yields literal text
+    BEGIN_HIDE_OUTPUT();
+    command("variable fmtplain format one \"xxx\"");
+    END_HIDE_OUTPUT();
+    EXPECT_THAT(variable->retrieve("fmtplain"), StrEq("xxx"));
+    TEST_FAILURE(".*ERROR: Invalid format string for format style variable: conversion 1 of "
+                 "'%d' formats integer values, but floating-point values are provided.*",
                  command("variable xxx format one \"%d\""););
-    TEST_FAILURE(".*ERROR: Incorrect conversion in format string.*",
+    TEST_FAILURE(".*ERROR: Invalid format string for format style variable: '%g%g' has 2 "
+                 "conversion.* but only 1 value.* provided.*",
                  command("variable xxx format one \"%g%g\""););
-    TEST_FAILURE(".*ERROR: Incorrect conversion in format string.*",
+    // literal text around the conversion and all C library flags are accepted
+    char fmtbuf[64];
+    snprintf(fmtbuf, sizeof(fmtbuf), "<%+12.6e>", -0.622);
+    BEGIN_HIDE_OUTPUT();
+    command("variable fmtdeco format one \"<%+12.6e>\"");
+    END_HIDE_OUTPUT();
+    EXPECT_THAT(variable->retrieve("fmtdeco"), StrEq(fmtbuf));
+    TEST_FAILURE(".*ERROR: Invalid format string for format style variable: incomplete "
+                 "conversion '%5' in '%g%5'.*",
                  command("variable xxx format one \"%g%5\""););
-    TEST_FAILURE(".*ERROR: Incorrect conversion in format string.*",
-                 command("variable xxx format one \"%g%%\""););
-    //    TEST_FAILURE(".*ERROR: Incorrect conversion in format string.*",
+    // a %% sequence is a literal percent sign and consumes no value
+    snprintf(fmtbuf, sizeof(fmtbuf), "%g%%", -0.622);
+    BEGIN_HIDE_OUTPUT();
+    command("variable fmtpercent format one \"%g%%\"");
+    END_HIDE_OUTPUT();
+    EXPECT_THAT(variable->retrieve("fmtpercent"), StrEq(fmtbuf));
+    //    TEST_FAILURE(".*ERROR: Invalid format string for format style variable.*",
     //                 command("print \"${f1idx}\""););
 }
 
@@ -1090,6 +1207,13 @@ int main(int argc, char **argv)
     if ((argc > 1) && (strcmp(argv[1], "-v") == 0)) verbose = true;
 
     int rv = RUN_ALL_TESTS();
+
+    // finalize the KOKKOS package explicitly: otherwise Kokkos is torn down by
+    // static destructors at program exit, leading to segfaults in some cases
+    // same workaround as the force-style and FFT3d test drivers
+
+    lammps_kokkos_finalize();
+
     MPI_Finalize();
     return rv;
 }

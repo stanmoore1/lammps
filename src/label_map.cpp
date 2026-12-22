@@ -14,6 +14,7 @@
 #include "label_map.h"
 
 #include "atom.h"
+#include "atom_masks.h"
 #include "citeme.h"
 #include "comm.h"
 #include "error.h"
@@ -823,12 +824,20 @@ void LabelMap::write_map(const std::string &filename)
 
 void LabelMap::check_labels()
 {
+  // the loops below read the per-atom arrays through the plain pointers,
+  // so bring the host side up to date first; without the KOKKOS package
+  // this does nothing
+
+  atom->sync_host_arrays(TAG_MASK | TYPE_MASK | BOND_MASK | ANGLE_MASK | DIHEDRAL_MASK |
+                         IMPROPER_MASK);
+
   int *type = atom->type;
   tagint *tag = atom->tag;
   // in rare cases, bonds are not symmetric. only check if newton on for bonds
   int globally_perfect_labels;
   int perfect_labels = 1;
-  if (force->newton_bond && check_which_labels[0]) {
+  // topology stored only in molecule templates is not checked
+  if (force->newton_bond && check_which_labels[0] && atom->num_bond) {
     for (int i = 0; i < atom->nlocal; i++) {
       int atom1 = i;
       for (int j = 0; j < atom->num_bond[i]; j++) {
@@ -863,7 +872,7 @@ void LabelMap::check_labels()
 
   // some angles are not symmetric, like class2
   perfect_labels = 1;
-  if (check_which_labels[1]) {
+  if (check_which_labels[1] && atom->num_angle) {
     for (int i = 0; i < atom->nlocal; i++) {
       for (int j = 0; j < atom->num_angle[i]; j++) {
         int atype = atom->angle_type[i][j];
@@ -902,7 +911,7 @@ void LabelMap::check_labels()
 
   // some dihedrals are not symmetric, like class2
   perfect_labels = 1;
-  if (check_which_labels[2]) {
+  if (check_which_labels[2] && atom->num_dihedral) {
     for (int i = 0; i < atom->nlocal; i++) {
       for (int j = 0; j < atom->num_dihedral[i]; j++) {
         int dtype = atom->dihedral_type[i][j];
@@ -944,7 +953,7 @@ void LabelMap::check_labels()
 
   // some impropers are not symmetric, like class2
   perfect_labels = 1;
-  if (check_which_labels[3]) {
+  if (check_which_labels[3] && atom->num_improper) {
     for (int i = 0; i < atom->nlocal; i++) {
       for (int j = 0; j < atom->num_improper[i]; j++) {
         int itype = atom->improper_type[i][j];

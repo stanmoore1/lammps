@@ -118,6 +118,17 @@ std::string mpi_info(int &major, int &minor);
 
 std::string compress_info();
 
+/*! Check if the current process has superuser or administrator privileges
+ *
+ * On Unix-like operating systems this checks whether the effective user ID
+ * of the process is that of the superuser ("root").  On Windows this checks
+ * whether the process is running with elevated privileges, i.e. what one
+ * gets from using "Run as administrator".
+ *
+ *  \return  true if the process has superuser or administrator privileges */
+
+bool is_superuser();
+
 /*! Add variable to the environment
  *
  * \param  vardef  variable name or variable definition (NAME=value)
@@ -240,12 +251,36 @@ int terminal_width(FILE *fp);
 
 std::vector<std::string> list_directory(const std::string &dir);
 
+/*! Get list of files and folders matching a pattern with wildcards
+ *
+\verbatim embed:rst
+
+.. versionadded:: TBD
+
+This follows the rules of Unix shells on all platforms: "\*" matches any
+number of characters, "?" matches a single character, and "[a-z]" or "[!a-z]"
+matches a single character that is in the set or not in the set, respectively.
+Wildcards do not match the separator between folder names or a dot at the
+beginning of a name, and upper and lower case are different.  Wildcards may
+be used in the names of folders, too.
+
+If there is a file or folder with exactly the name of the pattern, only that
+name is returned.
+
+\endverbatim
+ *
+ * \param   pattern  file or folder name, may contain wildcards
+ * \return  sorted vector with the matching names, empty if there is no match */
+
+std::vector<std::string> glob(const std::string &pattern);
+
 /*! Find pathname of an executable in the standard search path
  *
  * This function will traverse the list of directories in the PATH
  * environment variable and look for the executable *cmd*.  If the
- * file exists and is executable the full path is returned as string,
- * otherwise an empty string is returned.
+ * file exists, is not a directory, and is executable (as determined by
+ * file_is_executable()), the full path is returned as string, otherwise
+ * an empty string is returned.
  *
  * On Windows the *cmd* string must not include an extension as
  * this function will automatically append the extensions ".exe",
@@ -257,7 +292,7 @@ std::vector<std::string> list_directory(const std::string &dir);
  * built-in command or aliases.
  *
  * \param   cmd  name of command
- * \return  vector with strings of all directory entries */
+ * \return  full path to the executable or an empty string */
 
 std::string find_exe_path(const std::string &cmd);
 
@@ -270,7 +305,7 @@ int chdir(const std::string &path);
 
 /*! Create a directory or directory path
  *
- * Unlike the the ``mkdir()`` or ``_mkdir()`` functions of the C library, this
+ * Unlike the ``mkdir()`` or ``_mkdir()`` functions of the C library, this
  * function will also try to create non-existing sub-directories in case they
  * don't exist, and thus it behaves like the ``mkdir -p`` command rather than
  * plain ``mkdir`` or ``md`` in a Unix or Windows shell, respectively.
@@ -282,7 +317,7 @@ int mkdir(const std::string &path);
 
 /*! Delete a directory
  *
- * Unlike the the ``rmdir()`` or ``_rmdir()`` functions of the
+ * Unlike the ``rmdir()`` or ``_rmdir()`` functions of the
  * C library, this function will check for the contents of the
  * folder and recurse into any sub-folders, if necessary, and
  * delete all contained folders and their contents before
@@ -299,6 +334,24 @@ int rmdir(const std::string &path);
  *  \return  0 on success, -1 on error */
 
 int unlink(const std::string &path);
+
+/*! Rename a file or folder or move it into an existing folder
+ *
+\verbatim embed:rst
+
+.. versionadded:: TBD
+
+If *to* is an existing folder, the file or folder is moved into it and keeps
+its name.  An existing file with the new name is replaced.  Files can be
+moved to a different file system or drive, but folders cannot.
+
+\endverbatim
+ *
+ *  \param   from  path to file or folder to be moved
+ *  \param   to    new name or path to existing folder
+ *  \return  0 on success, -1 on error */
+
+int move(const std::string &from, const std::string &to);
 
 /*! Get current file position
  *
@@ -330,6 +383,9 @@ int ftruncate(FILE *fp, bigint length);
 
 /*! Open a pipe to a command for reading or writing
  *
+ * The command is run by a shell.  File names that are part of the command
+ * must be processed with quote_filename() first.
+ *
  *  \param  cmd   command for the pipe
  *  \param  mode  "r" for reading from *cmd* or "w" for writing to *cmd*
  *  \return  file pointer to the pipe if successful or null */
@@ -342,6 +398,25 @@ FILE *popen(const std::string &cmd, const std::string &mode);
  *  \return  exit status of the pipe command or -1 in case of errors */
 
 int pclose(FILE *fp);
+
+/*! Quote a file name for use in a command line that is passed to popen()
+ *
+\verbatim embed:rst
+
+.. versionadded:: TBD
+
+The quoted name will be seen by the called program exactly as given, even if
+it contains blanks or characters with a special meaning for a shell.  Names
+starting with '-' or '@' are prefixed with "./", so that they are not mistaken
+for options.  On Windows, names with double quotes, control characters, or
+more than one percent sign cannot be quoted reliably and thus are rejected.
+
+\endverbatim
+ *
+ *  \param  file  name of the file
+ *  \return  quoted file name or an empty string if the name cannot be quoted */
+
+std::string quote_filename(const std::string &file);
 
 /*! Strip off leading part of path, return just the filename
  *
@@ -382,6 +457,17 @@ bool file_is_readable(const std::string &path);
 
 bool file_is_writable(const std::string &path);
 
+/*! Check if file exists, is not a directory, and can be executed
+ *
+ * Since files on Windows have no execute permission, a regular file is
+ * considered executable there, if its name ends in one of the extensions
+ * ".exe", ".com", ".bat", or ".cmd".
+ *
+ * \param path file path
+ * \return true if file exists and can be executed */
+
+bool file_is_executable(const std::string &path);
+
 /*! Return target path if the file is a 'redirect file'
  *
  * Git uses 'redirect files' instead of symbolic links on Windows since
@@ -389,8 +475,10 @@ bool file_is_writable(const std::string &path);
  * is a text file with just one line: the symbolic link target path.
  * This function opens the path parameter and reads a line.  If that
  * line is a readable file, it returns that path, otherwise the
- * original path.  The check is only performed when compiled for
- * Windows.  Otherwise the original path is always returned.
+ * original path.  A relative path is first tried relative to the
+ * folder of the redirect file, as for a symbolic link, then relative
+ * to the current working directory.  The check is only performed when
+ * compiled for Windows.  Otherwise the original path is always returned.
  *
  * \param path  file path to check
  * \return      the redirected path or the original path */
@@ -440,9 +528,22 @@ FILE *compressed_read(const std::string &file);
 /*! Open pipe to compressed text file for writing
  *
  *  \param  file  name of the file to open
- *  \return  FILE pointer to pipe using for reading the compressed file. */
+ *  \return  FILE pointer to pipe using for writing the compressed file. */
 
 FILE *compressed_write(const std::string &file);
+
+/*! Return text explaining why a compressed file could not be opened
+ *
+\verbatim embed:rst
+If the program required for the compression format of the file
+cannot be found, the text names the missing program.  Otherwise,
+the text describes the last system error like :cpp:func:`utils::getsyserror()`.
+\endverbatim
+ *
+ *  \param  file  name of the file that could not be opened
+ *  \return  text explaining the failure */
+
+std::string compressed_open_error(const std::string &file);
 
 }    // namespace LAMMPS_NS::platform
 #endif

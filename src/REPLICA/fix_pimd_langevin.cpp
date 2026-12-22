@@ -87,6 +87,8 @@ FixPIMDLangevin::FixPIMDLangevin(LAMMPS *lmp, int narg, char **arg) :
     _omega_k(nullptr), Lan_s(nullptr), Lan_c(nullptr), random(nullptr), xc(nullptr), xcall(nullptr),
     x_unwrap(nullptr), id_pe(nullptr), id_press(nullptr), c_pe(nullptr), c_press(nullptr)
 {
+  if (!atom->mass) error->all(FLERR, "Fix {} requires per-type masses", style);
+
   restart_global = 1;
   time_integrate = 1;
 
@@ -376,6 +378,7 @@ FixPIMDLangevin::~FixPIMDLangevin()
     memory->destroy(displacements);
   }
 
+  memory->sfree(lam);
   memory->destroy(M_x2xp);
   memory->destroy(M_xp2x);
   memory->destroy(xc);
@@ -445,6 +448,9 @@ void FixPIMDLangevin::init()
 
   comm_init();
 
+  // init() runs once per run command, so release the array of the previous one
+
+  delete[] mass;
   mass = new double[atom->ntypes + 1];
 
   nmpimd_init();
@@ -1088,7 +1094,7 @@ void FixPIMDLangevin::langevin_init()
       }
     }
     if (thermostat == PILE_L) out += "  PILE_L thermostat successfully initialized!\n";
-    out += "\n";
+    out += '\n';
     if (universe->me == 0) utils::logmesg(lmp, out);
   }
 }
@@ -1134,6 +1140,13 @@ void FixPIMDLangevin::o_step()
 
 void FixPIMDLangevin::nmpimd_init()
 {
+  // init() calls this once per run, so release what an earlier run allocated
+
+  memory->destroy(M_x2xp);
+  memory->destroy(M_xp2x);
+  memory->sfree(lam);
+  lam = nullptr;
+
   memory->create(M_x2xp, np, np, "fix_feynman:M_x2xp");
   memory->create(M_xp2x, np, np, "fix_feynman:M_xp2x");
 
@@ -1264,6 +1277,9 @@ void FixPIMDLangevin::comm_init()
 
   int nlocal = atom->nlocal;
   if (cmode == SINGLE_PROC) {
+    // init() calls this once per run, so release what an earlier run allocated
+    memory->destroy(counts);
+    memory->destroy(displacements);
     memory->create(counts, nreplica, "FixPIMDLangevin:counts");
     memory->create(displacements, nreplica, "FixPIMDLangevin:displacements");
     for (int i = 0; i < nreplica; i++) counts[i] = 3*nlocal;
@@ -1273,6 +1289,7 @@ void FixPIMDLangevin::comm_init()
   if (sizeplan) {
     delete[] plansend;
     delete[] planrecv;
+    delete[] modeindex;
   }
 
   sizeplan = np - 1;

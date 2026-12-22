@@ -34,7 +34,6 @@
 #include "kokkos.h"
 #include "kokkos_base.h"
 #include "memory_kokkos.h"
-#include "modify.h"
 #include "output.h"
 #include "pair.h"
 
@@ -194,8 +193,10 @@ void CommBrickKokkos::forward_comm_device()
 
     for (int iswap = 0; iswap < nswap; iswap++) {
       if (sendproc[iswap] != me) {
-        if (comm_x_only && !atomKK->k_x.NEED_TRANSFORM) {
+        if (comm_x_only && !decltype(atomKK->k_x)::NEED_TRANSFORM) {
           if (size_forward_recv[iswap]) {
+            // MPI receives the ghosts straight into x, so sync and claim x here
+            atomKK->sync(ExecutionSpaceFromDevice<DeviceType>::space,X_MASK);
             buf = (double*)atomKK->k_x.view<DeviceType>().data() +
               firstrecv[iswap]*atomKK->k_x.view<DeviceType>().extent(1);
             DeviceType().fence();
@@ -214,6 +215,7 @@ void CommBrickKokkos::forward_comm_device()
           if (size_forward_recv[iswap]) {
             MPI_Wait(&request,MPI_STATUS_IGNORE);
             DeviceType().fence();
+            atomKK->modified(ExecutionSpaceFromDevice<DeviceType>::space,X_MASK);
           }
 
         } else if (ghost_velocity) {
@@ -310,9 +312,15 @@ void CommBrickKokkos::reverse_comm_device()
 
   k_sendlist.sync<DeviceType>();
 
+  // with comm_f_only MPI sends straight from f, which a non-Kokkos fix may
+  // have changed (e.g. langevin/drude)
+
+  constexpr auto space = ExecutionSpaceFromDevice<DeviceType>::space;
+  atomKK->sync(space,atomKK->avecKK->datamask_reverse);
+
   for (int iswap = nswap-1; iswap >= 0; iswap--) {
     if (sendproc[iswap] != me) {
-      if (comm_f_only && !atomKK->k_f.NEED_TRANSFORM) {
+      if (comm_f_only && !decltype(atomKK->k_f)::NEED_TRANSFORM) {
 
         // one fence covers both MPI calls: no Kokkos work is launched between
         // them, so a second fence would have nothing left to wait on
@@ -365,6 +373,8 @@ void CommBrickKokkos::reverse_comm_device()
       }
     }
   }
+
+  atomKK->modified(space, atomKK->avecKK->datamask_reverse);
 }
 
 /* ----------------------------------------------------------------------
@@ -381,6 +391,8 @@ void CommBrickKokkos::forward_comm(Fix *fix, int size)
   if (fix->execution_space == Host || fix->execution_space == HostKK ||
       !fix->forward_comm_device || forward_fix_comm_legacy) {
     k_sendlist.sync_host();
+    // CommBrick packs through the raw host pointer buf_send, so drop stale claims
+    k_buf_send.clear_sync_state();
     CommBrick::forward_comm(fix, size);
   } else {
     k_sendlist.sync_device();
@@ -743,7 +755,14 @@ void CommBrickKokkos::reverse_comm(Compute *compute, int size)
 
 void CommBrickKokkos::forward_comm(Pair *pair, int size)
 {
-  if (pair->execution_space == Host || pair->execution_space == HostKK || forward_pair_comm_legacy) {
+  // a pair style that runs on the device but does not implement the KOKKOS
+  // packing (e.g. pair hybrid/scaled, which communicates its scale factors
+  // through the plain buffers) has to take the host path as well
+
+  KokkosBase *pairKKBase = dynamic_cast<KokkosBase *>(pair);
+
+  if (pair->execution_space == Host || pair->execution_space == HostKK ||
+      forward_pair_comm_legacy || !pairKKBase) {
     k_sendlist.sync_host();
     CommBrick::forward_comm(pair, size);
   } else {
@@ -1050,8 +1069,7 @@ CommExchangeKokkos::CommExchangeKokkos(LAMMPS *lmp) : Pointers(lmp)
 
 int CommExchangeKokkos::fixes_support_device()
 {
-  for (int iextra = 0; iextra < atom->nextra_grow; iextra++) {
-    auto fix_iextra = modify->fix[atom->extra_grow[iextra]];
+  for (auto *fix_iextra : atom->extra_grow) {
     if (!fix_iextra->exchange_comm_device) {
       if (comm->me == 0) {
         error->warning(FLERR,"Fix {} not compatible with sending data in Kokkos communication",
@@ -1075,7 +1093,7 @@ void CommExchangeKokkos::grow_send(int n)
   maxsend = static_cast<int> (BUFFACTOR * n);
   const int ncol = atomKK->avecKK->size_border;
   MemoryKokkos::realloc_kokkos(k_buf_send,"comm:k_buf_send_exchange",
-                               (maxsend+Comm::BUFEXTRA)/ncol,ncol);
+                               (maxsend+Comm::BUFEXTRA+ncol-1)/ncol,ncol);
 }
 
 void CommExchangeKokkos::grow_recv(int n)
@@ -1083,11 +1101,12 @@ void CommExchangeKokkos::grow_recv(int n)
   maxrecv = static_cast<int> (BUFFACTOR * n);
   const int ncol = atomKK->avecKK->size_border;
   MemoryKokkos::realloc_kokkos(k_buf_recv,"comm:k_buf_recv_exchange",
-                               (maxrecv+Comm::BUFEXTRA)/ncol,ncol);
+                               (maxrecv+Comm::BUFEXTRA+ncol-1)/ncol,ncol);
 }
 
 /* ---------------------------------------------------------------------- */
 
+namespace {
 template<class DeviceType, int BONUS_FLAG>
 struct BuildExchangeListFunctor {
   typedef DeviceType device_type;
@@ -1136,6 +1155,7 @@ struct BuildExchangeListFunctor {
     }
   }
 };
+}    // namespace
 
 /* ---------------------------------------------------------------------- */
 
@@ -1154,15 +1174,22 @@ void CommExchangeKokkos::exchange_device()
   //   new ghosts are created in borders()
   // map_set() is done at end of borders()
 
-  if (lmp->kokkos->atom_map_legacy)
-    if (atom->map_style != Atom::MAP_NONE) atom->map_clear();
+  // AtomKokkos::map_clear() clears the host or the device map itself, so this
+  // must not be limited to the legacy map: map_set_device() only clears the
+  // hash, leaving a MAP_ARRAY map full of stale indices for migrated atoms
+
+  if (atom->map_style != Atom::MAP_NONE) atom->map_clear();
 
   // clear ghost count and any ghost bonus data internal to AtomVec
 
   atom->nghost = 0;
   atom->avec->clear_bonus();
 
-  if (comm->nprocs > 1) { // otherwise no-op
+  // even on a single rank this is not a no-op: an atom that moves out of a
+  // non-periodic boundary is not wrapped by domain->pbc() and must be deleted
+  // here, exactly as CommBrick::exchange() does.  the per-dimension code below
+  // already sends nothing and drops those atoms when procgrid[dim] == 1
+  {
 
     if (maxsend == 0) grow_send(BUFMIN);
     if (maxrecv == 0) grow_recv(BUFMIN);
@@ -1242,7 +1269,7 @@ void CommExchangeKokkos::exchange_device()
           MemKK::realloc_kokkos(k_exchange_copylist,"comm:k_exchange_copylist",count*1.1);
           k_count.view_host()(0) = k_exchange_sendlist.view_host().extent(0);
         }
-        if (count >= (int)k_exchange_sendlist_bonus.view_host().extent(0)) {
+        if (count_bonus >= (int)k_exchange_sendlist_bonus.view_host().extent(0)) {
           MemKK::realloc_kokkos(k_exchange_sendlist_bonus,"comm:k_exchange_sendlist_bonus",\
                                 count*1.1);
           MemKK::realloc_kokkos(k_exchange_copylist_bonus,"comm:k_exchange_copylist_bonus",\
@@ -1329,10 +1356,10 @@ void CommExchangeKokkos::exchange_device()
             icopy--;
           }
         }
-      }
 
-      k_exchange_copylist_bonus.modify_host();
-      k_exchange_copylist_bonus.sync<DeviceType>();
+        k_exchange_copylist_bonus.modify_host();
+        k_exchange_copylist_bonus.sync<DeviceType>();
+      }
 
       if (nsend > maxsend) grow_send(nsend);
       nsend =
@@ -1389,8 +1416,13 @@ void CommExchangeKokkos::exchange_device()
         }
         DeviceType().fence();
 
+        // MPI wrote the buffer in the exchange space, so claim it there
+
+        k_buf_recv.clear_sync_state();
+        k_buf_recv.modify<DeviceType>();
+
         if (nrecv) {
-          if (atom->nextra_grow || atomKK->avecKK->size_exchange_bonus) {
+          if (!atom->extra_grow.empty() || atomKK->avecKK->size_exchange_bonus) {
             if ((int) k_indices.extent(0) < nrecv/data_size)
               MemoryKokkos::realloc_kokkos(k_indices,"comm:indices",nrecv/data_size);
           } else if (k_indices.view_host().data())
@@ -1403,15 +1435,18 @@ void CommExchangeKokkos::exchange_device()
         }
       }
 
-      if (atom->nextra_grow) {
-        for (int iextra = 0; iextra < atom->nextra_grow; iextra++) {
-          auto fix_iextra = modify->fix[atom->extra_grow[iextra]];
+      if (!atom->extra_grow.empty()) {
+        for (auto *fix_iextra : atom->extra_grow) {
           KokkosBase *kkbase = dynamic_cast<KokkosBase*>(fix_iextra);
           int nextrasend = 0;
           nsend = count;
           if (nsend) {
             if (nsend*fix_iextra->maxexchange > maxsend)
               grow_send(nsend*fix_iextra->maxexchange);
+
+            // the fix refills the buffer, so drop the stale claim instead of syncing
+
+            k_buf_send.clear_sync_state();
             nextrasend = kkbase->pack_exchange_kokkos(
               count,k_buf_send,k_exchange_sendlist,k_exchange_copylist,
               ExecutionSpaceFromDevice<DeviceType>::space);
@@ -1460,6 +1495,9 @@ void CommExchangeKokkos::exchange_device()
             }
             DeviceType().fence();
 
+            k_buf_recv.clear_sync_state();
+            k_buf_recv.modify<DeviceType>();
+
             if (nextrarecv) {
               kkbase->unpack_exchange_kokkos(
                 k_buf_recv,k_indices,nrecv/data_size,
@@ -1499,7 +1537,7 @@ void CommBrickKokkos::borders()
 {
   if (!exchange_comm_legacy) {
 
-    if (atom->nextra_border || mode != Comm::SINGLE || bordergroup) {
+    if (!atom->extra_border.empty() || mode != Comm::SINGLE || bordergroup) {
 
       if (comm->me == 0) {
         error->warning(FLERR,"Required border comm not yet implemented in Kokkos communication, "
@@ -1536,6 +1574,7 @@ void CommBrickKokkos::borders()
 
 /* ---------------------------------------------------------------------- */
 
+namespace {
 template<class DeviceType>
 struct BuildBorderListFunctor {
         typedef DeviceType device_type;
@@ -1582,8 +1621,9 @@ struct BuildBorderListFunctor {
     }
   }
 
-  [[nodiscard]] size_t shmem_size(const int team_size) const { (void) team_size; return 1000u;}
+  [[nodiscard]] size_t shmem_size(const int team_size) const { (void) team_size; return 1000U;}
 };
+}    // namespace
 
 /* ---------------------------------------------------------------------- */
 
@@ -1592,7 +1632,6 @@ void CommBrickKokkos::borders_device() {
   int n,iswap,dim,ineed,twoneed,smax,rmax;
   int nsend,nrecv,sendflag,nfirst,nlast;
   double lo,hi;
-  double *mlo,*mhi;
   MPI_Request request;
 
   ExecutionSpace exec_space = ExecutionSpaceFromDevice<DeviceType>::space;
@@ -1620,13 +1659,14 @@ void CommBrickKokkos::borders_device() {
       //   for later swaps in a dim, only check newly arrived ghosts
       // store sent atom indices in list for use in future timesteps
 
-      if (mode == Comm::SINGLE) {
-        lo = slablo[iswap];
-        hi = slabhi[iswap];
-      } else {
-        mlo = multilo[iswap];
-        mhi = multihi[iswap];
-      }
+      // borders() sends every mode other than Comm::SINGLE down the legacy
+      // path, so only the single-cutoff slab bounds are ever needed here; the
+      // multi cutoffs the commented-out blocks below refer to would have to be
+      // looked up again by whoever implements them
+
+      lo = slablo[iswap];
+      hi = slabhi[iswap];
+
       if (ineed % 2 == 0) {
         nfirst = nlast;
         nlast = atom->nlocal + atom->nghost;
@@ -1913,8 +1953,14 @@ void CommBrickKokkos::grow_recv(int n)
 void CommBrickKokkos::grow_send_kokkos(int n, int flag, ExecutionSpace space)
 {
 
+  // bufextra, not the bare BUFEXTRA constant: CommBrick::exchange() packs one
+  // atom of up to maxexchange doubles beyond maxsend before it grows the
+  // buffer again, and rounding up keeps the truncating division from handing
+  // back less than the caller asked for
+
   maxsend = static_cast<int> (BUFFACTOR * n);
-  int maxsend_border = (maxsend+Comm::BUFEXTRA)/atomKK->avecKK->size_border;
+  int maxsend_border = (maxsend + bufextra + atomKK->avecKK->size_border - 1)/
+    atomKK->avecKK->size_border;
   if (flag) {
     if (space == Device)
       k_buf_send.modify_device();
@@ -1950,7 +1996,8 @@ void CommBrickKokkos::grow_send_kokkos(int n, int flag, ExecutionSpace space)
 void CommBrickKokkos::grow_recv_kokkos(int n, ExecutionSpace /*space*/)
 {
   maxrecv = static_cast<int> (BUFFACTOR * n);
-  int maxrecv_border = (maxrecv+Comm::BUFEXTRA)/atomKK->avecKK->size_border;
+  int maxrecv_border = (maxrecv + Comm::BUFEXTRA + atomKK->avecKK->size_border - 1)/
+    atomKK->avecKK->size_border;
 
   MemoryKokkos::realloc_kokkos(k_buf_recv,"comm:k_buf_recv",maxrecv_border,
     atomKK->avecKK->size_border);
@@ -2011,6 +2058,8 @@ void CommBrickKokkos::grow_swap(int n)
 void CommBrickKokkos::forward_comm_array(int nsize, double **array)
 {
   k_sendlist.sync_host();
+  // CommBrick packs through the raw host pointer buf_send, so drop stale claims
+  k_buf_send.clear_sync_state();
   CommBrick::forward_comm_array(nsize,array);
 }
 
@@ -2026,7 +2075,12 @@ void CommBrickKokkos::forward_comm_array(int nsize, double **array)
 
 #ifdef LMP_KOKKOS_GPU
 namespace LAMMPS_NS {
+template void CommBrickKokkos::forward_comm_device<LMPDeviceType>(Fix *, int);
+template void CommBrickKokkos::reverse_comm_device<LMPDeviceType>(Fix *, int);
 template void CommBrickKokkos::forward_comm_device<LMPHostType>(Fix *, int);
 template void CommBrickKokkos::reverse_comm_device<LMPHostType>(Fix *, int);
+// used directly by PairMLIAPKokkos<LMPDeviceType>
+template void CommBrickKokkos::forward_comm_device<LMPDeviceType>(Pair *, int);
+template void CommBrickKokkos::reverse_comm_device<LMPDeviceType>(Pair *, int);
 }
 #endif

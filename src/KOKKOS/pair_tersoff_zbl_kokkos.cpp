@@ -25,6 +25,7 @@
 #include "force.h"
 #include "kokkos.h"
 #include "math_const.h"
+#include "math_special_kokkos.h"
 #include "memory_kokkos.h"
 #include "neigh_list_kokkos.h"
 #include "neigh_request.h"
@@ -219,6 +220,8 @@ void PairTersoffZBLKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
     ndup_vatom = Kokkos::Experimental::create_scatter_view<Kokkos::Experimental::ScatterSum, Kokkos::Experimental::ScatterNonDuplicated>(d_vatom);
   }
 
+  shift_kk = shift_flag ? static_cast<KK_FLOAT>(shift) : static_cast<KK_FLOAT>(0.0);
+
   copymode = 1;
 
   EV_FLOAT ev;
@@ -324,7 +327,12 @@ void PairTersoffZBLKokkos<DeviceType>::operator()(TagPairTersoffZBLComputeShortN
       const KK_FLOAT delx = xtmp - x(j,0);
       const KK_FLOAT dely = ytmp - x(j,1);
       const KK_FLOAT delz = ztmp - x(j,2);
-      const KK_FLOAT rsq = delx*delx + dely*dely + delz*delz;
+      KK_FLOAT rsq = delx*delx + dely*dely + delz*delz;
+
+      // shift rsq, as in PairTersoff::eval()
+
+      if (shift_flag)
+        rsq += shift_kk*shift_kk + static_cast<KK_FLOAT>(2.0)*Kokkos::sqrt(rsq)*shift_kk;
 
       if (rsq < cutmax_sq) {
         d_neighbors_short(ii,inside) = j;
@@ -384,9 +392,18 @@ void PairTersoffZBLKokkos<DeviceType>::tersoff_zbl_compute(const int &ii, EV_FLO
     const KK_FLOAT delx = xtmp - x(j,0);
     const KK_FLOAT dely = ytmp - x(j,1);
     const KK_FLOAT delz = ztmp - x(j,2);
-    const KK_FLOAT rsq = delx*delx + dely*dely + delz*delz;
+    const KK_FLOAT rsq_orig = delx*delx + dely*dely + delz*delz;
     const int iparam_ij = d_elem3param(itype,jtype,jtype);
     const KK_FLOAT cutsq = static_cast<KK_FLOAT>(d_params(iparam_ij).cutsq);
+
+    // shift rsq and store correction for the force, as in PairTersoff::eval()
+
+    KK_FLOAT rsq = rsq_orig;
+    KK_FLOAT forceshiftfac = static_cast<KK_FLOAT>(1.0);
+    if (shift_flag) {
+      rsq += shift_kk*shift_kk + static_cast<KK_FLOAT>(2.0)*Kokkos::sqrt(rsq_orig)*shift_kk;
+      forceshiftfac = Kokkos::sqrt(rsq/rsq_orig);
+    }
 
     if (rsq > cutsq) continue;
 
@@ -402,7 +419,7 @@ void PairTersoffZBLKokkos<DeviceType>::tersoff_zbl_compute(const int &ii, EV_FLO
 
     // ZBL repulsive portion
 
-    const KK_FLOAT esq = Kokkos::pow(global_e,static_cast<KK_FLOAT>(2.0));
+    const KK_FLOAT esq = MathSpecialKokkos::square(global_e);
     const KK_FLOAT a_ij = (static_cast<KK_FLOAT>(0.8854)*global_a_0) /
             static_cast<KK_FLOAT>(pow(d_params(iparam_ij).Z_i,0.23) + pow(d_params(iparam_ij).Z_j,0.23));
     const KK_FLOAT premult = (static_cast<KK_FLOAT>(d_params(iparam_ij).Z_i) * static_cast<KK_FLOAT>(d_params(iparam_ij).Z_j) * esq)/
@@ -428,6 +445,10 @@ void PairTersoffZBLKokkos<DeviceType>::tersoff_zbl_compute(const int &ii, EV_FLO
       eng = (static_cast<KK_FLOAT>(1.0) - fermi_k(d_params(iparam_ij),r)) * eng_z +
               fermi_k(d_params(iparam_ij),r) * eng_t;
 
+    // correct force for shift in rsq
+
+    if (shift_flag) frep *= forceshiftfac;
+
     f_x += static_cast<KK_ACC_FLOAT>(delx*frep);
     f_y += static_cast<KK_ACC_FLOAT>(dely*frep);
     f_z += static_cast<KK_ACC_FLOAT>(delz*frep);
@@ -450,13 +471,23 @@ void PairTersoffZBLKokkos<DeviceType>::tersoff_zbl_compute(const int &ii, EV_FLO
     const KK_FLOAT delx1 = xtmp - x(j,0);
     const KK_FLOAT dely1 = ytmp - x(j,1);
     const KK_FLOAT delz1 = ztmp - x(j,2);
-    const KK_FLOAT rsq1 = delx1*delx1 + dely1*dely1 + delz1*delz1;
+    const KK_FLOAT rsq1_orig = delx1*delx1 + dely1*dely1 + delz1*delz1;
     const int iparam_ij = d_elem3param(itype,jtype,jtype);
     const KK_FLOAT cutsq1 = static_cast<KK_FLOAT>(d_params(iparam_ij).cutsq);
+
+    // shift rsq, as in PairTersoff::eval()
+
+    KK_FLOAT rsq1 = rsq1_orig;
+    if (shift_flag)
+      rsq1 += shift_kk*shift_kk + static_cast<KK_FLOAT>(2.0)*Kokkos::sqrt(rsq1_orig)*shift_kk;
 
     KK_FLOAT bo_ij = 0.0;
     if (rsq1 > cutsq1) continue;
     const KK_FLOAT rij = Kokkos::sqrt(rsq1);
+
+    // distance without the shift, used for the 1/r factors and unit vectors
+
+    const KK_FLOAT rij_orig = shift_flag ? rij - shift_kk : rij;
 
     for (int kk = 0; kk < jnum; kk++) {
       if (jj == kk) continue;
@@ -466,9 +497,14 @@ void PairTersoffZBLKokkos<DeviceType>::tersoff_zbl_compute(const int &ii, EV_FLO
       const KK_FLOAT delx2 = xtmp - x(k,0);
       const KK_FLOAT dely2 = ytmp - x(k,1);
       const KK_FLOAT delz2 = ztmp - x(k,2);
-      const KK_FLOAT rsq2 = delx2*delx2 + dely2*dely2 + delz2*delz2;
+      KK_FLOAT rsq2 = delx2*delx2 + dely2*dely2 + delz2*delz2;
       const int iparam_ijk = d_elem3param(itype,jtype,ktype);
       const KK_FLOAT cutsq2 = static_cast<KK_FLOAT>(d_params(iparam_ijk).cutsq);
+
+      // shift rsq, as in PairTersoff::eval()
+
+      if (shift_flag)
+        rsq2 += shift_kk*shift_kk + static_cast<KK_FLOAT>(2.0)*Kokkos::sqrt(rsq2)*shift_kk;
 
       if (rsq2 > cutsq2) continue;
       const KK_FLOAT rik = Kokkos::sqrt(rsq2);
@@ -479,9 +515,10 @@ void PairTersoffZBLKokkos<DeviceType>::tersoff_zbl_compute(const int &ii, EV_FLO
 
     const KK_FLOAT fa = ters_fa_k(d_params(iparam_ij),rij);
     const KK_FLOAT dfa = ters_dfa(d_params(iparam_ij),rij);
-    const KK_FLOAT bij = ters_bij_k(d_params(iparam_ij),bo_ij);
-    const KK_FLOAT fatt = -static_cast<KK_FLOAT>(0.5)*bij * dfa / rij;
-    const KK_FLOAT prefactor = static_cast<KK_FLOAT>(0.5)*fa * ters_dbij(d_params(iparam_ij),bo_ij);
+    KK_FLOAT bij, dbij;
+    ters_bij_k_and_ters_dbij(d_params(iparam_ij),bo_ij,bij,dbij);
+    const KK_FLOAT fatt = -static_cast<KK_FLOAT>(0.5)*bij * dfa / rij_orig;
+    const KK_FLOAT prefactor = static_cast<KK_FLOAT>(0.5)*fa * dbij;
 
     f_x += static_cast<KK_ACC_FLOAT>(delx1*fatt);
     f_y += static_cast<KK_ACC_FLOAT>(dely1*fatt);
@@ -507,9 +544,14 @@ void PairTersoffZBLKokkos<DeviceType>::tersoff_zbl_compute(const int &ii, EV_FLO
       const KK_FLOAT delx2 = xtmp - x(k,0);
       const KK_FLOAT dely2 = ytmp - x(k,1);
       const KK_FLOAT delz2 = ztmp - x(k,2);
-      const KK_FLOAT rsq2 = delx2*delx2 + dely2*dely2 + delz2*delz2;
+      KK_FLOAT rsq2 = delx2*delx2 + dely2*dely2 + delz2*delz2;
       const int iparam_ijk = d_elem3param(itype,jtype,ktype);
       const KK_FLOAT cutsq2 = static_cast<KK_FLOAT>(d_params(iparam_ijk).cutsq);
+
+      // shift rsq, as in PairTersoff::eval()
+
+      if (shift_flag)
+        rsq2 += shift_kk*shift_kk + static_cast<KK_FLOAT>(2.0)*Kokkos::sqrt(rsq2)*shift_kk;
 
       if (rsq2 > cutsq2) continue;
       const KK_FLOAT rik = Kokkos::sqrt(rsq2);
@@ -645,7 +687,12 @@ KK_FLOAT PairTersoffZBLKokkos<DeviceType>::bondorder(const Param& param,
 {
   KK_FLOAT arg, ex_delr;
 
-  const KK_FLOAT costheta = (dx1*dx2 + dy1*dy2 + dz1*dz2)/(rij*rik);
+  // the unit vectors are built from the unshifted distances, as in PairTersoff::eval()
+
+  const KK_FLOAT rij_orig = shift_flag ? rij - shift_kk : rij;
+  const KK_FLOAT rik_orig = shift_flag ? rik - shift_kk : rik;
+
+  const KK_FLOAT costheta = (dx1*dx2 + dy1*dy2 + dz1*dz2)/(rij_orig*rik_orig);
 
   const KK_FLOAT paramtmp = static_cast<KK_FLOAT>(param.lam3) * (rij-rik);
   if (int(param.powerm) == 3) arg = paramtmp*paramtmp*paramtmp;//pow(param.lam3 * (rij-rik),3.0);
@@ -726,11 +773,11 @@ KK_FLOAT PairTersoffZBLKokkos<DeviceType>::ters_bij_k(const Param& param, const 
   const KK_FLOAT powern_kk = static_cast<KK_FLOAT>(param.powern);
   if (tmp > static_cast<KK_FLOAT>(param.c1)) return static_cast<KK_FLOAT>(1.0)/Kokkos::sqrt(tmp);
   if (tmp > static_cast<KK_FLOAT>(param.c2))
-    return (static_cast<KK_FLOAT>(1.0) - Kokkos::pow(tmp,-powern_kk) / (static_cast<KK_FLOAT>(2.0)*powern_kk))/Kokkos::sqrt(tmp);
+    return (static_cast<KK_FLOAT>(1.0) - MathSpecialKokkos::powauto(tmp,-powern_kk) / (static_cast<KK_FLOAT>(2.0)*powern_kk))/Kokkos::sqrt(tmp);
   if (tmp < static_cast<KK_FLOAT>(param.c4)) return 1.0;
   if (tmp < static_cast<KK_FLOAT>(param.c3))
-    return static_cast<KK_FLOAT>(1.0) - Kokkos::pow(tmp,powern_kk)/(static_cast<KK_FLOAT>(2.0)*powern_kk);
-  return Kokkos::pow(static_cast<KK_FLOAT>(1.0) + Kokkos::pow(tmp,powern_kk), static_cast<KK_FLOAT>(-1.0)/(static_cast<KK_FLOAT>(2.0)*powern_kk));
+    return static_cast<KK_FLOAT>(1.0) - MathSpecialKokkos::powauto(tmp,powern_kk)/(static_cast<KK_FLOAT>(2.0)*powern_kk);
+  return Kokkos::pow(static_cast<KK_FLOAT>(1.0) + MathSpecialKokkos::powauto(tmp,powern_kk), static_cast<KK_FLOAT>(-1.0)/(static_cast<KK_FLOAT>(2.0)*powern_kk));
 }
 
 /* ---------------------------------------------------------------------- */
@@ -749,13 +796,37 @@ KK_FLOAT PairTersoffZBLKokkos<DeviceType>::ters_dbij(const Param& param, const K
            // error in negligible 2nd term fixed 2/21/2022
            // (1.0 - 0.5*(1.0 +  1.0/(2.0*param.powern)) *
            (static_cast<KK_FLOAT>(1.0) - (static_cast<KK_FLOAT>(1.0) + static_cast<KK_FLOAT>(1.0)/(static_cast<KK_FLOAT>(2.0)*powern_kk)) *
-           Kokkos::pow(tmp,-powern_kk)));
+           MathSpecialKokkos::powauto(tmp,-powern_kk)));
   if (tmp < static_cast<KK_FLOAT>(param.c4)) return 0.0;
   if (tmp < static_cast<KK_FLOAT>(param.c3))
-    return -static_cast<KK_FLOAT>(0.5)*static_cast<KK_FLOAT>(param.beta) * Kokkos::pow(tmp,powern_kk-static_cast<KK_FLOAT>(1.0));
+    return -static_cast<KK_FLOAT>(0.5)*static_cast<KK_FLOAT>(param.beta) * MathSpecialKokkos::powauto(tmp,powern_kk-static_cast<KK_FLOAT>(1.0));
 
-  const KK_FLOAT tmp_n = Kokkos::pow(tmp,powern_kk);
+  const KK_FLOAT tmp_n = MathSpecialKokkos::powauto(tmp,powern_kk);
   return -static_cast<KK_FLOAT>(0.5) * Kokkos::pow(static_cast<KK_FLOAT>(1.0)+tmp_n, -static_cast<KK_FLOAT>(1.0)-(static_cast<KK_FLOAT>(1.0)/(static_cast<KK_FLOAT>(2.0)*powern_kk)))*tmp_n / bo;
+}
+
+/* ----------------------------------------------------------------------
+   bond order and its derivative together: outside the asymptotic ranges
+   the derivative reuses the powers of the bond order, x^(a-1) = x^a / x
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+// NOLINTNEXTLINE
+KOKKOS_INLINE_FUNCTION
+void PairTersoffZBLKokkos<DeviceType>::ters_bij_k_and_ters_dbij(const Param& param, const KK_FLOAT &bo, KK_FLOAT &bij, KK_FLOAT &dbij) const
+{
+  const KK_FLOAT tmp = static_cast<KK_FLOAT>(param.beta) * bo;
+  if ((tmp > static_cast<KK_FLOAT>(param.c2)) || (tmp < static_cast<KK_FLOAT>(param.c3))) {
+    bij = ters_bij_k(param,bo);
+    dbij = ters_dbij(param,bo);
+    return;
+  }
+
+  const KK_FLOAT powern_kk = static_cast<KK_FLOAT>(param.powern);
+  const KK_FLOAT tmp_n = MathSpecialKokkos::powauto(tmp,powern_kk);
+  const KK_FLOAT onetmp_n = static_cast<KK_FLOAT>(1.0) + tmp_n;
+  bij = Kokkos::pow(onetmp_n, static_cast<KK_FLOAT>(-1.0)/(static_cast<KK_FLOAT>(2.0)*powern_kk));
+  dbij = -static_cast<KK_FLOAT>(0.5) * bij / onetmp_n * tmp_n / bo;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -778,11 +849,11 @@ void PairTersoffZBLKokkos<DeviceType>::ters_dthb(
   delrik[0] = dx2; delrik[1] = dy2; delrik[2] = dz2;
 
   //rij = sqrt(rsq1);
-  rijinv = static_cast<KK_FLOAT>(1.0)/rij;
+  rijinv = static_cast<KK_FLOAT>(1.0)/(shift_flag ? rij - shift_kk : rij);
   vec3_scale(rijinv,delrij,rij_hat);
 
   //rik = sqrt(rsq2);
-  rikinv = static_cast<KK_FLOAT>(1.0)/rik;
+  rikinv = static_cast<KK_FLOAT>(1.0)/(shift_flag ? rik - shift_kk : rik);
   vec3_scale(rikinv,delrik,rik_hat);
 
   // from PairTersoffZBL::ters_zetaterm_d
@@ -851,10 +922,10 @@ void PairTersoffZBLKokkos<DeviceType>::ters_dthbj(
   delrij[0] = dx1; delrij[1] = dy1; delrij[2] = dz1;
   delrik[0] = dx2; delrik[1] = dy2; delrik[2] = dz2;
 
-  rijinv = static_cast<KK_FLOAT>(1.0)/rij;
+  rijinv = static_cast<KK_FLOAT>(1.0)/(shift_flag ? rij - shift_kk : rij);
   vec3_scale(rijinv,delrij,rij_hat);
 
-  rikinv = static_cast<KK_FLOAT>(1.0)/rik;
+  rikinv = static_cast<KK_FLOAT>(1.0)/(shift_flag ? rik - shift_kk : rik);
   vec3_scale(rikinv,delrik,rik_hat);
 
   KK_FLOAT gijk,dgijk,ex_delr,dex_delr,fc,dfc,cos,tmp;
@@ -914,10 +985,10 @@ void PairTersoffZBLKokkos<DeviceType>::ters_dthbk(
   delrij[0] = dx1; delrij[1] = dy1; delrij[2] = dz1;
   delrik[0] = dx2; delrik[1] = dy2; delrik[2] = dz2;
 
-  rijinv = static_cast<KK_FLOAT>(1.0)/rij;
+  rijinv = static_cast<KK_FLOAT>(1.0)/(shift_flag ? rij - shift_kk : rij);
   vec3_scale(rijinv,delrij,rij_hat);
 
-  rikinv = static_cast<KK_FLOAT>(1.0)/rik;
+  rikinv = static_cast<KK_FLOAT>(1.0)/(shift_flag ? rik - shift_kk : rik);
   vec3_scale(rikinv,delrik,rik_hat);
 
   KK_FLOAT gijk,dgijk,ex_delr,dex_delr,fc,dfc,cos,tmp;
@@ -977,8 +1048,8 @@ KK_FLOAT PairTersoffZBLKokkos<DeviceType>::fermi_d_k(const Param& param, const K
   const KK_FLOAT ZBLcut_kk = static_cast<KK_FLOAT>(param.ZBLcut);
   return ZBLexpscale_kk * Kokkos::exp(-ZBLexpscale_kk *
          (r - ZBLcut_kk)) /
-         Kokkos::pow(static_cast<KK_FLOAT>(1.0) + Kokkos::exp(-ZBLexpscale_kk *
-         (r - ZBLcut_kk)),static_cast<KK_FLOAT>(2.0));
+         MathSpecialKokkos::square(static_cast<KK_FLOAT>(1.0) + Kokkos::exp(-ZBLexpscale_kk *
+         (r - ZBLcut_kk)));
 }
 
 /* ---------------------------------------------------------------------- */

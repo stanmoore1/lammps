@@ -139,7 +139,7 @@ void FixRxKokkos<DeviceType>::init()
   if (pairDPDE == nullptr)
     error->all(FLERR, Error::NOLASTLINE, "Must use pair_style dpd/fdt/energy with fix rx");
 
-  pairDPDEKK = dynamic_cast<decltype(pairDPDEKK)>(pairDPDE);
+  pairDPDEKK = PairDPDfdtEnergyKokkos<DeviceType>::cast(pairDPDE);
   if (pairDPDEKK == nullptr)
     error->all(FLERR, Error::NOLASTLINE, "Must use pair_style dpd/fdt/energy/kk with fix rx/kk");
 
@@ -1369,21 +1369,21 @@ void FixRxKokkos<DeviceType>::solve_reactions(const int /*vflag*/, const bool is
 #define _template_switch(_wtflag, _localTempFlag) {                               \
       if (neighflag == HALF) {                                                    \
         if (newton_pair) {                                                        \
-          computeLocalTemperature<_wtflag, _localTempFlag, true , HALF> ();       \
+          computeLocalTemperatureKokkos<_wtflag, _localTempFlag, true , HALF> ();       \
         } else {                                                                  \
-          computeLocalTemperature<_wtflag, _localTempFlag, false, HALF> ();       \
+          computeLocalTemperatureKokkos<_wtflag, _localTempFlag, false, HALF> ();       \
         }                                                                         \
       } else if (neighflag == HALFTHREAD) {                                       \
         if (newton_pair) {                                                        \
-          computeLocalTemperature<_wtflag, _localTempFlag, true , HALFTHREAD> (); \
+          computeLocalTemperatureKokkos<_wtflag, _localTempFlag, true , HALFTHREAD> (); \
         } else {                                                                  \
-          computeLocalTemperature<_wtflag, _localTempFlag, false, HALFTHREAD> (); \
+          computeLocalTemperatureKokkos<_wtflag, _localTempFlag, false, HALFTHREAD> (); \
         }                                                                         \
       } else if (neighflag == FULL) {                                             \
         if (newton_pair)  {                                                       \
-          computeLocalTemperature<_wtflag, _localTempFlag, true , FULL> ();       \
+          computeLocalTemperatureKokkos<_wtflag, _localTempFlag, true , FULL> ();       \
         } else {                                                                  \
-          computeLocalTemperature<_wtflag, _localTempFlag, false, FULL> ();       \
+          computeLocalTemperatureKokkos<_wtflag, _localTempFlag, false, FULL> ();       \
         }                                                                         \
       }                                                                           \
     }
@@ -1769,7 +1769,7 @@ void FixRxKokkos<DeviceType>::operator()(Tag_FixRxKokkos_2ndPairOperator<WT_FLAG
 
 template <typename DeviceType>
   template <int WT_FLAG, int LOCAL_TEMP_FLAG, bool NEWTON_PAIR, int NEIGHFLAG>
-void FixRxKokkos<DeviceType>::computeLocalTemperature()
+void FixRxKokkos<DeviceType>::computeLocalTemperatureKokkos()
 {
   d_x        = atomKK->k_x.view<DeviceType>();
   d_type     = atomKK->k_type.view<DeviceType>();
@@ -2020,6 +2020,20 @@ void FixRxKokkos<DeviceType>::unpack_reverse_comm(int n, int *list, double *buf)
   // Signal that the host view has been modified.
   k_dpdThetaLocal.modify_host();
   k_sumWeights.   modify_host();
+}
+
+/* ----------------------------------------------------------------------
+   convert a pointer to the base class into one to this class, nullptr if
+   it points to an instance of another class.  this must be done here,
+   where the class is explicitly instantiated: elsewhere the dynamic_cast
+   uses a hidden local copy of the type information with the C++ ABI of
+   macOS on arm64, so the linker warns about different visibility settings
+------------------------------------------------------------------------- */
+
+template <typename DeviceType>
+FixRxKokkos<DeviceType> *FixRxKokkos<DeviceType>::cast(Fix *ptr)
+{
+  return dynamic_cast<FixRxKokkos<DeviceType> *>(ptr);
 }
 
 namespace LAMMPS_NS {

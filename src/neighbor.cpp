@@ -914,10 +914,10 @@ int Neighbor::init_pair()
 
   nlist = nrequest;
 
-  lists = new NeighList*[nrequest];
+  lists = new NeighList*[nrequest]();
   neigh_bin = new NBin*[nrequest]();
   neigh_stencil = new NStencil*[nrequest]();
-  neigh_pair = new NPair*[nrequest];
+  neigh_pair = new NPair*[nrequest]();
 
   // allocate new lists
   // pass list ptr back to requestor (except for Command class)
@@ -1914,7 +1914,7 @@ void Neighbor::print_pairwise_info()
           out += fmt::format(", skip from ({})", rq->skiplist + 1);
       }
     }
-    out += "\n";
+    out += '\n';
 
     // list of neigh list attributes
 
@@ -1945,7 +1945,7 @@ void Neighbor::print_pairwise_info()
       if (rq->cut_fixed) out += fmt::format(", cut fixed {}", rq->cut_fixed);
     }
     if (rq->off2on) out += ", off2on";
-    out += "\n";
+    out += '\n';
 
     out += "      ";
     if (lists[i]->pair_method == 0) out += "pair build: none\n";
@@ -2388,6 +2388,21 @@ NeighRequest *Neighbor::add_request(Command *requestor, const char *style, int f
   req->command_style = style;
   req->apply_flags(flags);
   return req;
+}
+
+/* ----------------------------------------------------------------------
+   delete all neighbor list requests after the first nkeep ones
+------------------------------------------------------------------------- */
+
+void Neighbor::discard_requests(int nkeep)
+{
+  if (nkeep < 0) return;
+
+  for (int i = nkeep; i < nrequest; i++) {
+    delete requests[i];
+    requests[i] = nullptr;
+  }
+  if (nkeep < nrequest) nrequest = nkeep;
 }
 
 // set neighbor list request OpenMP flag

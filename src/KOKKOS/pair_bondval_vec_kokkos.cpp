@@ -24,6 +24,7 @@
 #include "error.h"
 #include "force.h"
 #include "kokkos.h"
+#include "math_special_kokkos.h"
 #include "memory_kokkos.h"
 #include "neigh_list_kokkos.h"
 #include "neigh_request.h"
@@ -331,18 +332,6 @@ void PairBondValVecKokkos<DeviceType>::allocate()
 }
 
 /* ----------------------------------------------------------------------
-   global settings
-------------------------------------------------------------------------- */
-
-template<class DeviceType>
-void PairBondValVecKokkos<DeviceType>::settings(int narg, char **arg)
-{
-  if (narg > 3) error->all(FLERR,"Illegal pair_style command");
-
-  PairBondValVec::settings(2,arg);
-}
-
-/* ----------------------------------------------------------------------
    init specific to this pair style
 ------------------------------------------------------------------------- */
 
@@ -559,7 +548,7 @@ void PairBondValVecKokkos<DeviceType>::operator()(TagPairBondValVecKernelA<NEIGH
     if (rsq < (d_cutsq(itype,jtype))) {
       KK_FLOAT recip = static_cast<KK_FLOAT>(1.0)/Kokkos::sqrt(rsq);
 
-      const KK_FLOAT Aij = Kokkos::pow((params(itype,jtype).r0)*recip,(params(itype,jtype).alpha))*recip;
+      const KK_FLOAT Aij = MathSpecialKokkos::powauto((params(itype,jtype).r0)*recip,(params(itype,jtype).alpha))*recip;
       s0xtmp += static_cast<KK_ACC_FLOAT>(Aij * (delx));
       s0ytmp += static_cast<KK_ACC_FLOAT>(Aij * (dely));
       s0ztmp += static_cast<KK_ACC_FLOAT>(Aij * (delz));
@@ -598,11 +587,9 @@ void PairBondValVecKokkos<DeviceType>::operator()(TagPairBondValVecKernelB<EFLAG
   d_Di(i,0) = (params(itype,itype).bvvsparam)*power_global_kk*static_cast<KK_FLOAT>(2.0)*s0x_kk*s;
   d_Di(i,1) = (params(itype,itype).bvvsparam)*power_global_kk*static_cast<KK_FLOAT>(2.0)*s0y_kk*s;
   d_Di(i,2) = (params(itype,itype).bvvsparam)*power_global_kk*static_cast<KK_FLOAT>(2.0)*s0z_kk*s;
-  //printf("i: %d, d_Di(i,0): %f, d_Di(i,1): %f, d_Di(i,2): %f\n", i, d_Di(i,0), d_Di(i,1), d_Di(i,2));
 
   if (EFLAG) {
     KK_FLOAT phi = (params(itype,itype).bvvsparam)*ss;
-    //printf("i: %d, phi: %f", i, phi);
     if (eflag_global) ev.evdwl += static_cast<KK_ACC_FLOAT>(phi);
     if (eflag_atom) d_eatom[i] += static_cast<KK_ACC_FLOAT>(phi);
   }
@@ -651,7 +638,7 @@ void PairBondValVecKokkos<DeviceType>::operator()(TagPairBondValVecKernelAB<EFLA
 
     if (rsq < (d_cutsq(itype,jtype))) {
       KK_FLOAT recip = static_cast<KK_FLOAT>(1.0)/Kokkos::sqrt(rsq);
-      const KK_FLOAT Aij = Kokkos::pow((params(itype,jtype).r0)*recip,(params(itype,jtype).alpha))*recip;
+      const KK_FLOAT Aij = MathSpecialKokkos::powauto((params(itype,jtype).r0)*recip,(params(itype,jtype).alpha))*recip;
       s0xtmp += static_cast<KK_ACC_FLOAT>(Aij * (delx));
       s0ytmp += static_cast<KK_ACC_FLOAT>(Aij * (dely));
       s0ztmp += static_cast<KK_ACC_FLOAT>(Aij * (delz));
@@ -726,7 +713,7 @@ void PairBondValVecKokkos<DeviceType>::operator()(TagPairBondValVecKernelC<NEIGH
       const KK_FLOAT r = Kokkos::sqrt(rsq);
       const KK_FLOAT recip = static_cast<KK_FLOAT>(1.0)/r;
       const KK_FLOAT recip2 = recip*recip;
-      const KK_FLOAT Aij = Kokkos::pow((params(itype,jtype).r0)*recip,(params(itype,jtype).alpha))*recip;
+      const KK_FLOAT Aij = MathSpecialKokkos::powauto((params(itype,jtype).r0)*recip,(params(itype,jtype).alpha))*recip;
       const KK_FLOAT Eij = ((params(itype,jtype).alpha)+static_cast<KK_FLOAT>(1.0))*recip2;
 
       KK_FLOAT fx = (d_Di(j,0)-d_Di(i,0))*Aij

@@ -616,12 +616,12 @@ void CommBrickDirect::forward_comm(int /*dummy*/)
   // unpack each message as it arrives
 
   if (npost == 0) {
-    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
     return;
   }
 
   if (comm_x_only) {
-    MPI_Waitall(npost,requests,MPI_STATUS_IGNORE);
+    MPI_Waitall(npost,requests,MPI_STATUSES_IGNORE);
   } else if (ghost_velocity) {
     for (int ipost = 0; ipost < npost; ipost++) {
       MPI_Waitany(npost,requests,&irecv,MPI_STATUS_IGNORE);
@@ -638,7 +638,7 @@ void CommBrickDirect::forward_comm(int /*dummy*/)
     }
   }
 
-  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
 }
 
 /* ----------------------------------------------------------------------
@@ -720,7 +720,7 @@ void CommBrickDirect::reverse_comm()
   // unpack each message as it arrives
 
   if (npost == 0) {
-    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
     return;
   }
 
@@ -731,7 +731,7 @@ void CommBrickDirect::reverse_comm()
     avec->unpack_reverse(sendnum_direct[iswap],sendlist_direct[iswap],&buf_recv_direct[offset]);
   }
 
-  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
 }
 
 /* ----------------------------------------------------------------------
@@ -913,7 +913,7 @@ void CommBrickDirect::borders_comm()
     }
   }
 
-  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
 }
 
 /* ----------------------------------------------------------------------
@@ -975,7 +975,7 @@ void CommBrickDirect::borders()
     recvnum_direct[iswap] = sendnum_direct[iswap];
   }
 
-  MPI_Waitall(npost,requests,MPI_STATUS_IGNORE);
+  MPI_Waitall(npost,requests,MPI_STATUSES_IGNORE);
 
   // set nghost = sum of recnum_direct over swaps
   // set firstrecv_direct = index to 1st ghost atom in each swap receive
@@ -1119,7 +1119,7 @@ void CommBrickDirect::forward_comm(Pair *pair, int size)
   // unpack each message as it arrives
 
   if (npost == 0) {
-    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
     return;
   }
 
@@ -1130,7 +1130,7 @@ void CommBrickDirect::forward_comm(Pair *pair, int size)
     pair->unpack_forward_comm(recvnum_direct[iswap],firstrecv_direct[iswap],&buf_recv_direct[offset]);
   }
 
-  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
 }
 
 /* ----------------------------------------------------------------------
@@ -1195,7 +1195,7 @@ void CommBrickDirect::reverse_comm(Pair *pair, int size)
   // unpack each message as it arrives
 
   if (npost == 0) {
-    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
     return;
   }
 
@@ -1206,7 +1206,7 @@ void CommBrickDirect::reverse_comm(Pair *pair, int size)
     pair->unpack_reverse_comm(sendnum_direct[iswap],sendlist_direct[iswap],&buf_recv_direct[offset]);
   }
 
-  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
 }
 
 /* ----------------------------------------------------------------------
@@ -1299,7 +1299,7 @@ void CommBrickDirect::forward_comm(Fix *fix, int size)
   // unpack each message as it arrives
 
   if (npost == 0) {
-    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
     return;
   }
 
@@ -1310,7 +1310,7 @@ void CommBrickDirect::forward_comm(Fix *fix, int size)
     fix->unpack_forward_comm(recvnum_direct[iswap],firstrecv_direct[iswap],&buf_recv_direct[offset]);
   }
 
-  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
 }
 
 /* ----------------------------------------------------------------------
@@ -1379,7 +1379,7 @@ void CommBrickDirect::reverse_comm(Fix *fix, int size)
   // unpack each message as it arrives
 
   if (npost == 0) {
-    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
     return;
   }
 
@@ -1390,7 +1390,7 @@ void CommBrickDirect::reverse_comm(Fix *fix, int size)
     fix->unpack_reverse_comm(sendnum_direct[iswap],sendlist_direct[iswap],&buf_recv_direct[offset]);
   }
 
-  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
 }
 
 /* ----------------------------------------------------------------------
@@ -1469,7 +1469,7 @@ void CommBrickDirect::forward_comm(Compute *compute, int size)
   // unpack each message as it arrives
 
   if (npost == 0) {
-    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
     return;
   }
 
@@ -1480,7 +1480,7 @@ void CommBrickDirect::forward_comm(Compute *compute, int size)
     compute->unpack_forward_comm(recvnum_direct[iswap],firstrecv_direct[iswap],&buf_recv_direct[offset]);
   }
 
-  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
 }
 
 /* ----------------------------------------------------------------------
@@ -1545,7 +1545,7 @@ void CommBrickDirect::reverse_comm(Compute *compute, int size)
   // unpack each message as it arrives
 
   if (npost == 0) {
-    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
     return;
   }
 
@@ -1556,7 +1556,7 @@ void CommBrickDirect::reverse_comm(Compute *compute, int size)
     compute->unpack_reverse_comm(sendnum_direct[iswap],sendlist_direct[iswap],&buf_recv_direct[offset]);
   }
 
-  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
 }
 
 /* ----------------------------------------------------------------------
@@ -1623,7 +1623,7 @@ void CommBrickDirect::forward_comm(Dump *dump, int size)
   // unpack each message as it arrives
 
   if (npost == 0) {
-    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
     return;
   }
 
@@ -1634,7 +1634,7 @@ void CommBrickDirect::forward_comm(Dump *dump, int size)
     dump->unpack_forward_comm(recvnum_direct[iswap],firstrecv_direct[iswap],&buf_recv_direct[offset]);
   }
 
-  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
 }
 
 /* ----------------------------------------------------------------------
@@ -1699,7 +1699,7 @@ void CommBrickDirect::reverse_comm(Dump *dump, int size)
   // unpack each message as it arrives
 
   if (npost == 0) {
-    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
     return;
   }
 
@@ -1710,7 +1710,7 @@ void CommBrickDirect::reverse_comm(Dump *dump, int size)
     dump->unpack_reverse_comm(sendnum_direct[iswap],sendlist_direct[iswap],&buf_recv_direct[offset]);
   }
 
-  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
 }
 
 /* ----------------------------------------------------------------------
@@ -1785,7 +1785,7 @@ void CommBrickDirect::forward_comm_array(int nsize, double **array)
   // unpack each message as it arrives
 
   if (npost == 0) {
-    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+    if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
     return;
   }
 
@@ -1803,7 +1803,7 @@ void CommBrickDirect::forward_comm_array(int nsize, double **array)
     }
   }
 
-  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUS_IGNORE);
+  if (nsendpost) MPI_Waitall(nsendpost,send_requests,MPI_STATUSES_IGNORE);
 }
 
 /* ----------------------------------------------------------------------

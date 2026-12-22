@@ -19,6 +19,10 @@
 #include "remap_kokkos.h"
 #include "fftdata_kokkos.h"
 
+#if defined(FFT_KOKKOS_KISS)
+#include "kissfft_kokkos.h"
+#endif
+
 namespace LAMMPS_NS {
 
 #if defined(FFT_KOKKOS_MKL_GPU)
@@ -73,10 +77,12 @@ struct fft_plan_3d_kokkos {
   cufftHandle plan_fast;
   cufftHandle plan_mid;
   cufftHandle plan_slow;
+  bool have_fast, have_mid, have_slow;    // which of the plans were created
 #elif defined(FFT_KOKKOS_HIPFFT)
   hipfftHandle plan_fast;
   hipfftHandle plan_mid;
   hipfftHandle plan_slow;
+  bool have_fast, have_mid, have_slow;    // which of the plans were created
 #else
   kiss_fft_state_kokkos<DeviceType> cfg_fast_forward;
   kiss_fft_state_kokkos<DeviceType> cfg_fast_backward;
@@ -103,11 +109,11 @@ class FFT3dKokkos : protected Pointers {
   void timing1d(typename FFT_AT::t_FFT_SCALAR_1d, int, int);
 
  private:
-  struct fft_plan_3d_kokkos<DeviceType> *plan;
-  RemapKokkos<DeviceType> *remapKK;
+  struct fft_plan_3d_kokkos<DeviceType> *plan = nullptr;
+  RemapKokkos<DeviceType> *remapKK = nullptr;
 
 #ifdef FFT_KOKKOS_KISS
-  KissFFTKokkos<DeviceType> *kissfftKK;
+  KissFFTKokkos<DeviceType> *kissfftKK = nullptr;
 #endif
 
   void fft_3d_kokkos(typename FFT_AT::t_FFT_DATA_1d, typename FFT_AT::t_FFT_DATA_1d, int, struct fft_plan_3d_kokkos<DeviceType> *);

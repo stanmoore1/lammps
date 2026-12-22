@@ -99,7 +99,7 @@ command-line flags, holds the factory of commands and creates and
 initializes an instance of the Variable class.
 
 To execute a command, a specific class instance, derived from
-:cpp:class:`Command`, is created, then its ``command()`` member
+:cpp:class:`!Command`, is created, then its ``command()`` member
 function executed, and finally the class instance is deleted.
 
 \endverbatim
@@ -650,10 +650,11 @@ void Input::substitute(char *&str, char *&str2, int &max, int &max2, int flag)
           *fmtflag='\0';
         }
 
-        // quick check for proper format string
+        // check that the format string matches the floating point value
 
-        if (!utils::strmatch(fmtstr,R"(%[0-9 ]*\.[0-9]+[efgEFG])"))
-          error->all(FLERR,"Incorrect conversion in format string {}", fmtstr);
+        auto errmsg = utils::check_format(fmtstr, utils::FmtArg::FLOAT);
+        if (!errmsg.empty())
+          error->all(FLERR,"Invalid format string in immediate variable: {}", errmsg);
 
         immediate = utils::sprintf(fmtstr, variable->compute_equal(var));
         value = immediate.c_str();
@@ -1058,7 +1059,8 @@ void Input::include()
 
     infile = fopen(line,"r");
     if (infile == nullptr)
-      error->one(FLERR, Error::ARGZERO, "Cannot open input script {}: {}", line, utils::getsyserror());
+      error->one(FLERR, Error::NOLASTLINE, "Cannot open input script in 'include {}' command: {}",
+                 line, utils::getsyserror());
 
     infiles[nfile++] = infile;
   }
@@ -1286,14 +1288,15 @@ void Input::shell()
   } else if (strcmp(arg[0],"mv") == 0) {
     if (narg != 3) error->all(FLERR,"Illegal shell command: expected 3 argument but found {}", narg);
     if (me == 0) {
-      if (std::filesystem::is_directory(arg[2])) {
-        if (system(fmt::format("mv {} {}", arg[1], arg[2]).c_str()))
-          error->warning(FLERR,"Shell command 'mv {} {}' returned with non-zero status", arg[1], arg[2]);
-      } else {
-        if (rename(arg[1],arg[2]) < 0) {
+      // wildcards may match multiple files and thus are only supported with a folder as destination
+      std::error_code ec;
+      std::vector<std::string> files;
+      if (std::filesystem::is_directory(arg[2], ec)) files = platform::glob(arg[1]);
+      if (files.empty()) files.emplace_back(arg[1]);
+      for (const auto &file : files) {
+        if (platform::move(file, arg[2]) < 0)
           error->warning(FLERR, "Shell command 'mv {} {}' failed with error '{}'",
-                         arg[1],arg[2],utils::getsyserror());
-        }
+                         file, arg[2], utils::getsyserror());
       }
     }
   } else if (strcmp(arg[0],"rm") == 0) {
@@ -1340,7 +1343,7 @@ void Input::shell()
     if (me == 0) {
       std::string cmd = arg[0];
       for (int i = 1; i < narg; i++) {
-        cmd += " ";
+        cmd += ' ';
         cmd += arg[i];
       }
 
@@ -1764,6 +1767,20 @@ void Input::package()
     if (!modify->check_package("OMP"))
       error->all(FLERR, Error::ARGZERO, "Package omp command without OPENMP package installed");
 
+    // styles with OpenMP support keep a pointer to the existing fix package_omp,
+    // so it cannot be replaced while any of them is defined
+
+    auto *fixomp = modify->get_fix_by_id("package_omp");
+    if (fixomp) {
+      int dim = 0;
+      const auto *styles = (const char *) fixomp->extract("styles_in_use", dim);
+      if (styles && styles[0])
+        error->all(FLERR, Error::ARGZERO,
+                   "Cannot change OPENMP package settings while styles with OpenMP support are "
+                   "defined: {}. Reset those styles first (e.g. with 'pair_style none') or use "
+                   "the package omp command before defining them", styles);
+    }
+
     std::string fixcmd = "package_omp all OMP";
     for (int i = 1; i < narg; i++) fixcmd += std::string(" ") + arg[i];
     modify->add_fix(fixcmd);
@@ -2073,9 +2090,9 @@ int Input::meta(const std::string &prefix)
 {
   auto mycmd = fmt::format("{}_{}", utils::uppercase(prefix), utils::uppercase(arg[0]));
   if (CommandCreator command_creator = command_styles().find(mycmd)) {
-    Command *cmd = command_creator(lmp);
+    // command() raises errors, which would step over a delete of a raw pointer
+    std::unique_ptr<Command> cmd(command_creator(lmp));
     cmd->command(narg-1,arg+1);
-    delete cmd;
     return 1;
   } else return 0;
 }

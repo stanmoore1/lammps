@@ -770,6 +770,13 @@ void FixBondReact::post_constructor()
         error->all(FLERR,"Exclude group must be a per-atom property group");
       statted_id = idprop;
 
+      // the per-atom property is reset by this fix and must be an integer vector
+      int flag, cols;
+      int index = atom->find_custom(statted_id.c_str(), flag, cols);
+      if ((index < 0) || (flag != 0) || (cols != 0))
+        error->all(FLERR, "Fix bond/react stabilization group property {} must be an integer "
+                   "vector, i.e. i_{}", statted_id, statted_id);
+
       // initialize per-atom statted_tags to 1
       // need to correct for smooth restarts
       //int flag,cols;
@@ -1318,11 +1325,29 @@ void FixBondReact::superimpose_algorithm()
 
         for (int i = 0; i < max_natoms; i++) sp.pioneers[i] = 0;
 
+        int npioneers = 0;
         for (int i = 0; i < rxn.reactant->natoms; i++) {
           if (sp.glove[i] != 0 && sp.pioneer_count[i] < rxn.reactant->nspecial[i][0] && rxn.atoms[i].edge == 0) {
+
+            // make sure all neighbors aren't already assigned
+            // an issue discovered for coarse-grained example
+            int assigned_count = 0;
+            int nfirst_neighs = rxn.reactant->nspecial[i][0];
+            for (int j = 0; j < nfirst_neighs; j++) {
+              for (int k = 0; k < rxn.reactant->natoms; k++) {
+                if (xspecial[atom->map(sp.glove[i])][j] == sp.glove[k]) {
+                  assigned_count++;
+                  break;
+                }
+              }
+            }
+            if (assigned_count == nfirst_neighs) continue;
+
             sp.pioneers[i] = 1;
+            npioneers++;
           }
         }
+        if (npioneers == 0) status = Status::GUESSFAIL;
 
         // run through the pioneers
         // due to use of restore points, 'pion' index can change in loop
@@ -1372,7 +1397,7 @@ void FixBondReact::superimpose_algorithm()
   std::vector<int> mpi_send(rxns.size()), mpi_recv(rxns.size());
   for (auto &rxn : rxns) mpi_send[rxn.ID] = rxn.local_rxn_count;
   MPI_Allreduce(mpi_send.data(), mpi_recv.data(), rxns.size(), MPI_INT, MPI_SUM, world);
-  for (auto &rxn : rxns) rxn.reaction_count = mpi_send[rxn.ID];
+  for (auto &rxn : rxns) rxn.reaction_count = mpi_recv[rxn.ID];
 
   int rxnflag = 0;
   int *delta_rxn;
@@ -1572,18 +1597,6 @@ void FixBondReact::make_a_guess(Superimpose &super, Reaction &rxn)
     status = Status::GUESSFAIL;
     return;
   }
-
-  // make sure all neighbors aren't already assigned
-  // an issue discovered for coarse-grained example
-  int assigned_count = 0;
-  for (int i = 0; i < nfirst_neighs; i++)
-    for (int j = 0; j < rxn.reactant->natoms; j++)
-      if (xspecial[atom->map(sp.glove[sp.pion])][i] == sp.glove[j]) {
-        assigned_count++;
-        break;
-      }
-
-  if (assigned_count == nfirst_neighs) status = Status::GUESSFAIL;
 
   // check if all neigh atom types are the same between simulation and unreacted mol
   std::multiset<int> mol_types, lcl_types;
@@ -4040,13 +4053,15 @@ int FixBondReact::insert_atoms_setup(tagint **my_update_mega_glove, int iupdate,
   memory->create(coords,rxn.product->natoms,3,"bond/react:coords");
   memory->create(imageflags,rxn.product->natoms,"bond/react:imageflags");
 
-  double *sublo,*subhi;
+  double *sublo,*subhi,*boxhi;
   if (domain->triclinic == 0) {
     sublo = domain->sublo;
     subhi = domain->subhi;
+    boxhi = domain->boxhi;
   } else {
     sublo = domain->sublo_lamda;
     subhi = domain->subhi_lamda;
+    boxhi = domain->boxhi_lamda;
   }
 
   // only proc that owns reacting atom (use ibonding),
@@ -4193,7 +4208,7 @@ int FixBondReact::insert_atoms_setup(tagint **my_update_mega_glove, int iupdate,
       if (newcoord[0] >= sublo[0] && newcoord[0] < subhi[0] &&
           newcoord[1] >= sublo[1] && newcoord[1] < subhi[1] &&
           newcoord[2] >= sublo[2] && newcoord[2] < subhi[2]) flag = 1;
-      else if (dimension == 3 && newcoord[2] >= domain->boxhi[2]) {
+      else if (dimension == 3 && newcoord[2] >= boxhi[2]) {
         if (comm->layout != Comm::LAYOUT_TILED) {
           if (comm->myloc[2] == comm->procgrid[2]-1 &&
               newcoord[0] >= sublo[0] && newcoord[0] < subhi[0] &&
@@ -4203,7 +4218,7 @@ int FixBondReact::insert_atoms_setup(tagint **my_update_mega_glove, int iupdate,
               newcoord[0] >= sublo[0] && newcoord[0] < subhi[0] &&
               newcoord[1] >= sublo[1] && newcoord[1] < subhi[1]) flag = 1;
         }
-      } else if (dimension == 2 && newcoord[1] >= domain->boxhi[1]) {
+      } else if (dimension == 2 && newcoord[1] >= boxhi[1]) {
         if (comm->layout != Comm::LAYOUT_TILED) {
           if (comm->myloc[1] == comm->procgrid[1]-1 &&
               newcoord[0] >= sublo[0] && newcoord[0] < subhi[0]) flag = 1;
@@ -4553,14 +4568,14 @@ void FixBondReact::ReadConstraints(char *line, Reaction &rxn)
     readline(line);
     // find left parentheses, add to constraintstr, and update line
     for (int j = 0; j < (int)strlen(line); j++) {
-      if (line[j] == '(') rxn.constraintstr += "(";
+      if (line[j] == '(') rxn.constraintstr += '(';
       if (isalpha(line[j])) {
         line = line + j;
         break;
       }
     }
     // 'C' indicates where to sub in next constraint
-    rxn.constraintstr += "C";
+    rxn.constraintstr += 'C';
     // special consideration for 'custom' constraint
     // find final double quote, or skip two words
     lptr = line;
@@ -4572,7 +4587,7 @@ void FixBondReact::ReadConstraints(char *line, Reaction &rxn)
     }
     // find right parentheses
     for (int j = 0; j < (int)strlen(lptr); j++)
-      if (lptr[j] == ')') rxn.constraintstr += ")";
+      if (lptr[j] == ')') rxn.constraintstr += ')';
     // find logic symbols, and trim line via ptr
     if ((ptr = strstr(lptr,"&&"))) {
       rxn.constraintstr += "&&";
@@ -4646,7 +4661,7 @@ void FixBondReact::ReadConstraints(char *line, Reaction &rxn)
       constraint.custom.str = args[1];
     } else error->one(FLERR,"Fix bond/react: Illegal constraint type in 'Constraints' section of map file");
   }
-  rxn.constraintstr += ")"; // close boolean constraint logic string
+  rxn.constraintstr += ')'; // close boolean constraint logic string
   delete[] constraint_type;
   memory->destroy(strargs);
 }
@@ -4766,8 +4781,13 @@ void FixBondReact::post_integrate_respa(int ilevel, int /*iloop*/)
 
 void FixBondReact::post_force(int /*vflag*/)
 {
-  if (molid_mode == Reset_Mol_IDs::YES) reset_mol_ids->reset();
-
+  // reset_mol_ids must happen in post_force when adding atoms
+  // need to communicate mol IDs so that 'molecule' keyword is enforced immediately in parallel
+  if (molid_mode == Reset_Mol_IDs::YES) {
+    reset_mol_ids->reset();
+    commflag = 4;
+    comm->forward_comm(this,1);
+  }
   // if visualization support is enabled, age vizatoms and remove expired ones
   if (vizsteps > 0) {
     std::vector<tagint> eraseme;
@@ -4809,6 +4829,14 @@ int FixBondReact::pack_forward_comm(int n, int *list, double *buf,
     return m;
   }
 
+  if (commflag == 4) {
+    for (i = 0; i < n; i++) {
+      j = list[i];
+      buf[m++] = ubuf(atom->molecule[j]).d;
+    }
+    return m;
+  }
+
   m = 0;
   for (i = 0; i < n; i++) {
     j = list[i];
@@ -4837,6 +4865,9 @@ void FixBondReact::unpack_forward_comm(int n, int first, double *buf)
   } else if (commflag == 2) {
     for (i = first; i < last; i++)
       partner[i] = (tagint) ubuf(buf[m++]).i;
+  } else if (commflag == 4) {
+    for (i = first; i < last; i++)
+      atom->molecule[i] = (tagint) ubuf(buf[m++]).i;
   } else {
     m = 0;
     last = first + n;

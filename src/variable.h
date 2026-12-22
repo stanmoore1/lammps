@@ -37,7 +37,7 @@ class Variable : protected Pointers {
   void purge_atomfile();
   void clear_in_progress();
 
-  [[nodiscard]] int get_nvar() const { return variables.size(); }
+  [[nodiscard]] int get_nvar() const { return (int) variables.size(); }
   [[nodiscard]] const char *get_name(int i) const;
   [[nodiscard]] const char *get_style(int i) const;
   [[nodiscard]] std::string get_info(int i) const;
@@ -112,8 +112,9 @@ class Variable : protected Pointers {
     int *argvars;    // indices of internal variables for each arg
 
     Tree() :
-        array(nullptr), iarray(nullptr), barray(nullptr), selfalloc(0), ivalue(0), nextra(0),
-        region(nullptr), first(nullptr), second(nullptr), extra(nullptr), argvars(nullptr)
+        value(0.0), array(nullptr), iarray(nullptr), barray(nullptr), type(0), nvector(0),
+        nstride(0), selfalloc(0), ivalue(0), nextra(0), region(nullptr), first(nullptr),
+        second(nullptr), extra(nullptr), pyvar(-1), argcount(0), argvars(nullptr)
     {
     }
   };
